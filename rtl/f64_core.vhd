@@ -1,5 +1,20 @@
--- f64 Stage 1.5 core: 5-stage in-order pipeline (IF/ID/EX/MEM/WB), integer
--- ISA, split I/D caches (Stage 1 core + caches; superscalar is Stage 2).
+-- f64 Stage 2 core: 5-stage in-order 2-wide superscalar pipeline
+-- (IF/ID/EX/MEM/WB), integer ISA, split I/D caches.
+--
+-- Superscalar issue (Stage 2, 18 Dec 2026): fetch delivers up to two
+-- instructions per cycle into a 4-entry fetch queue; ID issues up to
+-- two per cycle in program order.  Slot 0 is the full Stage 1.5
+-- datapath (any instruction); slot 1 is a simple-ALU lane (ALU_R,
+-- immediate ALU/shifts, LUI/AUIPC/LI20, ADDIW, ALU_R3) with its own
+-- EX/MEM/WB registers and forwarding both ways.  Pairing is
+-- conservative: no RAW/WAW between the pair (field-level check), and
+-- control-flow, SYSTEM, CSR, CACHE and fetch-fault instructions
+-- always issue alone in slot 0, so at most one memory operation and
+-- no serialising operation ever shares a cycle.  A trapping,
+-- halting or interrupted slot 0 flushes its slot-1 partner with it
+-- (sepc = slot-0 PC): traps/interrupts stay precise, and slot 1 can
+-- never retire ahead of an older fault.  Unpaired instructions wait
+-- in the fetch queue and issue next cycle as slot 0.
 --
 -- Caches: 8 KiB I-cache and 8 KiB D-cache, each 128 sets x 2 ways x 32-byte
 -- lines, LRU replacement.  D-cache is write-back, write-allocate, with
@@ -108,11 +123,16 @@ architecture rtl of f64_core is
   -- pipeline registers
   signal pc_fetch_r : u64 := (others => '0');
 
-  signal ifid_valid_r : std_logic := '0';
-  signal ifid_pc_r    : u64 := (others => '0');
-  signal ifid_instr_r : std_logic_vector(31 downto 0) := (others => '0');
-  signal ifid_ffault_r: std_logic := '0';
-  signal ifid_fcause_r: u64 := (others => '0');
+  -- fetch queue (ID input): 4 entries, head issues first
+  type fq_pc_t    is array (0 to 3) of u64;
+  subtype word32_t is std_logic_vector(31 downto 0);
+  type fq_instr_t is array (0 to 3) of word32_t;
+  type fq_cause_t is array (0 to 3) of u64;
+  signal fq_count_r  : natural range 0 to 4 := 0;
+  signal fq_pc_r     : fq_pc_t    := (others => (others => '0'));
+  signal fq_instr_r  : fq_instr_t := (others => (others => '0'));
+  signal fq_ffault_r : std_logic_vector(3 downto 0) := (others => '0');
+  signal fq_fcause_r : fq_cause_t := (others => (others => '0'));
 
   signal idex_valid_r : std_logic := '0';
   signal idex_pc_r    : u64 := (others => '0');
@@ -123,6 +143,20 @@ architecture rtl of f64_core is
   signal idex_rs2v_r  : u64 := (others => '0');
   signal idex_storev_r: u64 := (others => '0');   -- reg in rd slot [24:20]
   signal idex_rs3v_r  : u64 := (others => '0');
+
+  -- slot 1 (simple-ALU lane)
+  signal idex1_valid_r : std_logic := '0';
+  signal idex1_pc_r    : u64 := (others => '0');
+  signal idex1_instr_r : std_logic_vector(31 downto 0) := (others => '0');
+  signal idex1_rs1v_r  : u64 := (others => '0');
+  signal idex1_rs2v_r  : u64 := (others => '0');
+  signal idex1_rs3v_r  : u64 := (others => '0');
+  signal exmem1_valid_r : std_logic := '0';
+  signal exmem1_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
+  signal exmem1_result_r: u64 := (others => '0');
+  signal memwb1_valid_r : std_logic := '0';
+  signal memwb1_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
+  signal memwb1_result_r: u64 := (others => '0');
 
   signal exmem_valid_r : std_logic := '0';
   signal exmem_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
@@ -344,10 +378,18 @@ architecture rtl of f64_core is
   -- combinational signals
   signal fetch_ffault : std_logic;
   signal fetch_fcause : u64;
+  signal fetch_instr1 : std_logic_vector(31 downto 0);  -- pc_fetch+4 word
+  signal fetch1_ffault : std_logic;
+  signal fetch1_fcause : u64;
+  signal fetch_two_ok : std_logic;   -- pc+4 same I-cache line, no fault
 
   signal id_rs1v, id_rs2v, id_storev, id_rs3v : u64;
+  signal id1_rs1v, id1_rs2v, id1_rs3v : u64;
+  signal pair_ok : std_logic;
 
   signal opa, opb, op_store, op_rs3 : u64;          -- forwarded EX operands
+  signal opa1, opb1, op_rs3_1 : u64;                -- slot-1 EX operands
+  signal ex1_result : u64;
 
   signal ex_trap     : std_logic;
   signal ex_cause    : u64;
@@ -441,6 +483,13 @@ begin
     for i in 0 to 3 loop
       fetch_instr(i * 8 + 7 downto i * 8)
         <= line_v(off_v * 32 + i * 8 + 7 downto off_v * 32 + i * 8);
+      if off_v < 7 then
+        fetch_instr1(i * 8 + 7 downto i * 8)
+          <= line_v((off_v + 1) * 32 + i * 8 + 7
+                    downto (off_v + 1) * 32 + i * 8);
+      else
+        fetch_instr1(i * 8 + 7 downto i * 8) <= (others => '0');
+      end if;
     end loop;
   end process;
 
@@ -458,6 +507,31 @@ begin
     end if;
   end process;
 
+  -- Second fetch word (pc+4): only paired into the queue when it is
+  -- in the same I-cache line and itself fault-free; otherwise it is
+  -- fetched next cycle as slot 0 and faults there if it must.
+  fetch1_check : process(all)
+    variable pc1 : u64;
+  begin
+    pc1 := pc_fetch_r + 4;
+    if pc1(1 downto 0) /= "00" then
+      fetch1_ffault <= '1'; fetch1_fcause <= to_unsigned(0, 64);
+    elsif pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, pc1, 2)
+          or pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, pc1 + 3, 2) then
+      fetch1_ffault <= '1'; fetch1_fcause <= to_unsigned(1, 64);
+    elsif pc1 >= to_unsigned(RAM_SIZE, 64) then
+      fetch1_ffault <= '1'; fetch1_fcause <= to_unsigned(1, 64);
+    else
+      fetch1_ffault <= '0'; fetch1_fcause <= (others => '0');
+    end if;
+    if pc_fetch_r(4 downto 2) /= "111" and fetch_ffault = '0'
+       and fetch1_ffault = '0' then
+      fetch_two_ok <= '1';
+    else
+      fetch_two_ok <= '0';
+    end if;
+  end process;
+
   -- Miss requests.  A fetch miss is suppressed when the EX instruction
   -- is about to redirect/trap/halt (the fetch is wrong-path and will be
   -- flushed) and while draining after a halt.  D-side requests come
@@ -467,7 +541,7 @@ begin
   miss_req : process(all)
   begin
     if fetch_ffault = '0' and ic_hit = '0' and halted_r = '0'
-       and halt_pend_r = '0'
+       and halt_pend_r = '0' and fq_count_r < 2
        and not (idex_valid_r = '1' and (ex_trap = '1' or ex_halt = '1'
                                         or irq_take = '1'
                                         or ex_redirect = '1')) then
@@ -507,15 +581,64 @@ begin
         return (others => '0');
       elsif memwb_valid_r = '1' and memwb_rd_r = addr then
         return memwb_result_r;
+      elsif memwb1_valid_r = '1' and memwb1_rd_r = addr then
+        return memwb1_result_r;
       else
         return regs_r(to_integer(unsigned(addr)));
       end if;
     end function;
   begin
-    id_rs1v   <= rd_reg(ifid_instr_r(19 downto 15));
-    id_rs2v   <= rd_reg(ifid_instr_r(14 downto 10));
-    id_storev <= rd_reg(ifid_instr_r(24 downto 20));
-    id_rs3v   <= rd_reg(ifid_instr_r(9 downto 5));
+    id_rs1v   <= rd_reg(fq_instr_r(0)(19 downto 15));
+    id_rs2v   <= rd_reg(fq_instr_r(0)(14 downto 10));
+    id_storev <= rd_reg(fq_instr_r(0)(24 downto 20));
+    id_rs3v   <= rd_reg(fq_instr_r(0)(9 downto 5));
+    id1_rs1v  <= rd_reg(fq_instr_r(1)(19 downto 15));
+    id1_rs2v  <= rd_reg(fq_instr_r(1)(14 downto 10));
+    id1_rs3v  <= rd_reg(fq_instr_r(1)(9 downto 5));
+  end process;
+
+  -- Pairing: slot 1 must be a valid simple-ALU op, slot 0 must not be
+  -- control/SYSTEM/CSR/CACHE/fetch-fault, and no RAW/WAW field match.
+  pair_check : process(all)
+    variable i0, i1 : std_logic_vector(31 downto 0);
+    variable op0, op1, funct1 : integer;
+    variable simple1, alone0 : boolean;
+  begin
+    i0 := fq_instr_r(0); i1 := fq_instr_r(1);
+    op0 := to_integer(unsigned(i0(31 downto 25)));
+    op1 := to_integer(unsigned(i1(31 downto 25)));
+    funct1 := to_integer(unsigned(i1(9 downto 0)));
+    simple1 := false;
+    if i1 /= x"00000000" then
+      if op1 = 16#00# and funct1 <= 40
+         and not (is_unary(funct1) and i1(14 downto 10) /= "00000") then
+        simple1 := true;
+      elsif (op1 >= 16#01# and op1 <= 16#06#) or op1 = 16#0D#
+            or op1 = 16#0A# or op1 = 16#0B# or op1 = 16#0C# then
+        simple1 := true;
+      elsif ((op1 >= 16#07# and op1 <= 16#09#)
+             or (op1 >= 16#0E# and op1 <= 16#10#))
+            and i1(14 downto 6) = "000000000" then
+        simple1 := true;
+      elsif op1 = 16#11#
+            and to_integer(unsigned(i1(4 downto 0))) <= 2 then
+        simple1 := true;
+      end if;
+    end if;
+    alone0 := (op0 >= 16#28# and op0 <= 16#2F#)      -- branch/JAL/JALR
+              or op0 = 16#40#                        -- SYSTEM
+              or (op0 >= 16#41# and op0 <= 16#47#);  -- CSR / CACHE
+    if fq_count_r >= 2 and fq_ffault_r(0) = '0' and fq_ffault_r(1) = '0'
+       and simple1 and not alone0
+       and not (i0(24 downto 20) /= "00000"
+                and (i1(19 downto 15) = i0(24 downto 20)
+                     or i1(14 downto 10) = i0(24 downto 20)
+                     or i1(9 downto 5) = i0(24 downto 20)
+                     or i1(24 downto 20) = i0(24 downto 20))) then
+      pair_ok <= '1';
+    else
+      pair_ok <= '0';
+    end if;
   end process;
 
   ------------------------------------------------------------ EX forwarding
@@ -530,9 +653,15 @@ begin
         if memwb_valid_r = '1' and memwb_rd_r = addr then
           v := memwb_result_r;
         end if;
+        if memwb1_valid_r = '1' and memwb1_rd_r = addr then
+          v := memwb1_result_r;
+        end if;
         if exmem_valid_r = '1' and exmem_isload_r = '0'
            and exmem_rd_r = addr then
           v := exmem_result_r;
+        end if;
+        if exmem1_valid_r = '1' and exmem1_rd_r = addr then
+          v := exmem1_result_r;
         end if;
       else
         v := (others => '0');
@@ -544,6 +673,74 @@ begin
     opb      <= fwd_mux(idex_rs2v_r,   idex_instr_r(14 downto 10));
     op_store <= fwd_mux(idex_storev_r, idex_instr_r(24 downto 20));
     op_rs3   <= fwd_mux(idex_rs3v_r,   idex_instr_r(9 downto 5));
+    opa1     <= fwd_mux(idex1_rs1v_r,  idex1_instr_r(19 downto 15));
+    opb1     <= fwd_mux(idex1_rs2v_r,  idex1_instr_r(14 downto 10));
+    op_rs3_1 <= fwd_mux(idex1_rs3v_r,  idex1_instr_r(9 downto 5));
+  end process;
+
+  -- Slot-1 EX: simple ALU only (pair_check guarantees the encoding).
+  ex1_decode : process(all)
+    variable instr  : std_logic_vector(31 downto 0);
+    variable op     : integer;
+    variable funct  : integer;
+    variable imm15  : integer;
+    variable imm15u : u64;
+    variable imm20  : unsigned(19 downto 0);
+  begin
+    instr  := idex1_instr_r;
+    op     := to_integer(unsigned(instr(31 downto 25)));
+    funct  := to_integer(unsigned(instr(9 downto 0)));
+    imm15  := to_integer(signed(instr(14 downto 0)));
+    imm15u := unsigned(resize(signed(instr(14 downto 0)), 64));
+    imm20  := unsigned(instr(19 downto 0));
+    ex1_result <= (others => '0');
+    if idex1_valid_r = '1' then
+      if op = 16#00# then
+        ex1_result <= alu_r(funct, opa1, opb1);
+      elsif op >= 16#01# and op <= 16#06# then
+        case op is
+          when 16#01# => ex1_result <= opa1 + imm15u;
+          when 16#02# => ex1_result <= opa1 and imm15u;
+          when 16#03# => ex1_result <= opa1 or imm15u;
+          when 16#04# => ex1_result <= opa1 xor imm15u;
+          when 16#05# =>
+            if signed(opa1) < imm15 then
+              ex1_result <= to_unsigned(1, 64);
+            end if;
+          when others =>
+            if opa1 < imm15u then ex1_result <= to_unsigned(1, 64); end if;
+        end case;
+      elsif op = 16#0D# then
+        ex1_result <= sext32(opa1(31 downto 0)
+                             + unsigned(to_signed(imm15, 32)));
+      elsif (op >= 16#07# and op <= 16#09#)
+            or (op >= 16#0E# and op <= 16#10#) then
+        case op is
+          when 16#07# => ex1_result <= shift_left(opa1, to_integer(unsigned(instr(5 downto 0))));
+          when 16#08# => ex1_result <= shift_right(opa1, to_integer(unsigned(instr(5 downto 0))));
+          when 16#09# => ex1_result <= unsigned(shift_right(signed(opa1), to_integer(unsigned(instr(5 downto 0)))));
+          when 16#0E# => ex1_result <= sext32(shift_left(opa1(31 downto 0), to_integer(unsigned(instr(4 downto 0)))));
+          when 16#0F# => ex1_result <= sext32(shift_right(opa1(31 downto 0), to_integer(unsigned(instr(4 downto 0)))));
+          when others => ex1_result <= sext32(unsigned(shift_right(signed(opa1(31 downto 0)), to_integer(unsigned(instr(4 downto 0))))));
+        end case;
+      elsif op = 16#0A# then
+        ex1_result <= sext32(imm20 & x"000");
+      elsif op = 16#0B# then
+        ex1_result <= idex1_pc_r + sext32(imm20 & x"000");
+      elsif op = 16#0C# then
+        ex1_result <= unsigned(resize(signed(imm20), 64));
+      elsif op = 16#11# then
+        case to_integer(unsigned(instr(4 downto 0))) is
+          when 0 =>
+            if op_rs3_1(0) = '1' then ex1_result <= opa1 + opb1 + 1;
+            else ex1_result <= opa1 + opb1; end if;
+          when 1 =>
+            if op_rs3_1(0) = '1' then ex1_result <= opa1 - opb1 - 1;
+            else ex1_result <= opa1 - opb1; end if;
+          when others => ex1_result <= resize(opa1 * opb1, 64) + op_rs3_1;
+        end case;
+      end if;
+    end if;
   end process;
 
   ------------------------------------------------------------- interrupts
@@ -584,11 +781,16 @@ begin
     -- Conservative source check (rs1/rs2/rd-slot/rs3 fields): false stalls
     -- on immediate bits are harmless, one bubble at most.
     if idex_valid_r = '1' and ex_isload = '1' and ex_trap = '0'
-       and ifid_valid_r = '1' and rd /= "00000"
-       and (ifid_instr_r(19 downto 15) = rd
-            or ifid_instr_r(14 downto 10) = rd
-            or ifid_instr_r(24 downto 20) = rd
-            or ifid_instr_r(9 downto 5) = rd) then
+       and fq_count_r >= 1 and rd /= "00000"
+       and (fq_instr_r(0)(19 downto 15) = rd
+            or fq_instr_r(0)(14 downto 10) = rd
+            or fq_instr_r(0)(24 downto 20) = rd
+            or fq_instr_r(0)(9 downto 5) = rd
+            or (pair_ok = '1'
+                and (fq_instr_r(1)(19 downto 15) = rd
+                     or fq_instr_r(1)(14 downto 10) = rd
+                     or fq_instr_r(1)(24 downto 20) = rd
+                     or fq_instr_r(1)(9 downto 5) = rd))) then
       load_use_stall <= '1';
     else
       load_use_stall <= '0';
@@ -627,7 +829,7 @@ begin
     imm15  := to_integer(signed(instr(14 downto 0)));
     imm15u := unsigned(resize(signed(instr(14 downto 0)), 64));
     imm20  := unsigned(instr(19 downto 0));
-    b_imm  := to_integer(signed(instr(24 downto 20) & instr(9 downto 0)));
+    b_imm  := to_integer(signed(std_logic_vector'(instr(24 downto 20) & instr(9 downto 0))));
 
     ex_trap <= '0'; ex_cause <= (others => '0'); ex_tval <= (others => '0');
     ex_halt <= '0'; ex_redirect <= '0'; ex_target <= (others => '0');
@@ -1048,6 +1250,13 @@ begin
     variable cfg_v       : u64;
     variable byte_v      : unsigned(7 downto 0);
     variable line_v      : line_t;
+    variable fq_n        : natural range 0 to 4;
+    variable fq_pc_v     : fq_pc_t;
+    variable fq_instr_v  : fq_instr_t;
+    variable fq_ff_v     : std_logic_vector(3 downto 0);
+    variable fq_fc_v     : fq_cause_t;
+    variable pop_n       : natural range 0 to 2;
+    variable push_n      : natural range 0 to 2;
   begin
     if rising_edge(clk) then
       if rst = '1' then
@@ -1065,8 +1274,9 @@ begin
         halted_r <= '0'; halt_pend_r <= '0';
         halt_pc_r <= (others => '0'); cause_r <= (others => '0');
         pc_fetch_r <= (others => '0');
-        ifid_valid_r <= '0'; idex_valid_r <= '0';
+        fq_count_r <= 0; idex_valid_r <= '0'; idex1_valid_r <= '0';
         exmem_valid_r <= '0'; memwb_valid_r <= '0';
+        exmem1_valid_r <= '0'; memwb1_valid_r <= '0';
         exmem_rd_r <= (others => '0'); memwb_rd_r <= (others => '0');
         exmem_isload_r <= '0'; exmem_isstore_r <= '0';
         exmem_cache_op_r <= 0;
@@ -1178,12 +1388,17 @@ begin
           end if;
 
         else
-        -- WB: retire
-        if memwb_valid_r = '1' then
+        -- WB: retire (both slots; pair WAW was prevented at issue)
+        if memwb_valid_r = '1' and memwb1_valid_r = '1' then
+          instret_r <= instret_r + 2;
+        elsif memwb_valid_r = '1' or memwb1_valid_r = '1' then
           instret_r <= instret_r + 1;
-          if memwb_rd_r /= "00000" then
-            regs_r(to_integer(unsigned(memwb_rd_r))) <= memwb_result_r;
-          end if;
+        end if;
+        if memwb_valid_r = '1' and memwb_rd_r /= "00000" then
+          regs_r(to_integer(unsigned(memwb_rd_r))) <= memwb_result_r;
+        end if;
+        if memwb1_valid_r = '1' and memwb1_rd_r /= "00000" then
+          regs_r(to_integer(unsigned(memwb1_rd_r))) <= memwb1_result_r;
         end if;
 
         -- MEM -> WB (always advances; MEM instructions cannot trap,
@@ -1191,6 +1406,9 @@ begin
         memwb_valid_r <= exmem_valid_r;
         memwb_rd_r <= exmem_rd_r;
         memwb_result_r <= mem_result;
+        memwb1_valid_r <= exmem1_valid_r;
+        memwb1_rd_r <= exmem1_rd_r;
+        memwb1_result_r <= exmem1_result_r;
 
         -- MEM instruction completes this cycle (every non-stall cycle,
         -- including drain/WFI/load-use/trap cycles): apply its D-cache
@@ -1233,7 +1451,8 @@ begin
           -- draining older instructions after EBREAK halt
           exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
           exmem_cache_op_r <= 0; i_missed_r <= '0';
-          idex_valid_r <= '0'; ifid_valid_r <= '0';
+          exmem1_valid_r <= '0';
+          idex_valid_r <= '0'; idex1_valid_r <= '0'; fq_count_r <= 0;
           if exmem_valid_r = '0' and memwb_valid_r = '0' then
             halted_r <= '1';
           end if;
@@ -1243,6 +1462,7 @@ begin
           exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
           exmem_cache_op_r <= 0;
           exmem_rd_r <= (others => '0');
+          exmem1_valid_r <= '0'; idex1_valid_r <= '0';
 
         elsif load_use_stall = '1' then
           -- dependent held in ID, bubble into EX, load advances to MEM
@@ -1253,8 +1473,11 @@ begin
           exmem_cache_op_r <= 0;
           exmem_addr_r <= ex_addr; exmem_wdata_r <= ex_wdata;
           exmem_size_r <= ex_size; exmem_sign_r <= ex_sign;
-          idex_valid_r <= '0';
-          -- pc_fetch_r and IF/ID frozen
+          exmem1_valid_r <= idex1_valid_r;
+          exmem1_rd_r <= idex1_instr_r(24 downto 20);
+          exmem1_result_r <= ex1_result;
+          idex_valid_r <= '0'; idex1_valid_r <= '0';
+          -- pc_fetch_r and fetch queue frozen
 
         elsif idex_valid_r = '1'
               and (ex_trap = '1' or irq_take = '1' or ex_halt = '1') then
@@ -1262,7 +1485,8 @@ begin
           exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
           exmem_cache_op_r <= 0; i_missed_r <= '0';
           exmem_rd_r <= (others => '0');
-          idex_valid_r <= '0'; ifid_valid_r <= '0';
+          exmem1_valid_r <= '0';
+          idex_valid_r <= '0'; idex1_valid_r <= '0'; fq_count_r <= 0;
           if ex_halt = '1' then
             halt_pend_r <= '1';
             halt_pc_r <= idex_pc_r;
@@ -1311,6 +1535,9 @@ begin
             exmem_cache_op_r <= ex_cache_op;
             exmem_addr_r <= ex_addr; exmem_wdata_r <= ex_wdata;
             exmem_size_r <= ex_size; exmem_sign_r <= ex_sign;
+            exmem1_valid_r <= idex1_valid_r;
+            exmem1_rd_r <= idex1_instr_r(24 downto 20);
+            exmem1_result_r <= ex1_result;
 
             if ex_csr_write = '1' then
               case ex_csr_num is
@@ -1358,40 +1585,94 @@ begin
           else
             exmem_valid_r <= '0'; exmem_isload_r <= '0';
             exmem_isstore_r <= '0'; exmem_rd_r <= (others => '0');
-            exmem_cache_op_r <= 0;
+            exmem_cache_op_r <= 0; exmem1_valid_r <= '0';
           end if;
 
           if idex_valid_r = '1' and ex_redirect = '1' then
             -- branch/jump/ERET/serialise: flush younger, refetch target
             pc_fetch_r <= ex_target;
-            ifid_valid_r <= '0';
-            idex_valid_r <= '0';
+            fq_count_r <= 0;
+            idex_valid_r <= '0'; idex1_valid_r <= '0';
             i_missed_r <= '0';
           else
-            -- ID -> EX, IF -> ID
-            idex_valid_r <= ifid_valid_r;
-            idex_pc_r <= ifid_pc_r;
-            idex_instr_r <= ifid_instr_r;
-            idex_ffault_r <= ifid_ffault_r;
-            idex_fcause_r <= ifid_fcause_r;
-            idex_rs1v_r <= id_rs1v;
-            idex_rs2v_r <= id_rs2v;
-            idex_storev_r <= id_storev;
-            idex_rs3v_r <= id_rs3v;
-            ifid_valid_r <= '1';
-            ifid_pc_r <= pc_fetch_r;
-            ifid_instr_r <= fetch_instr;
-            ifid_ffault_r <= fetch_ffault;
-            ifid_fcause_r <= fetch_fcause;
-            pc_fetch_r <= pc_fetch_r + 4;
-            if fetch_ffault = '0' then
-              if i_missed_r = '0' then
-                ic_hits_r <= ic_hits_r + 1;
+            -- Issue queue head(s) to EX; fetch up to two more.
+            fq_n := fq_count_r;
+            fq_pc_v := fq_pc_r; fq_instr_v := fq_instr_r;
+            fq_ff_v := fq_ffault_r; fq_fc_v := fq_fcause_r;
+            pop_n := 0;
+            if fq_n >= 1 then
+              idex_valid_r <= '1';
+              idex_pc_r <= fq_pc_v(0);
+              idex_instr_r <= fq_instr_v(0);
+              idex_ffault_r <= fq_ff_v(0);
+              idex_fcause_r <= fq_fc_v(0);
+              idex_rs1v_r <= id_rs1v;
+              idex_rs2v_r <= id_rs2v;
+              idex_storev_r <= id_storev;
+              idex_rs3v_r <= id_rs3v;
+              if pair_ok = '1' then
+                pop_n := 2;
+                idex1_valid_r <= '1';
+                idex1_pc_r <= fq_pc_v(1);
+                idex1_instr_r <= fq_instr_v(1);
+                idex1_rs1v_r <= id1_rs1v;
+                idex1_rs2v_r <= id1_rs2v;
+                idex1_rs3v_r <= id1_rs3v;
+              else
+                pop_n := 1;
+                idex1_valid_r <= '0';
               end if;
-              if ic_way = 0 then ic_lru_r(ic_set) <= '1';
-              else ic_lru_r(ic_set) <= '0'; end if;
+            else
+              idex_valid_r <= '0'; idex1_valid_r <= '0';
             end if;
-            i_missed_r <= '0';
+            for i in 0 to 3 loop
+              if i + pop_n <= 3 then
+                fq_pc_v(i) := fq_pc_v(i + pop_n);
+                fq_instr_v(i) := fq_instr_v(i + pop_n);
+                fq_ff_v(i) := fq_ff_v(i + pop_n);
+                fq_fc_v(i) := fq_fc_v(i + pop_n);
+              end if;
+            end loop;
+            fq_n := fq_n - pop_n;
+            -- Fetch push: fault words enter alone; a hit pushes two
+            -- when the second word is in-line and fault-free.
+            push_n := 0;
+            if halt_pend_r = '0' and fq_n < 2 then
+              if fetch_ffault = '1' then
+                push_n := 1;
+                fq_pc_v(fq_n) := pc_fetch_r;
+                fq_instr_v(fq_n) := fetch_instr;
+                fq_ff_v(fq_n) := '1';
+                fq_fc_v(fq_n) := fetch_fcause;
+              elsif ic_hit = '1' then
+                push_n := 1;
+                fq_pc_v(fq_n) := pc_fetch_r;
+                fq_instr_v(fq_n) := fetch_instr;
+                fq_ff_v(fq_n) := '0';
+                fq_fc_v(fq_n) := (others => '0');
+                if fetch_two_ok = '1' and fq_n = 0 then
+                  push_n := 2;
+                  fq_pc_v(fq_n + 1) := pc_fetch_r + 4;
+                  fq_instr_v(fq_n + 1) := fetch_instr1;
+                  fq_ff_v(fq_n + 1) := '0';
+                  fq_fc_v(fq_n + 1) := (others => '0');
+                end if;
+              end if;
+            end if;
+            if push_n > 0 then
+              pc_fetch_r <= pc_fetch_r + to_unsigned(push_n * 4, 64);
+              if fetch_ffault = '0' then
+                if i_missed_r = '0' then
+                  ic_hits_r <= ic_hits_r + to_unsigned(push_n, 64);
+                end if;
+                if ic_way = 0 then ic_lru_r(ic_set) <= '1';
+                else ic_lru_r(ic_set) <= '0'; end if;
+              end if;
+              i_missed_r <= '0';
+            end if;
+            fq_count_r <= fq_n + push_n;
+            fq_pc_r <= fq_pc_v; fq_instr_r <= fq_instr_v;
+            fq_ffault_r <= fq_ff_v; fq_fcause_r <= fq_fc_v;
           end if;
         end if;
         end if;                               -- cache_stall

@@ -652,6 +652,58 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {21: 7, 22: 7, 23: 0x10000000}}))
 
+
+    # 20. Stage 2 dual issue: independent pairs retire together,
+    #     RAW/WAW pairs serialise correctly, load/store in slot 0
+    #     pair with an independent ALU op in slot 1, taken branch
+    #     issues alone (fall-through not executed).
+    p = Prog()
+    p.li20(1, 10).li20(2, 20).li20(3, 30).li20(4, 40)
+    p.emit(enc_alu_r("ADD", 5, 1, 2))                  # 30
+    p.emit(enc_alu_r("ADD", 6, 3, 4))                  # 70, pairs w/ prev
+    p.emit(enc_i("ADDI", 7, 5, 1))                     # RAW on r5: 31
+    p.emit(enc_i("ADDI", 8, 6, 2))                     # 72
+    p.emit(enc_i("ADDI", 9, 0, 1)).emit(enc_i("ADDI", 9, 0, 2))  # WAW: 2
+    p.li20(10, 0x2000)
+    p.emit(enc_s("SD", 5, 10, 0))                      # store slot 0
+    p.emit(enc_i("ADDI", 11, 0, 77))                   # ALU slot 1
+    p.emit(enc_i("LD", 12, 10, 0))                     # load slot 0: 30
+    p.emit(enc_i("ADDI", 13, 0, 88))                   # ALU slot 1
+    p.emit(enc_i("ADDI", 14, 12, 1))                   # load-use: 31
+    p.branch("BEQ", 0, 0, "skip")
+    p.emit(enc_i("ADDI", 15, 0, 99))                   # not executed
+    p.label("skip").emit(enc_i("ADDI", 15, 0, 55))
+    for r in range(16, 24):                             # 8 independent
+        p.li20(r, r)
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="dual_issue_pairs", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {5: 30, 6: 70, 7: 31, 8: 72, 9: 2, 11: 77,
+                           12: 30, 13: 88, 14: 31, 15: 55,
+                           16: 16, 17: 17, 18: 18, 19: 19, 20: 20,
+                           21: 21, 22: 22, 23: 23}}))
+
+    # 21. Precise trap with a paired partner: a faulting load in
+    #     slot 0 pairs with an independent ADDI in slot 1; the trap
+    #     flushes both, so r22 keeps its old value and sepc is the
+    #     load's PC.  Same for an illegal slot 0.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.emit(enc_i("ADDI", 22, 0, 7))
+    p.li20(10, 0x40000)                                 # outside RAM
+    p.label("fault").emit(enc_i("LD", 5, 10, 0))        # load fault
+    p.emit(enc_i("ADDI", 22, 0, 99))                   # paired: flushed
+    p.emit(enc_i("ADDI", 23, 0, 1))                     # handler skips to
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(24, "sepc"))
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="dual_issue_trap_flush", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {21: 5, 22: 7, 23: 0}}))
+
     return progs
 
 

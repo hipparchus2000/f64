@@ -572,7 +572,14 @@ class F64:
                     OP["CSRRWI"], OP["CSRRSI"], OP["CSRRCI"]):
             self._csr(op, rd, rs1, word & 0x7FFF, pc, word)
         elif op == OP["CACHE"]:
-            pass  # cache maintenance is a no-op in a flat-memory model
+            # Flat-memory model: no cache state, but the PMP contract is
+            # architectural (DECISIONS #12, Jeff 18 Dec 2026): CACHE
+            # clean/invalidate/flush is PMP-checked like a store, so
+            # U mode may only maintain lines inside its regions.
+            # Violation traps STORE_ACCESS precisely; other selectors
+            # remain NOPs.
+            if (word & 0x7FFF) in (0, 1, 2):
+                self._pmp_check(a, 1, "store", pc)
         else:
             # STUB: FP_R/FP_R3/FP_MV/FLW/FLD/FSW/FSD, VLD/VST/V_R/V_R2/
             # V_BCAST/V_I, LR/SC/AMO, XCRYPTO and all reserved opcodes

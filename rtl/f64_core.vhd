@@ -891,13 +891,20 @@ begin
         -- address (F64-ISA.md section 11).  The operation itself runs
         -- in MEM (in order against older stores); younger fetches are
         -- flushed and refetched.  Other selectors and non-RAM addresses
-        -- are NOPs, matching the golden model (no trap).  No PMP check:
-        -- flagged for Jeff in docs/DECISIONS.md.
+        -- are NOPs, matching the golden model.  PMP-checked like a
+        -- store (DECISIONS #12, Jeff 18 Dec 2026): U mode may only
+        -- maintain lines inside its PMP regions; violation traps
+        -- precisely with cause 7 (store access fault), tval = address.
         if imm15 >= 0 and imm15 <= 2 then
-          ex_cache_op <= imm15 + 1;
-          ex_addr <= opa;
-          ex_redirect <= '1';
-          ex_target <= idex_pc_r + 4;
+          if pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, opa, 1) then
+            ex_trap <= '1'; ex_cause <= to_unsigned(7, 64);
+            ex_tval <= opa;
+          else
+            ex_cache_op <= imm15 + 1;
+            ex_addr <= opa;
+            ex_redirect <= '1';
+            ex_target <= idex_pc_r + 4;
+          end if;
         end if;
       else
         -- FP/SIMD/atomics/crypto/reserved: illegal in Stage 1.

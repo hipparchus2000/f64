@@ -624,6 +624,34 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {5: 1, 6: 2, 7: 3, 20: 1}}))
 
+    # 19. CACHE is PMP-checked like a store (DECISIONS #12): U mode
+    #     maintains lines inside its 64 KiB RWX region, then CACHE
+    #     invalidate of the UART address (no matching region) traps
+    #     precisely, cause 7, stval = address; the denied op and the
+    #     following instruction do not retire.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(1, 8191).emit(csrrw(0, 0x3B0, 1))            # pmpaddr0: 64K@0
+    p.li20(1, 0x1F).emit(csrrw(0, 0x3A0, 1))            # pmpcfg0 RWX NAPOT
+    p.li20_label(1, "user").emit(csrrw(0, "sepc", 1))
+    p.emit(csrrs(2, "sstatus")).emit(enc_i("ANDI", 2, 2, -5))  # SPP=U
+    p.emit(csrrw(0, "sstatus", 2)).emit(ERET)
+    p.label("user")
+    p.li20(3, 0x4000)
+    p.emit(cache_op(0, 3)).emit(cache_op(1, 3)).emit(cache_op(2, 3))
+    p.emit(enc_i("ADDI", 22, 0, 7))
+    p.emit(enc_u("LUI", 3, 0x10000))                    # UART 0x10000000
+    p.emit(cache_op(1, 3))                              # PMP trap cause 7
+    p.emit(enc_i("ADDI", 22, 0, 99))
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(23, "stval"))
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="cache_pmp_user", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {21: 7, 22: 7, 23: 0x10000000}}))
+
     return progs
 
 

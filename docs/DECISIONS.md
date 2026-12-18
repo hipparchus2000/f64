@@ -182,17 +182,19 @@ the ISA left open. **Flagged for Jeff.**
 - **`CACHE` semantics:** executes in MEM in program order; clean =
   write back if dirty, keep line; invalidate = drop line, **dirty
   data discarded** (DMA semantics); flush = clean then invalidate.
-  Non-RAM addresses and selectors other than 0/1/2 are NOPs (matching
-  the golden model, which treats `CACHE`/`FENCE.I` as NOPs in flat
-  memory — note the model therefore cannot predict invalidate-of-dirty,
-  which is directed-tested in RTL only). **No PMP check on `CACHE`**:
-  a U-mode app could clean/invalidate lines outside its PMP region.
-  That can only affect performance/coherence of lines it cannot read
-  or write (invalidate discarding another context's dirty data is
-  the sharp edge). Smallest fix if Jeff wants it: PMP-check the
-  address for write permission and trap cause 7, or make `CACHE`
-  S-mode only. Not done unilaterally because either changes the ISA
-  contract.
+  Non-RAM addresses and selectors other than 0/1/2 are NOPs (the
+  golden model has no cache state, so it cannot predict
+  invalidate-of-dirty, which is directed-tested in RTL only).
+  **`CACHE` is PMP-checked like a store** — Jeff's decision
+  18 Dec 2026 ("fix it now rather than later"): the address must
+  have write permission under PMP, so U mode may only maintain
+  lines inside its own regions; violation traps precisely with
+  cause 7 (store access fault), `stval` = address. This closes
+  the hole where a U-mode app could invalidate another context's
+  dirty lines or flush lines for cache-timing side channels.
+  Implemented in golden model and RTL; U-mode allowed/denied
+  directed tests in `tests/instruction_suite.py` and the GHDL
+  harness (`cache_pmp_user`).
 - **`FENCE.I`** invalidates the whole I-cache (no by-address form in
   the ISA) and serialises. **`FENCE`** remains a NOP (single core,
   in-order, TSO: nothing to order against yet; it does not clean the

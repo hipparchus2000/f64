@@ -570,7 +570,11 @@ numbering echoes RISC-V supervisor space deliberately.
 System instructions (opcode 0x40, funct in imm15): `ECALL` (0),
 `EBREAK` (1), `WFI` (2), `ERET` (3), `FENCE` (4), `FENCE.I` (5),
 `SFENCE.VMA` (6). `CACHE` (0x47): imm15 selects clean (0) /
-invalidate (1) / clean+invalidate (2) by address in rs1.
+invalidate (1) / clean+invalidate (2) by address in rs1. `CACHE`
+is PMP-checked like a store (DECISIONS #12): U mode may only
+maintain lines inside its PMP regions; violation traps store
+access fault (cause 7), `stval` = address. Other selectors are
+NOPs.
 
 The Stage 1 golden model implements this CSR file (including
 `stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0),

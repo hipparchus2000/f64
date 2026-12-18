@@ -78,8 +78,10 @@ diffed against this core and the golden model.
   stores, and serialises younger fetches. Clean writes a dirty line
   back and keeps it; invalidate drops the line, discarding dirty data
   by design (DMA semantics); flush is clean+invalidate. Non-RAM
-  addresses and other selectors are NOPs, matching the golden model;
-  there is no PMP check on `CACHE` (flagged in `docs/DECISIONS.md`).
+  addresses and other selectors are NOPs, matching the golden model.
+  `CACHE` is PMP-checked like a store in EX (DECISIONS #12): U mode
+  may only maintain lines inside its regions; violation traps
+  precisely, cause 7, `stval` = address (directed `cache_pmp_user`).
   `FENCE.I` invalidates the whole I-cache and serialises.
   I/D coherence is **not** automatic (ISA §10): after writing code,
   software issues `CACHE clean` over the range, then `FENCE.I` —

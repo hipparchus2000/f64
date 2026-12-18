@@ -422,6 +422,62 @@ handler:
     check(cpu.regs[18] == CAUSE["LOAD_ACCESS"],
           "PMP: U load with no matching region faults (cause 5)")
 
+    # CACHE PMP (DECISIONS #12, Jeff 18 Dec 2026): U mode may maintain
+    # lines inside its RWX region; CACHE on an address outside traps
+    # store-access (cause 7) precisely, stval = address.
+    src = """
+        li    a0, 0x1FFFFF
+        csrw  pmpaddr0, a0
+        li    a0, 0x1F
+        csrw  pmpcfg0, a0
+        la    a0, handler
+        csrw  stvec, a0
+        la    a0, user
+        csrw  sepc, a0
+        li    a0, 4
+        csrw  sstatus, a0
+        eret
+user:   li    a1, 0x4000
+        cache clean, (a1)
+        cache invalidate, (a1)
+        cache flush, (a1)
+        addi  a2, zero, 7
+        li    a1, 0x10000000
+        cache invalidate, (a1)
+        addi  a2, zero, 99
+        ebreak
+handler:
+        csrr  s2, scause
+        csrr  s3, stval
+        csrw  stvec, zero
+        ebreak
+    """
+    cpu, result = run_src(src, dispatch=True)
+    check(cpu.regs[12] == 7,
+          "PMP: U CACHE inside region allowed, denied op not retired")
+    check(cpu.regs[18] == CAUSE["STORE_ACCESS"],
+          "PMP: U CACHE outside region traps cause 7")
+    check(cpu.regs[19] == 0x10000000,
+          "PMP: U CACHE trap stval = address")
+
+    # Locked R+X region also denies S-mode CACHE (like a store).
+    cpu = F64(mem_size=1 << 20)
+    words, _ = assemble("""
+        li    a0, 0x1FFFFF
+        csrw  pmpaddr0, a0
+        li    a0, 0x9D
+        csrw  pmpcfg0, a0
+        li    a1, 0x4000
+        cache clean, (a1)
+    """)
+    cpu.load_program(words)
+    try:
+        cpu.run(max_steps=100)
+        check(False, "PMP locked region should deny S CACHE")
+    except Trap as t:
+        check(t.cause == CAUSE["STORE_ACCESS"],
+              "PMP: locked R+X region denies S CACHE (cause 7)")
+
     cpu = F64(mem_size=1 << 20)
     words, _ = assemble("""
         li    a0, 0x1FFFFF

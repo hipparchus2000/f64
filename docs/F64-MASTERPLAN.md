@@ -22,13 +22,12 @@ silicon.*
 
 Jeff asked what I think. Here it is, before the detail:
 
-1. **Multicore: yes, but late, and asymmetric.** Two cores is the
-   right first step, and they should not be two out-of-order cores —
-   that will not fit the FPGA boards we can afford, and LenaOS does
-   not need it. One big core (the Stage 3 OOO) plus one or two small
-   in-order cores (the Stage 1/2 core we already have, reused) gives
-   LenaOS exactly the parallelism it can use: UI/browser on the big
-   core, inference and background work on the little ones. Symmetric
+1. **Multicore: yes, but last, and asymmetric.** Jeff's spine
+   (§1.1) ends with four cores later; the honest shape is
+   1×OOO + 3×little in-order on FPGA (proving coherence first at
+   1+1), because four OOO cores will not fit the boards we can
+   afford and LenaOS does not need them. UI/browser on the big
+   core, inference/network/background on the little ones. Symmetric
    4×OOO is an ASIC-era question, not an FPGA one.
 2. **GPU: a blitter first, a compute array second, a shader GPU
    never** (on this project, at this scale). LenaOS does not need
@@ -54,9 +53,99 @@ Jeff asked what I think. Here it is, before the detail:
    *in parallel* with Stage 3, not after Stage 6.
 5. **Sequence is sacred:** LenaOS 1.0 beta and f00 Tang bring-up
    first (both are Jeff-gated and nearly there), f64 stages in the
-   2-hourly background stream, multicore and GPU only after LenaOS
-   boots single-core on FPGA. A multicore GPU SoC that never boots
-   an OS is a sculpture. One core booting LenaOS is a computer.
+   2-hourly background stream, then Jeff's spine (§1.1): single-core
+   OOO proven → blitter → inference accelerator → four cores later.
+   A multicore GPU SoC that never boots an OS is a sculpture. One
+   core booting LenaOS is a computer.
+
+### 1.1 The spine (Jeff's sequence, adopted)
+
+Jeff, 18 Dec 2026: *"so we do single core OOO first, try that
+maybe. Add in blitter etc. Try the Inference accelerator. Then four
+core later? something like that?"*
+
+Yes — something exactly like that. This is adopted as the
+masterplan's recommended spine, with the supporting stages slotted
+between the four headline phases:
+
+| Phase | Headline | What slots in around it | "Try that" exit criterion (measurable proof) |
+|---|---|---|---|
+| **P1** | **Single-core OOO, prove it** (Stage 3) | Cranelift backend in parallel; FP/SIMD/VDOT + atomics (Stage 4); paging/TLB + SMP-shaped interrupt controller (Stage 5); SoC/DDR/UART/SD/HDMI/Ethernet/PS2 + boot ROM (Stage 6); LenaOS milestones 1–5 | Constrained-random commit-trace identical to golden model over millions of instructions; IPC×Fmax measured vs Stage 2 on same memory system; LenaOS desktop/browser booting on FPGA single-core. No blitter, no accelerator, no second core until this is true |
+| **P2** | **Blitter / 2D acceleration** (Stage 8a) | LenaOS compositor driver, bit-exact software fallback | Desktop/browser scrolling measurably smoother and CPU utilisation measurably lower at same resolution, bit-exact pixels vs software path, scanout+blitter bandwidth accounted |
+| **P3** | **Inference accelerator** (Stage 8b int8 matmul block; design may start earlier per §8.4.1) | LenaOS inference dispatch, descriptor validation, VDOT fallback | Measured time-to-first-token and tokens/second vs in-core VDOT and vs Pi 5, published honestly; fallback path still passes tolerance tests with accelerator absent/disabled |
+| **P4** | **Four-core multicore, later** (Stage 7 grown up) | Coherence (snooping MESI), IPIs, TLB shootdown, LenaOS threading/affinity | TSO litmus tests pass; lock/queue stress on FPGA; inference/background off UI core with measured UI latency improvement; deterministic boot of all cores |
+
+**Testing Jeff's sequence honestly — where it holds, where it
+needs help:**
+
+- **It holds on ordering.** OOO first is right: it is the core
+  everything else attaches to, and proving it single-core keeps the
+  bug space one-dimensional. Blitter before inference accelerator
+  is right: smaller, bit-exact, immediately visible in the desktop,
+  and it teaches the DMA/command-ring/completion-interrupt pattern
+  the inference block then reuses. Multicore last is right:
+  coherence bugs on top of an unproven core/SoC would be
+  undebuggable, and by P4 the DMA discipline, interrupt controller
+  and LenaOS dispatch patterns already exist.
+- **Four cores needs a shape decision Jeff has not yet made.**
+  Four OOO cores do not fit Arty 100T/ULX3S alongside a SoC (§9,
+  estimate). "Four-core later" realistically means **1×OOO +
+  3×little in-order** on FPGA (tight, per-demonstration
+  configuration, blitter/tensor block possibly shrunk), or
+  **4×in-order/superscalar** as a symmetric configuration without
+  the big core, or four symmetric cores on a bigger FPGA/ASIC.
+  Recommendation: 1+3 asymmetric — UI/browser big, inference,
+  network/media and house/background on the three little cores —
+  flagged as a decision point (§12). The intermediate step
+  1×OOO + 1×little (§7) remains the de-risking move inside P4:
+  prove coherence with two cores, then replicate the little core.
+  Jumping straight to four makes coherence verification
+  four-dimensional on day one.
+- **Dependencies that must be designed early even though they land
+  late** (the spine fails without these):
+  - *Paging before LenaOS sandbox granularity* (Stage 5 in P1):
+    LenaOS can boot on PMP, but app sandboxing wants page tables;
+    `SFENCE.VMA` semantics frozen in P1 because P4 shootdown
+    depends on them.
+  - *Interrupt controller SMP-shaped from P1* (§5): per-core timer,
+    IPI routing, external interrupt affinity — retrofitting IPIs
+    in P4 would mean redesigning P1 infrastructure.
+  - *Cache/bus architecture that does not paint multicore into a
+    corner:* private L1s + shared L2 as coherence point from the
+    first SoC build, even with one core attached; DMA masters
+    (blitter P2, inference P3) arbitrated through L2 with the same
+    descriptor-validation discipline P4 coherence will assume;
+    cache line size, `CACHE` ops and TSO semantics frozen before
+    P2, because P2/P3 DMA and P4 coherence both build on them.
+  - *Atomics in P1* (Stage 4, single-core verified): LR/SC/AMO
+    semantics and forward-progress guarantee proven before
+    contention exists.
+  - *Accelerator interface designed in P1* (§8.4.1 Option C):
+    command ring, descriptor format, capability register and
+    permission model specified while VDOT is fresh, even if P3
+    RTL lands later — Jeff's "part of it earlier" absorbed into
+    the spine without breaking it.
+  - *Cranelift in parallel with P1* (§6.3): the spine's headline
+    phases are RTL; the compiler is the long pole running beside
+    P1, not a phase after it.
+- **One reordering I would recommend, small:** within P1, bring
+  the SoC/DDR/UART milestone forward using the existing Stage 2
+  core (hello UART on FPGA, bandwidth/latency measured) *while*
+  OOO is still in simulation. Jeff's spine says OOO first, and it
+  stays first as the headline — but de-risking DDR and measuring
+  the memory system early costs few sessions, informs OOO cache/
+  MSHR sizing with real numbers, and means P1's exit criterion
+  (LenaOS on FPGA) is not hostage to first-silicon DDR surprises.
+  Flagged, not assumed (§12).
+- **Resource budget per phase (estimates, §9):** P1 OOO+FP/SIMD+SoC
+  is already most of an Arty 100T — parameterise (ROB 96, L2
+  256 KiB) and accept per-demonstration configurations. P2 blitter
+  +2–5k LUTs, line-buffer BRAM. P3 tensor block DSP-bound,
+  32 MAC/cycle first, sized to leftovers. P4 three little cores
+  +24–45k LUTs (estimate) — the phase most likely to force a
+  bigger board, a shrunk configuration, or the ASIC conversation.
+  Each phase gate includes a fit/timing report; a phase that does
+  not fit does not silently eat the next phase's budget.
 
 The rest of this document is the working-out.
 
@@ -1006,7 +1095,15 @@ Flagged clearly, none pre-decided by this document:
    or on the second core? *Recommendation: second core — LenaOS
    parallelism is real, single-thread gains are not — but measure
    first.*
-9. **ASIC/partner horizon:** whether f64 ever aims at tape-out via
+9. **Four-core shape (§1.1, §7.2):** 1×OOO + 3×little
+   (recommended), 4×in-order symmetric configuration, or four
+   symmetric cores deferred to bigger FPGA/ASIC. Includes whether
+   P4 proves coherence at 1+1 first (recommended) or goes straight
+   to four.
+10. **Early SoC de-risking within P1 (§1.1):** Stage 2 core on FPGA
+    for DDR/UART/bandwidth measurement while OOO is in simulation
+    (recommended), vs strict OOO-first with hardware after.
+11. **ASIC/partner horizon:** whether f64 ever aims at tape-out via
    partnership/sponsor, which would change core-count, tensor-array
    and SRAM decisions now. *Recommendation: design so it could,
    spend as if it won't.*
@@ -1030,25 +1127,23 @@ cannibalise the work Jeff has already sequenced:
   2-hourly stream; Option A RTL only on Jeff's explicit decision.
 - **Stage order summary:**
 
-| Stage | Deliverable | Effort (sessions, estimate) | Gate |
+Jeff's spine (§1.1) as phases, stages slotted between:
+
+| Phase | Deliverable | Effort (sessions, estimate) | Exit criterion ("try that") |
 |---|---|---|---|
-| 1–2 | In-order + caches + dual issue | done | — |
-| 3 | OOO core, non-blocking caches, predictor | 20–40 | Random commit-trace vs model; IPC×Fmax vs Stage 2 |
-| 3∥ | Cranelift backend (parallel) | 10–20 | Bare-metal Rust on model → RTL → FPGA |
-| 4 | FP + SIMD/VDOT + atomics (+crypto if LUTs) | 10–20 | TestFloat; VDOT kernels vs model |
-| 4.5? | Early tensor block (Option A only) | 10–18 early | Bare-metal inference demo; bandwidth measured |
-| 5 | Paging/TLB, interrupt controller (SMP-shaped) | 5–10 | Sandbox granularity; shootdown semantics specified |
-| 6 | SoC, DDR, peripherals, boot ROM, LenaOS milestones 1–5 | 20–40 across tracks | LenaOS desktop/browser/inference on FPGA |
-| 7 | Multicore: 1×OOO + 1×little, MESI snooping, IPI | 10–20 | Litmus tests; inference off UI core, measured |
-| 8a | 2D blitter/compositor | 5–10 | Smoother desktop, lower CPU, bit-exact |
-| 8b | Tensor/NPU inference block (or 4.5 grown up) | 13–30 by option | Time-to-first-token + tokens/s vs VDOT vs Pi 5 |
+| done | Stages 1–2: in-order + caches + dual issue | — | — |
+| **P1** | Stage 3 OOO + non-blocking caches + predictor; Cranelift in parallel; Stage 4 FP/SIMD/VDOT + atomics; Stage 5 paging/TLB + SMP-shaped interrupt controller; Stage 6 SoC/DDR/peripherals/boot ROM; LenaOS milestones 1–5 | 65–130 across tracks (OOO 20–40, Cranelift 10–20, FP/SIMD 10–20, paging 5–10, SoC/BSP 20–40) | Random commit-trace vs model; IPC×Fmax vs Stage 2; TestFloat; LenaOS desktop/browser on FPGA single-core |
+| **P2** | Stage 8a 2D blitter/compositor + LenaOS driver | 5–10 | Smoother desktop, lower CPU, bit-exact, bandwidth accounted |
+| **P3** | Stage 8b tensor/NPU inference block (design/interface may start in P1, §8.4.1; early RTL Option A = Stage 4.5, 10–18 early) | 13–30 by option | Time-to-first-token + tokens/s vs VDOT vs Pi 5; fallback verified |
+| **P4** | Four cores later: prove coherence 1×OOO + 1×little (MESI snooping, IPI, shootdown), then replicate to 1+3 | 15–30 (1+1: 10–20; replication + threading 5–10) | Litmus tests; FPGA lock/queue stress; measured UI latency with inference/background offloaded |
 | 8c? | Fixed-function video assist | 5–15 | Only if Jeff wants media on f64 |
 
-- **Stopping points are respectable:** after Stage 6 milestone 3,
-  Jeff has a computer of his own design booting his own OS. After
-  Stage 7, it multitasks. After 8a/8b, it composites and infers
-  with dedicated hardware. Every stage after that is gravy, and
-  the plan is written so gravy never blocks dinner.
+- **Stopping points are respectable:** after P1, Jeff has a
+  computer of his own design booting his own OS. After P2 it
+  composites in hardware, after P3 it infers with dedicated
+  hardware, after P4 it multitasks across four cores. Every phase
+  gate is a place the project can pause with a working machine,
+  and the plan is written so gravy never blocks dinner.
 
 ---
 

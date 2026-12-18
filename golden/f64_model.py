@@ -2,7 +2,8 @@
 """f00/64 ("f64") golden ISA model -- executable specification.
 
 This is the reference the VHDL will be diffed against (commit trace:
-PC, rd, value; rd = 32+vd for an FP-register write).  It implements
+PC, rd, value; rd = 32+vd for a v-register write with the full
+128-bit value, rd = 64+kd for a mask-register write).  It implements
 the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
 
   IMPLEMENTED   ALU register/immediate (incl. mul/div, rotates, clz/ctz/
@@ -20,8 +21,15 @@ the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
                 FSQRT/FMIN/FMAX/FEQ/FLT/FLE/FSGNJ*, FMADD family,
                 FCVT (fp<->fp, fp<->i32/u32/i64/u64 saturating),
                 FMV bit moves, FCLASS, fcsr flags/rounding/FTZ,
-                sstatus.FS gating, NaN-boxed f32 in 128-bit v regs.
-  STUBBED       128-bit SIMD, atomics, crypto extension and
+                sstatus.FS gating, NaN-boxed f32 in 128-bit v regs,
+                and (Stage 4b, 18 Dec 2026) 128-bit SIMD: VLD/VST
+                (masked), V_R/V_R2 lane arithmetic incl. VDOT.S8 /
+                VDOT.U8S8, VSHUFFLE, VFMA f32x4/f64x2, saturating /
+                widening / narrowing ops, interleave/deinterleave,
+                broadcast, immediate splat/shifts, mask registers
+                k0-k7 with compare-to-mask and mask logic,
+                sstatus.VS gating.
+  STUBBED       atomics, crypto extension and
                 paging/MMU/TLB: *specified* in F64-ISA.md (later
                 stages) but trap illegal here.  Do not read stub
                 behaviour as architectural intent beyond "traps for now".
@@ -71,7 +79,7 @@ OP = {
     "FLW": 0x30, "FLD": 0x31, "FSW": 0x32, "FSD": 0x33,
     "FP_R": 0x34, "FP_R3": 0x35, "FP_MV": 0x36,
     # 0x37 reserved
-    # SIMD 128-bit -- specified, STUB in this model
+    # SIMD 128-bit -- Stage 4b implemented (docs/DECISIONS.md #15)
     "VLD": 0x38, "VST": 0x39, "V_R": 0x3A, "V_R2": 0x3B,
     "V_BCAST": 0x3C, "V_I": 0x3D,
     # 0x3E, 0x3F reserved
@@ -143,8 +151,48 @@ FUNCT_FP_MV = {
 FP_FLAG = {"NV": 1 << 4, "DZ": 1 << 3, "OF": 1 << 2,
            "UF": 1 << 1, "NX": 1 << 0}
 # sarch layout (DECISIONS #14): bit0 FP, bit1 SIMD, bit2 atomics,
-# bit3 crypto, bits[15:8] VLEN in bytes (0 until SIMD lands).
-SARCH = 0x0001
+# bit3 crypto, bits[15:8] VLEN in bytes.  Stage 4b: FP + SIMD,
+# VLEN 16 -> 0x1003.
+SARCH = 0x1003
+
+# --------------------------------------------------------------------------
+# SIMD encoding (Stage 4b; docs/F64-ISA.md section 8, DECISIONS #15)
+#
+# V format (V_R 0x3A, V_R2 0x3B, V_BCAST 0x3C): vd[24:20] vs1[19:15]
+# vs2[14:10] funct[9:0], funct[9:7] = element width code
+# (0=i8, 1=i16, 2=i32, 3=i64, 4=f32, 5=f64, 6-7 illegal),
+# funct[6:3] = operation, funct[2:0] = governing mask register
+# (k0 = all-ones = unmasked; inactive lanes undisturbed).
+# VLD/VST (0x38/0x39): vd/vs[24:20] rs1[19:15] imm12[14:3]
+# mask[2:0]; byte offset = sext(imm12) << 4 (16-byte alignment).
+# V_I (0x3D): vd[24:20] vs1[19:15] imm5[14:10] funct[9:0] as V.
+# --------------------------------------------------------------------------
+
+V_WIDTH = {"I8": 0, "I16": 1, "I32": 2, "I64": 3, "F32": 4, "F64": 5}
+V_WIDTH_BITS = {0: 8, 1: 16, 2: 32, 3: 64, 4: 32, 5: 64}
+FUNCT_V_R = {
+    "VADD": 0, "VSUB": 1, "VMUL": 2, "VMIN": 3, "VMAX": 4,
+    "VAND": 5, "VOR": 6, "VXOR": 7, "VSLL": 8, "VSRL": 9,
+    "VSRA": 10, "VCMP_EQ": 11, "VCMP_LT": 12, "VSHUFFLE": 13,
+    "VDOT": 14, "VFMA": 15,
+}
+FUNCT_V_R2 = {
+    "VADD_SAT": 0, "VSUB_SAT": 1, "VMUL_WIDE": 2, "VQMOVN": 3,
+    "VDOT_U8S8": 4, "VABS": 5, "VNOT": 6,
+    "VINTERLEAVE": 7, "VDEINTERLEAVE": 8,
+    # 9..15 reserved (extract/insert/horizontal: later, DECISIONS #15)
+}
+# V_BCAST funct[6:3] = source kind: 0 GPR, 1 FP scalar (low bits of
+# vs1), 2 vector element (index in vs2 field [3:0], [4] must be 0).
+V_BCAST_KIND = {"GPR": 0, "FP": 1, "ELEM": 2}
+FUNCT_V_I = {
+    "VSPLAT": 0, "VSLL_I": 1, "VSRL_I": 2, "VSRA_I": 3,
+    # 4..7 reserved
+    "KAND": 8, "KOR": 9, "KXOR": 10, "KNOT": 11,
+    "KMOV_K_X": 12, "KMOV_X_K": 13,
+    # 14..15 reserved
+}
+MASK128 = (1 << 128) - 1
 
 # Stage 1 boot / MMIO map (docs/DECISIONS.md #10): reset PC 0, RAM at 0,
 # UART data (TX write / RX read) and status.  Board/DDR map is deferred.
@@ -193,7 +241,7 @@ CSR = {
     **{f"pmpaddr{i}": 0x3B0 + i for i in range(8)},
     "cycle": 0xC00, "time": 0xC01, "instret": 0xC02,
     "hartid": 0xF14,
-    # Feature discovery: SARCH above (Stage 4a: FP present, VLEN 0).
+    # Feature discovery: SARCH above (Stage 4b: FP+SIMD, VLEN 16).
     "sarch": 0xF15,
 }
 CSR_BY_NUM = {v: k for k, v in CSR.items()}
@@ -642,6 +690,48 @@ def enc_fp_mv(mnemonic, rd, rs1, rm="DYN"):
     return enc_r("FP_MV", rd, rs1, 0, funct)
 
 
+def enc_v(op_name, mnemonic, vd, vs1, vs2, width="I32", mask=0):
+    """V_R / V_R2 instruction word."""
+    table = FUNCT_V_R if op_name == "V_R" else FUNCT_V_R2
+    funct = (V_WIDTH[width] << 7) | (table[mnemonic] << 3) | mask
+    return enc_r(op_name, vd, vs1, vs2, funct)
+
+
+def enc_vld(vd, rs1, byte_offset, mask=0):
+    assert byte_offset % 16 == 0, "VLD offset must be 16-aligned"
+    imm12 = byte_offset >> 4
+    assert -2048 <= imm12 <= 2047, "VLD offset out of range"
+    return ((OP["VLD"] << 25) | (vd << 20) | (rs1 << 15)
+            | ((imm12 & 0xFFF) << 3) | mask)
+
+
+def enc_vst(vs, rs1, byte_offset, mask=0):
+    assert byte_offset % 16 == 0, "VST offset must be 16-aligned"
+    imm12 = byte_offset >> 4
+    assert -2048 <= imm12 <= 2047, "VST offset out of range"
+    return ((OP["VST"] << 25) | (vs << 20) | (rs1 << 15)
+            | ((imm12 & 0xFFF) << 3) | mask)
+
+
+def enc_vbcast(vd, src, kind="GPR", width="I32", mask=0, index=0):
+    funct = (V_WIDTH[width] << 7) | (V_BCAST_KIND[kind] << 3) | mask
+    vs2 = index if kind == "ELEM" else 0
+    return enc_r("V_BCAST", vd, src, vs2, funct)
+
+
+def enc_vi(mnemonic, vd, vs1, imm5, width="I32", mask=0):
+    funct = (V_WIDTH[width] << 7) | (FUNCT_V_I[mnemonic] << 3) | mask
+    return ((OP["V_I"] << 25) | (vd << 20) | (vs1 << 15)
+            | ((imm5 & 0x1F) << 10) | funct)
+
+
+def enc_k(mnemonic, kd, ks1, ks2=0):
+    """Mask-logic word (V_I funct space, width/mask fields zero).
+    KMOV_K_X: kd, GPR rs1 in vs1 field.  KMOV_X_K: GPR rd in vd
+    field, ks1 in vs1 field low 3 bits."""
+    return enc_vi(mnemonic, kd, ks1, ks2, width="I8", mask=0)
+
+
 def enc_i(op_name, rd, rs1, imm15):
     return ((OP[op_name] << 25) | (rd << 20) | (rs1 << 15)
             | (imm15 & 0x7FFF))
@@ -690,8 +780,8 @@ class Trap(Exception):
 
 class F64:
     """Golden model.  Flat RAM at 0 plus UART MMIO; S/U modes, PMP,
-    scalar FP (Stage 4a), opt-in trap/interrupt dispatch.  No
-    paging/SIMD/atomics/crypto yet (later stages)."""
+    scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), opt-in trap/
+    interrupt dispatch.  No paging/atomics/crypto yet."""
 
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
                  dispatch_traps=False, uart_in=b""):
@@ -699,6 +789,7 @@ class F64:
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
         self.vregs = [0] * 32         # 128-bit v0..v31 (scalar FP low)
+        self.kregs = [0xFFFF] + [0] * 7   # mask k0..k7, k0 all-ones
         self.pc = pc
         self.mode = "S"               # reset enters S, PC 0 (DECISIONS #10)
         self.dispatch_traps = dispatch_traps
@@ -706,10 +797,11 @@ class F64:
         # Reset stimecmp to "never" so no spurious timer interrupt fires
         # before software arms it (time starts at 0).
         self.csrs["stimecmp"] = MASK64
-        self.csrs["sarch"] = SARCH    # FP present (Stage 4a), VLEN 0
+        self.csrs["sarch"] = SARCH    # FP+SIMD present, VLEN 16
         self.instret = 0
-        # (pc, rd, value) commit trace; rd = 32+vd for FP writes,
-        # -1 for stores/branches and other non-writing instructions.
+        # (pc, rd, value) commit trace; rd = 32+vd for v writes
+        # (128-bit value), 64+kd for mask writes, -1 for stores/
+        # branches and other non-writing instructions.
         self.trace = []
         # UART: transmitted bytes are captured; received bytes are a queue.
         # uart_in may be assigned bytes/list/bytearray at any time; loads
@@ -803,6 +895,12 @@ class F64:
             raise Trap(cause, epc, addr)
         self._pmp_check(addr, size, kind, epc)
         if kind in ("load", "store") and addr in (UART_DATA, UART_STATUS):
+            if size > 8:
+                # No vector MMIO (DECISIONS #15): VLD/VST to the UART
+                # registers access-fault like any other MMIO.
+                cause = (CAUSE["LOAD_ACCESS"] if kind == "load"
+                         else CAUSE["STORE_ACCESS"])
+                raise Trap(cause, epc, addr)
             if kind == "store" and addr == UART_STATUS:
                 raise Trap(CAUSE["STORE_ACCESS"], epc, addr)  # read-only
             return
@@ -847,6 +945,29 @@ class F64:
             self.csrs["fcsr"] |= flags & 0x1F
         # Any committed FP instruction marks FS Dirty (3).
         self.csrs["sstatus"] = (self.csrs["sstatus"] | SSTATUS["FS"]) \
+            & SSTATUS_MASK
+
+    def _wr_vec(self, vd, value128, pc):
+        value128 &= MASK128
+        self.vregs[vd] = value128
+        self.trace.append((pc, 32 + vd, value128))
+
+    def _wr_mask(self, kd, value, pc):
+        value &= 0xFFFF
+        if kd != 0:                   # k0 hardwired all-ones
+            self.kregs[kd] = value
+            self.trace.append((pc, 64 + kd, value))
+        else:
+            self.trace.append((pc, 64, 0))
+
+    def _vec_dirty(self, flags=0, fp=False):
+        if flags:
+            self.csrs["fcsr"] |= flags & 0x1F
+        # Any committed vector instruction marks VS Dirty; a vector
+        # FP-arithmetic instruction also marks FS Dirty (it touches
+        # fcsr), DECISIONS #15.
+        bits = SSTATUS["VS"] | (SSTATUS["FS"] if fp else 0)
+        self.csrs["sstatus"] = (self.csrs["sstatus"] | bits) \
             & SSTATUS_MASK
 
     # -- interrupts ----------------------------------------------------------
@@ -1042,6 +1163,9 @@ class F64:
         elif op in (OP["FLW"], OP["FLD"], OP["FSW"], OP["FSD"],
                     OP["FP_R"], OP["FP_R3"], OP["FP_MV"]):
             self._fp(op, rd, rs1, rs2, funct, imm15, pc, word)
+        elif op in (OP["VLD"], OP["VST"], OP["V_R"], OP["V_R2"],
+                    OP["V_BCAST"], OP["V_I"]):
+            self._vector(op, rd, rs1, rs2, funct, pc, word)
         elif op == OP["SYSTEM"]:
             npc = self._system(word & 0x7FFF, rd, rs1, pc, word)
         elif op in (OP["CSRRW"], OP["CSRRS"], OP["CSRRC"],
@@ -1057,8 +1181,7 @@ class F64:
             if (word & 0x7FFF) in (0, 1, 2):
                 self._pmp_check(a, 1, "store", pc)
         else:
-            # STUB: VLD/VST/V_R/V_R2/V_BCAST/V_I (SIMD, Stage 4b),
-            # LR/SC/AMO, XCRYPTO and all reserved opcodes trap
+            # STUB: LR/SC/AMO, XCRYPTO and all reserved opcodes trap
             # illegal until their stages land (F64-ISA.md).
             raise Trap(CAUSE["ILLEGAL"], pc, word)
 
@@ -1255,6 +1378,392 @@ class F64:
             return _fp_box(fmt, a["raw"]), flags
         pick_a = cmp > 0 if want_max else cmp < 0
         return _fp_box(fmt, a["raw"] if pick_a else b["raw"]), flags
+
+    # -- SIMD (Stage 4b, DECISIONS #15) ------------------------------------
+    def _vector(self, op, rd, rs1, rs2, funct, pc, word):
+        """128-bit SIMD.  Traps illegal while sstatus.VS = 0 (lazy
+        vector-state save, mirroring FS); FP-width arithmetic also
+        requires FS != 0 because it touches fcsr.  Masked-off lanes
+        are undisturbed (compare-to-mask writes 0 there instead).
+        No partial state change on any trap: results are computed
+        fully before the single register write."""
+        if not (self.csrs["sstatus"] & SSTATUS["VS"]):
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        ftz = bool(self.csrs["fcsr"] & (1 << 8))
+        width = (funct >> 7) & 0x7
+        operation = (funct >> 3) & 0xF
+        mask_reg = funct & 0x7
+        kmask = self.kregs[mask_reg]        # k0 reads all-ones
+
+        def illegal():
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+
+        def fp_gate():
+            if not (self.csrs["sstatus"] & SSTATUS["FS"]):
+                illegal()
+            rm = (self.csrs["fcsr"] >> 5) & 0x7
+            if rm > 4:
+                illegal()
+            return rm
+
+        # ---- VLD / VST ------------------------------------------------
+        if op in (OP["VLD"], OP["VST"]):
+            imm12 = _sext((word >> 3) & 0xFFF, 12)
+            addr = (self.regs[rs1] + (imm12 << 4)) & MASK64
+            active = [i for i in range(16) if (kmask >> i) & 1]
+            if active:
+                if addr % 16:
+                    cause = (CAUSE["MISALIGNED_LOAD"] if op == OP["VLD"]
+                             else CAUSE["MISALIGNED_STORE"])
+                    raise Trap(cause, pc, addr)
+                kind = "load" if op == OP["VLD"] else "store"
+                for i in active:
+                    # Masked-off byte lanes do not fault (ISA 8.1):
+                    # PMP and bus checks cover active bytes only.
+                    self._pmp_check(addr + i, 1, kind, pc)
+                    if addr + i >= self.mem_size:
+                        # Includes all MMIO: no vector MMIO.
+                        cause = (CAUSE["LOAD_ACCESS"]
+                                 if op == OP["VLD"]
+                                 else CAUSE["STORE_ACCESS"])
+                        raise Trap(cause, pc, addr)
+            if op == OP["VLD"]:
+                result = self.vregs[rd]
+                for i in active:
+                    result = (result & ~(0xFF << (8 * i))) | \
+                        (self.mem[addr + i] << (8 * i))
+                self._wr_vec(rd, result, pc)
+            else:
+                data = self.vregs[rd]
+                for i in active:
+                    self.mem[addr + i] = (data >> (8 * i)) & 0xFF
+                self.trace.append((pc, -1, 0))
+            self._vec_dirty()
+            return
+
+        if width > 5:
+            illegal()
+        ebits = V_WIDTH_BITS[width]
+        lanes = 128 // ebits
+        emask = (1 << ebits) - 1
+        is_fp_width = width >= 4
+        fmt = width - 4                     # 0=f32, 1=f64 when FP
+
+        def lane(val, i):
+            return (val >> (i * ebits)) & emask
+
+        def slane(val, i):
+            return _sext(lane(val, i), ebits)
+
+        def merge(old, new_lanes, lane_bits=None, count=None):
+            """Undisturbed merge: active lanes from new_lanes (list
+            of raw lane values), inactive keep old.  lane_bits /
+            count default to the instruction width (widening and
+            narrowing ops pass their destination geometry; their
+            mask bits index destination lanes)."""
+            lb = lane_bits or ebits
+            n = count or lanes
+            result = old
+            for i in range(n):
+                if (kmask >> i) & 1:
+                    result = (result & ~(((1 << lb) - 1) << (i * lb))) \
+                        | ((new_lanes[i] & ((1 << lb) - 1)) << (i * lb))
+            return result
+
+        def fp_lane(val, i):
+            # Raw lane bits, no NaN-boxing inside a vector.
+            return _fp_parse(fmt, _fp_box(fmt, lane(val, i)))
+
+        a128 = self.vregs[rs1]
+        b128 = self.vregs[rs2]
+        old = self.vregs[rd]
+
+        # ---- V_R ------------------------------------------------------
+        if op == OP["V_R"]:
+            name = {v: k for k, v in FUNCT_V_R.items()}[operation]
+            flags = 0
+            if name in ("VCMP_EQ", "VCMP_LT"):
+                if rd >> 3:
+                    illegal()
+                if is_fp_width:
+                    fp_gate()
+                result = 0
+                for i in range(lanes):
+                    if not (kmask >> i) & 1:
+                        continue            # inactive: writes 0
+                    if is_fp_width:
+                        fa, fb = fp_lane(a128, i), fp_lane(b128, i)
+                        cmp = _fp_compare(fmt, fa, fb)
+                        if cmp is None:
+                            snan = (fa["kind"] == "nan"
+                                    and not fa["quiet"]) or \
+                                   (fb["kind"] == "nan"
+                                    and not fb["quiet"])
+                            if name == "VCMP_LT" or snan:
+                                flags |= FP_FLAG["NV"]
+                            hit = False
+                        else:
+                            hit = cmp == 0 if name == "VCMP_EQ" \
+                                else cmp < 0
+                    elif name == "VCMP_EQ":
+                        hit = lane(a128, i) == lane(b128, i)
+                    else:
+                        hit = slane(a128, i) < slane(b128, i)
+                    if hit:
+                        result |= 1 << i
+                self._wr_mask(rd, result, pc)
+                self._vec_dirty(flags, fp=is_fp_width)
+                return
+            if name == "VSHUFFLE":
+                if width != 0:
+                    illegal()
+                new = [(a128 >> (8 * (lane(b128, i) & 15))) & 0xFF
+                       for i in range(16)]
+                self._wr_vec(rd, merge(old, new), pc)
+                self._vec_dirty()
+                return
+            if name == "VDOT":
+                if width != 2:
+                    illegal()
+                new = []
+                for i in range(4):
+                    acc = _sext((old >> (32 * i)) & MASK32, 32)
+                    for j in range(4):
+                        acc += _sext((a128 >> (8 * (4 * i + j))) & 0xFF,
+                                     8) * \
+                            _sext((b128 >> (8 * (4 * i + j))) & 0xFF, 8)
+                    new.append(acc & MASK32)
+                self._wr_vec(rd, merge(old, new), pc)
+                self._vec_dirty()
+                return
+            if name == "VFMA":
+                if not is_fp_width:
+                    illegal()
+                rm = fp_gate()
+                new = []
+                for i in range(lanes):
+                    if not (kmask >> i) & 1:
+                        new.append(0)       # masked-off: no flags
+                        continue
+                    fa = _fp_flush_input(fp_lane(a128, i), ftz)
+                    fb = _fp_flush_input(fp_lane(b128, i), ftz)
+                    fc = _fp_flush_input(fp_lane(old, i), ftz)
+                    bits, fl = _fp_fma(fmt, fa, fb, fc, 0, rm, ftz)
+                    flags |= fl
+                    new.append(bits & emask)
+                self._wr_vec(rd, merge(old, new), pc)
+                self._vec_dirty(flags, fp=True)
+                return
+            if name in ("VSLL", "VSRL", "VSRA") and is_fp_width:
+                illegal()
+            fp_arith = is_fp_width and name in (
+                "VADD", "VSUB", "VMUL", "VMIN", "VMAX")
+            rm = fp_gate() if fp_arith else 0
+            new = []
+            for i in range(lanes):
+                if fp_arith and not (kmask >> i) & 1:
+                    new.append(0)           # masked-off: no flags
+                    continue
+                x, y = lane(a128, i), lane(b128, i)
+                sx, sy = _sext(x, ebits), _sext(y, ebits)
+                if fp_arith:
+                    fa, fb = fp_lane(a128, i), fp_lane(b128, i)
+                    if name in ("VADD", "VSUB", "VMUL"):
+                        fa = _fp_flush_input(fa, ftz)
+                        fb = _fp_flush_input(fb, ftz)
+                    if name == "VADD":
+                        bits, fl = _fp_addsub(fmt, fa, fb, rm, ftz)
+                    elif name == "VSUB":
+                        bits, fl = _fp_addsub(
+                            fmt, fa, dict(fb, sign=fb["sign"] ^ 1),
+                            rm, ftz)
+                    elif name == "VMUL":
+                        bits, fl = _fp_mul(fmt, fa, fb, rm, ftz)
+                    else:
+                        bits, fl = self._fp_minmax(
+                            fmt, fa, fb, name == "VMAX")
+                    flags |= fl
+                    new.append(bits & emask)
+                elif name == "VADD":
+                    new.append(x + y)
+                elif name == "VSUB":
+                    new.append(x - y)
+                elif name == "VMUL":
+                    new.append(x * y)
+                elif name == "VMIN":
+                    new.append(min(sx, sy))
+                elif name == "VMAX":
+                    new.append(max(sx, sy))
+                elif name == "VAND":
+                    new.append(x & y)
+                elif name == "VOR":
+                    new.append(x | y)
+                elif name == "VXOR":
+                    new.append(x ^ y)
+                elif name == "VSLL":
+                    new.append(x << (y & (ebits - 1)))
+                elif name == "VSRL":
+                    new.append(x >> (y & (ebits - 1)))
+                else:                       # VSRA
+                    new.append(sx >> (y & (ebits - 1)))
+            self._wr_vec(rd, merge(old, new), pc)
+            self._vec_dirty(flags, fp=fp_arith)
+            return
+
+        # ---- V_R2 -----------------------------------------------------
+        if op == OP["V_R2"]:
+            inv = {v: k for k, v in FUNCT_V_R2.items()}
+            if operation not in inv:
+                illegal()
+            name = inv[operation]
+            if name in ("VADD_SAT", "VSUB_SAT"):
+                if is_fp_width:
+                    illegal()
+                lo, hi = -(1 << (ebits - 1)), (1 << (ebits - 1)) - 1
+                new = []
+                for i in range(lanes):
+                    v = slane(a128, i) + slane(b128, i) \
+                        if name == "VADD_SAT" else \
+                        slane(a128, i) - slane(b128, i)
+                    new.append(max(lo, min(hi, v)))
+                self._wr_vec(rd, merge(old, new), pc)
+            elif name == "VMUL_WIDE":
+                if width > 1:
+                    illegal()
+                # Low half of each source widens to the full vector.
+                new = [_sext((a128 >> (i * ebits)) & emask, ebits) *
+                       _sext((b128 >> (i * ebits)) & emask, ebits)
+                       for i in range(lanes // 2)]
+                self._wr_vec(rd, merge(old, new, lane_bits=ebits * 2,
+                                       count=lanes // 2), pc)
+            elif name == "VQMOVN":
+                if width != 0:
+                    illegal()
+                # i32x4 -> i8 in bytes 0..3 (upper bytes
+                # undisturbed); per-lane rounding shift from vs2.
+                new = []
+                for i in range(4):
+                    v = _sext((a128 >> (32 * i)) & MASK32, 32)
+                    sh = ((b128 >> (32 * i)) & MASK32) & 31
+                    if sh:
+                        v = (v + (1 << (sh - 1))) >> sh
+                    new.append(max(-128, min(127, v)))
+                self._wr_vec(rd, merge(old, new, lane_bits=8,
+                                       count=4), pc)
+            elif name == "VDOT_U8S8":
+                if width != 2:
+                    illegal()
+                new = []
+                for i in range(4):
+                    acc = _sext((old >> (32 * i)) & MASK32, 32)
+                    for j in range(4):
+                        acc += ((a128 >> (8 * (4 * i + j))) & 0xFF) * \
+                            _sext((b128 >> (8 * (4 * i + j))) & 0xFF, 8)
+                    new.append(acc & MASK32)
+                self._wr_vec(rd, merge(old, new), pc)
+            elif name in ("VABS", "VNOT", "VDEINTERLEAVE"):
+                if rs2 != 0:
+                    illegal()
+                if name == "VABS":
+                    if is_fp_width:
+                        new = [lane(a128, i) & (emask >> 1)
+                               for i in range(lanes)]
+                    else:
+                        new = [abs(slane(a128, i))
+                               if slane(a128, i) != -(1 << (ebits - 1))
+                               else slane(a128, i)
+                               for i in range(lanes)]
+                    self._wr_vec(rd, merge(old, new), pc)
+                elif name == "VNOT":
+                    new = [~lane(a128, i) for i in range(lanes)]
+                    self._wr_vec(rd, merge(old, new), pc)
+                else:
+                    # Even elements to the low half, odd to the high.
+                    new = [lane(a128, 2 * i) for i in range(lanes // 2)] \
+                        + [lane(a128, 2 * i + 1)
+                           for i in range(lanes // 2)]
+                    self._wr_vec(rd, merge(old, new), pc)
+            else:                           # VINTERLEAVE
+                new = []
+                for i in range(lanes // 2):
+                    new.append(lane(a128, i))
+                    new.append(lane(b128, i))
+                self._wr_vec(rd, merge(old, new), pc)
+            self._vec_dirty()
+            return
+
+        # ---- V_BCAST --------------------------------------------------
+        if op == OP["V_BCAST"]:
+            if operation > 2:
+                illegal()
+            if operation == 0:              # GPR low bits
+                elem = self.regs[rs1] & emask
+                if rs2 != 0:
+                    illegal()
+            elif operation == 1:            # FP scalar low bits (raw)
+                elem = a128 & emask
+                if rs2 != 0:
+                    illegal()
+            else:                           # vector element
+                if rs2 >> 4:
+                    illegal()
+                elem = lane(a128, (rs2 & 0xF) & (lanes - 1))
+            self._wr_vec(rd, merge(old, [elem] * lanes), pc)
+            self._vec_dirty()
+            return
+
+        # ---- V_I ------------------------------------------------------
+        inv = {v: k for k, v in FUNCT_V_I.items()}
+        if operation not in inv:
+            illegal()
+        name = inv[operation]
+        imm5 = rs2                          # imm5 lives in vs2 field
+        if name in ("KAND", "KOR", "KXOR", "KNOT",
+                    "KMOV_K_X", "KMOV_X_K"):
+            if width != 0 or mask_reg != 0:
+                illegal()
+            if name == "KMOV_X_K":
+                if rs1 >> 3:
+                    illegal()
+                self._wr(rd, self.kregs[rs1], pc)
+                self._vec_dirty()
+                return
+            if rd >> 3:
+                illegal()
+            if name == "KMOV_K_X":
+                self._wr_mask(rd, self.regs[rs1] & 0xFFFF, pc)
+            elif name == "KNOT":
+                if rs1 >> 3 or imm5 != 0:
+                    illegal()
+                self._wr_mask(rd, ~self.kregs[rs1], pc)
+            else:
+                if rs1 >> 3 or imm5 >> 3:
+                    illegal()
+                x, y = self.kregs[rs1], self.kregs[imm5]
+                self._wr_mask(rd, {"KAND": x & y, "KOR": x | y,
+                                   "KXOR": x ^ y}[name], pc)
+            self._vec_dirty()
+            return
+        if name == "VSPLAT":
+            if rs1 != 0 or is_fp_width:
+                illegal()
+            elem = _sext(imm5, 5) & emask
+            self._wr_vec(rd, merge(old, [elem] * lanes), pc)
+        else:                               # shift by immediate
+            if is_fp_width:
+                illegal()
+            sh = imm5 & (ebits - 1)
+            new = []
+            for i in range(lanes):
+                x = lane(a128, i)
+                if name == "VSLL_I":
+                    new.append(x << sh)
+                elif name == "VSRL_I":
+                    new.append(x >> sh)
+                else:
+                    new.append(_sext(x, ebits) >> sh)
+            self._wr_vec(rd, merge(old, new), pc)
+        self._vec_dirty()
 
     def _system(self, funct15, rd, rs1, pc, word):
         """Returns next PC (ERET redirects; others fall through)."""
@@ -1868,7 +2377,7 @@ def self_test():
     cpu = _run_words([enc_i("CSRRS", 10, 0, CSR["sarch"]),
                       enc_i("CSRRS", 11, 0, CSR["hartid"])])
     check(cpu.regs[10] == SARCH,
-          "sarch reports FP present, no SIMD/atomics/crypto, VLEN 0")
+          "sarch reports FP+SIMD present, VLEN 16")
     check(cpu.regs[11] == 0, "hartid=0")
     expect_trap([enc_i("CSRRW", 1, 2, CSR["sarch"])],
                 CAUSE["ILLEGAL"], "sarch is read-only")
@@ -2137,6 +2646,269 @@ def self_test():
             got = cpu.vregs[3]
         check(got == want_bits,
               f"random {name}.{'D' if fmt else 'S'} #{trial}")
+
+    # ---- Stage 4b: 128-bit SIMD ----------------------------------------
+    def vec_run(words, vregs=None, kregs=None, sstatus=None, mem=None):
+        cpu = F64(mem_size=1 << 20)
+        cpu.csrs["sstatus"] = (SSTATUS["FS"] | SSTATUS["VS"]) \
+            if sstatus is None else sstatus
+        for i, v in (vregs or {}).items():
+            cpu.vregs[i] = v & MASK128
+        for i, v in (kregs or {}).items():
+            cpu.kregs[i] = v & 0xFFFF
+        cpu.load_program(words
+                         + [enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])])
+        if mem:
+            for addr, val in mem:
+                cpu.mem[addr:addr + 16] = val.to_bytes(16, "little")
+        assert cpu.run() == "ebreak"
+        return cpu
+
+    def pack_lanes(vals, bits):
+        out = 0
+        for i, v in enumerate(vals):
+            out |= (v & ((1 << bits) - 1)) << (i * bits)
+        return out
+
+    # Lane arithmetic at every integer width + shifts + logic.
+    cpu = vec_run([
+        enc_v("V_R", "VADD", 3, 1, 2, width="I8"),
+        enc_v("V_R", "VSUB", 4, 1, 2, width="I16"),
+        enc_v("V_R", "VMUL", 5, 1, 2, width="I32"),
+        enc_v("V_R", "VMIN", 6, 1, 2, width="I64"),
+        enc_v("V_R", "VMAX", 7, 1, 2, width="I8"),
+        enc_v("V_R", "VSLL", 8, 1, 2, width="I32"),
+        enc_v("V_R", "VSRA", 9, 1, 2, width="I16"),
+        enc_v("V_R", "VSRL", 10, 1, 2, width="I64"),
+        enc_v("V_R", "VAND", 11, 1, 2, width="I64"),
+        enc_v("V_R", "VXOR", 12, 1, 2, width="I64"),
+    ], {1: pack_lanes([100, -5, 127, -128] * 4, 8),
+        2: pack_lanes([50, 5, 1, -1] * 4, 8)})
+    check(cpu.vregs[3] == pack_lanes([150, 0, 128, -129] * 4, 8),
+          "VADD.I8 wraps per lane")
+    check(cpu.vregs[7] == pack_lanes([100, 5, 127, -1] * 4, 8),
+          "VMAX.I8 signed")
+    check(cpu.csrs["sstatus"] & SSTATUS["VS"] == SSTATUS["VS"],
+          "vector instruction sets VS Dirty")
+    cpu = vec_run([enc_v("V_R", "VSLL", 3, 1, 2, width="I8"),
+                   enc_v("V_R", "VSRA", 4, 1, 2, width="I8")],
+                  {1: pack_lanes([-16] * 16, 8),
+                   2: pack_lanes([10] * 16, 8)})   # shift 10 & 7 = 2
+    check(cpu.vregs[3] == pack_lanes([-64] * 16, 8),
+          "VSLL.I8 shift amount masked to lane width")
+    check(cpu.vregs[4] == pack_lanes([-4] * 16, 8), "VSRA.I8")
+
+    # Saturating / widening / narrowing / abs / not / zip / unzip.
+    cpu = vec_run([
+        enc_v("V_R2", "VADD_SAT", 3, 1, 2, width="I8"),
+        enc_v("V_R2", "VSUB_SAT", 4, 1, 2, width="I16"),
+        enc_v("V_R2", "VMUL_WIDE", 5, 1, 2, width="I8"),
+        enc_v("V_R2", "VMUL_WIDE", 6, 1, 2, width="I16"),
+        enc_v("V_R2", "VABS", 7, 1, 0, width="I8"),
+        enc_v("V_R2", "VNOT", 8, 1, 0, width="I64"),
+        enc_v("V_R2", "VINTERLEAVE", 9, 1, 2, width="I16"),
+        enc_v("V_R2", "VDEINTERLEAVE", 10, 1, 0, width="I16"),
+    ], {1: pack_lanes([100, -100, 127, -128] * 4, 8),
+        2: pack_lanes([100, -100, 2, -2] * 4, 8)})
+    check(cpu.vregs[3] == pack_lanes([127, -128, 127, -128] * 4, 8),
+          "VADD_SAT.I8 clamps")
+    check(cpu.vregs[5] == pack_lanes(
+        [10000, 10000, 254, 256, 10000, 10000, 254, 256], 16),
+        "VMUL_WIDE.I8 low half widens")
+    check(cpu.vregs[7] == pack_lanes([100, 100, 127, -128] * 4, 8),
+          "VABS.I8 INT_MIN stays INT_MIN")
+    a16 = [pack_lanes([100, -100, 127, -128] * 4, 8) >> (16 * i)
+           & 0xFFFF for i in range(8)]
+    b16 = [pack_lanes([100, -100, 2, -2] * 4, 8) >> (16 * i)
+           & 0xFFFF for i in range(8)]
+    check(cpu.vregs[9] == pack_lanes(
+        [a16[0], b16[0], a16[1], b16[1], a16[2], b16[2], a16[3],
+         b16[3]], 16), "VINTERLEAVE.I16 low halves")
+    check(cpu.vregs[10] == pack_lanes(
+        [a16[0], a16[2], a16[4], a16[6], a16[1], a16[3], a16[5],
+         a16[7]], 16), "VDEINTERLEAVE.I16 even/odd")
+    cpu = vec_run([enc_v("V_R2", "VQMOVN", 3, 1, 2, width="I8")],
+                  {1: pack_lanes([1000, -1000, 30000, 127], 32),
+                   2: pack_lanes([3, 3, 8, 0], 32),
+                   3: pack_lanes([0xAB] * 16, 8)})
+    # (1000+4)>>3=125, (-1000+4)>>3=-125 (floor), (30000+128)>>8=117,
+    # 127>>0=127; upper bytes undisturbed.
+    check(cpu.vregs[3] == pack_lanes(
+        [125, -125, 117, 127] + [0xAB] * 12, 8),
+        "VQMOVN rounding shift + clamp, upper bytes undisturbed")
+
+    # VDOT / VDOT_U8S8 accumulation (the inference instruction).
+    cpu = vec_run([
+        enc_v("V_R", "VDOT", 3, 1, 2, width="I32"),
+        enc_v("V_R", "VDOT", 3, 1, 2, width="I32"),
+        enc_v("V_R2", "VDOT_U8S8", 4, 1, 2, width="I32"),
+    ], {1: pack_lanes([1, 2, 3, 4] * 4, 8),
+        2: pack_lanes([10, -10, 10, -10] * 4, 8),
+        3: pack_lanes([100, 200, 300, 400], 32)})
+    # per i32 lane: 10-20+30-40 = -20, twice, plus seed.
+    check(cpu.vregs[3] == pack_lanes([60, 160, 260, 360], 32),
+          "VDOT.S8 accumulates into vd")
+    check(cpu.vregs[4] == pack_lanes([-20] * 4, 32),
+          "VDOT.U8S8 unsigned activations")
+    cpu = vec_run([enc_v("V_R2", "VDOT_U8S8", 3, 1, 2, width="I32")],
+                  {1: pack_lanes([255] * 16, 8),
+                   2: pack_lanes([-1] * 16, 8)})
+    check(cpu.vregs[3] == pack_lanes([-1020] * 4, 32),
+          "VDOT.U8S8 255 x -1 x 4")
+
+    # Shuffle, broadcast, splat, shift-immediate.
+    cpu = vec_run([
+        enc_v("V_R", "VSHUFFLE", 3, 1, 2, width="I8"),
+        enc_vbcast(4, 10, kind="GPR", width="I16"),
+        enc_vbcast(5, 1, kind="ELEM", width="I32", index=2),
+        enc_vbcast(6, 1, kind="FP", width="F32"),
+        enc_vi("VSPLAT", 7, 0, 29, width="I8"),     # imm5 -3
+        enc_vi("VSLL_I", 8, 1, 4, width="I16"),
+        enc_vi("VSRA_I", 9, 1, 2, width="I32"),
+    ], {1: pack_lanes(list(range(16)), 8),
+        2: pack_lanes(list(range(15, -1, -1)), 8)})
+    cpu.regs[10] = 0      # GPR was 0 at run time; redo below
+    check(cpu.vregs[3] == pack_lanes(list(range(15, -1, -1)), 8),
+          "VSHUFFLE byte permute")
+    check(cpu.vregs[5] == pack_lanes([0x0B0A0908] * 4, 32),
+          "VBCAST element")
+    check(cpu.vregs[7] == pack_lanes([-3] * 16, 8), "VSPLAT.I8 -3")
+    cpu = vec_run([enc_u("LI20", 10, -12345 & 0xFFFFF),
+                   enc_vbcast(4, 10, kind="GPR", width="I16")])
+    check(cpu.vregs[4] == pack_lanes([-12345] * 8, 16),
+          "VBCAST GPR low bits")
+
+    # Masked execution: undisturbed lanes, compare-to-mask, k logic.
+    cpu = vec_run([
+        enc_v("V_R", "VCMP_LT", 1, 1, 2, width="I8"),   # -> k1
+        enc_v("V_R", "VADD", 3, 1, 2, width="I8", mask=1),
+        enc_k("KNOT", 2, 1),
+        enc_k("KAND", 3, 1, 2),
+        enc_k("KMOV_X_K", 10, 1),
+        enc_u("LI20", 11, 0x0F0F),
+        enc_k("KMOV_K_X", 4, 11),
+        enc_k("KOR", 5, 4, 1),
+        enc_k("KXOR", 6, 5, 5),
+        enc_v("V_R", "VCMP_EQ", 0, 1, 1, width="I8"),   # k0: discard
+    ], {1: pack_lanes([1, 5, 3, 9] * 4, 8),
+        2: pack_lanes([2, 5, 4, 0] * 4, 8),
+        3: pack_lanes([0x77] * 16, 8)})
+    check(cpu.kregs[1] == 0b0101_0101_0101_0101, "VCMP_LT.I8 to k1")
+    check(cpu.vregs[3] == pack_lanes(
+        [3, 0x77, 7, 0x77] * 4, 8), "masked VADD undisturbed lanes")
+    check(cpu.kregs[2] == (~0b0101_0101_0101_0101) & 0xFFFF, "KNOT")
+    check(cpu.kregs[3] == 0 and cpu.regs[10] == cpu.kregs[1],
+          "KAND / KMOV.X.K")
+    check(cpu.kregs[4] == 0x0F0F and cpu.kregs[6] == 0,
+          "KMOV.K.X / KOR / KXOR")
+    check(cpu.kregs[0] == 0xFFFF, "k0 hardwired all-ones")
+
+    # FP SIMD: VADD.F32, VFMA.F64 accumulate, VCMP.F32, flags.
+    cpu = vec_run([
+        enc_v("V_R", "VADD", 3, 1, 2, width="F32"),
+        enc_v("V_R", "VFMA", 4, 1, 2, width="F32"),
+        enc_v("V_R", "VMUL", 5, 6, 7, width="F64"),
+        enc_v("V_R", "VFMA", 8, 6, 7, width="F64"),
+        enc_v("V_R", "VCMP_LT", 1, 1, 2, width="F32"),
+        enc_v("V_R2", "VABS", 9, 2, 0, width="F32"),
+        enc_v("V_R", "VMIN", 10, 1, 2, width="F32"),
+    ], {1: pack_lanes([s2b(1.5), s2b(-2.0), s2b(0.5), s2b(4.0)], 32),
+        2: pack_lanes([s2b(2.0), s2b(2.0), s2b(-0.5), s2b(0.25)], 32),
+        4: pack_lanes([s2b(1.0)] * 4, 32),
+        6: pack_lanes([d2b(1.5), d2b(-3.0)], 64),
+        7: pack_lanes([d2b(2.0), d2b(0.5)], 64),
+        8: pack_lanes([d2b(0.25), d2b(1.0)], 64)})
+    check(cpu.vregs[3] == pack_lanes(
+        [s2b(3.5), s2b(0.0), s2b(0.0), s2b(4.25)], 32), "VADD.F32")
+    check(cpu.vregs[4] == pack_lanes(
+        [s2b(4.0), s2b(-3.0), s2b(0.75), s2b(2.0)], 32),
+        "VFMA.F32 accumulates into vd")
+    check(cpu.vregs[5] == pack_lanes([d2b(3.0), d2b(-1.5)], 64),
+          "VMUL.F64")
+    check(cpu.vregs[8] == pack_lanes([d2b(3.25), d2b(-0.5)], 64),
+          "VFMA.F64")
+    check(cpu.kregs[1] == 0b0011, "VCMP_LT.F32")
+    check(cpu.vregs[9] == pack_lanes(
+        [s2b(2.0), s2b(2.0), s2b(0.5), s2b(0.25)], 32), "VABS.F32")
+
+    # VLD/VST, masked byte lanes, masked-off lanes do not fault.
+    data = pack_lanes(list(range(16)), 8)
+    cpu = vec_run([
+        enc_u("LI20", 10, 0x4000),
+        enc_vld(1, 10, 0),
+        enc_vld(2, 10, 16, mask=1),
+        enc_vst(1, 10, 32),
+        enc_vst(2, 10, 48, mask=1),
+    ], {2: pack_lanes([0xEE] * 16, 8)}, kregs={1: 0x00FF},
+        mem=[(0x4000, data), (0x4010, pack_lanes([0x55] * 16, 8)),
+             (0x4030, pack_lanes([0x99] * 16, 8))])
+    check(cpu.vregs[1] == data, "VLD 128-bit")
+    check(cpu.vregs[2] == pack_lanes([0x55] * 8 + [0xEE] * 8, 8),
+          "masked VLD undisturbed bytes")
+    check(int.from_bytes(cpu.mem[0x4020:0x4030], "little") == data,
+          "VST 128-bit")
+    check(int.from_bytes(cpu.mem[0x4030:0x4040], "little")
+          == pack_lanes([0x55] * 8 + [0x99] * 8, 8),
+          "masked VST writes active bytes only")
+    # Mask = 0: no fault even at a misaligned MMIO address.
+    cpu = vec_run([enc_u("LI20", 10, 0x10000001),
+                   enc_vld(1, 10, 0, mask=1),
+                   enc_vst(1, 10, 0, mask=1)],
+                  {1: data}, kregs={1: 0})
+    check(cpu.vregs[1] == data, "VLD/VST mask=0 never faults")
+
+    # VS gating and illegal encodings.
+    for words, label in (
+            ([enc_vi("VSPLAT", 1, 0, 1, width="I8")],
+             "vector op with VS=0 traps illegal"),
+            ([enc_k("KAND", 1, 1, 1)],
+             "mask op with VS=0 traps illegal")):
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program(words)
+        try:
+            cpu.step(); check(False, label)
+        except Trap as t:
+            check(t.cause == CAUSE["ILLEGAL"], label)
+    # FP-width vector arithmetic also needs FS (fcsr state).
+    cpu = F64(mem_size=1 << 20)
+    cpu.csrs["sstatus"] = SSTATUS["VS"]
+    cpu.load_program([enc_v("V_R", "VADD", 3, 1, 2, width="F32")])
+    try:
+        cpu.step(); check(False, "VADD.F32 with FS=0 traps")
+    except Trap as t:
+        check(t.cause == CAUSE["ILLEGAL"], "VADD.F32 with FS=0 traps")
+    for word, label in (
+            (enc_v("V_R", "VDOT", 3, 1, 2, width="I8"),
+             "VDOT width must be I32"),
+            (enc_v("V_R", "VSHUFFLE", 3, 1, 2, width="I16"),
+             "VSHUFFLE width must be I8"),
+            (enc_v("V_R", "VFMA", 3, 1, 2, width="I32"),
+             "VFMA integer width illegal"),
+            (enc_v("V_R", "VSLL", 3, 1, 2, width="F32"),
+             "VSLL FP width illegal"),
+            (enc_r("V_R", 3, 1, 2, (6 << 7) | (0 << 3)),
+             "width code 6 illegal"),
+            (enc_r("V_R2", 3, 1, 2, (2 << 7) | (9 << 3)),
+             "V_R2 reserved op illegal"),
+            (enc_v("V_R", "VCMP_EQ", 9, 1, 2, width="I8"),
+             "VCMP kd field high bits illegal")):
+        cpu = F64(mem_size=1 << 20)
+        cpu.csrs["sstatus"] = SSTATUS["FS"] | SSTATUS["VS"]
+        cpu.load_program([word])
+        try:
+            cpu.step(); check(False, label)
+        except Trap as t:
+            check(t.cause == CAUSE["ILLEGAL"], label)
+    expect_trap([enc_u("LI20", 28, SSTATUS["VS"]),
+                 enc_i("CSRRW", 0, 28, CSR["sstatus"]),
+                 enc_u("LI20", 10, 0x4008),
+                 enc_vld(1, 10, 0)],
+                CAUSE["MISALIGNED_LOAD"], "misaligned VLD traps")
+    expect_trap([enc_u("LI20", 28, SSTATUS["VS"]),
+                 enc_i("CSRRW", 0, 28, CSR["sstatus"]),
+                 enc_u("LUI", 10, 0x10000),
+                 enc_vst(1, 10, 0)],
+                CAUSE["STORE_ACCESS"], "VST to MMIO faults")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

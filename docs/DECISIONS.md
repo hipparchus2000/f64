@@ -329,3 +329,123 @@ wants it the other way, until a compiler backend freezes them.
   pipelined sticky-narrowed unit is FPGA-stage work). FLW/FLD/
   FSW/FSD share the LSQ/forwarding/cache/MMIO paths with integer
   loads/stores. Commit trace encodes an FP write as rd = 32+vd.
+
+---
+
+## 15. Stage 4b SIMD (18 Dec 2026) — encodings and semantics corners
+
+Implemented in golden model, assembler and RTL (see `rtl/README.md`):
+128-bit vectors in the unified `v0`–`v31` file — VLD/VST (masked),
+V_R lane arithmetic (VADD…VFMA), V_R2 second rank (saturating,
+widening, VQMOVN, VDOT_U8S8, VABS/VNOT, interleave/deinterleave),
+VDOT.S8, VSHUFFLE, broadcast, immediate splat/shifts, mask
+registers `k0`–`k7` with compare-to-mask and mask logic. The ISA
+(§8) specified the instruction list, the V-format field layout and
+the headline semantics; the corners below were open and are decided
+here, smallest sensible reversible options, **flagged for Jeff** —
+each is a small change in model+RTL if he wants it the other way,
+until a compiler backend freezes them.
+
+- **Encodings.** V_R funct[6:3] operation order as listed in §8.1
+  (VADD=0 … VFMA=15, filling the field exactly). V_R2:
+  VADD_SAT=0, VSUB_SAT=1, VMUL_WIDE=2, VQMOVN=3, VDOT_U8S8=4,
+  VABS=5, VNOT=6, VINTERLEAVE=7, VDEINTERLEAVE=8; 9–15 reserved
+  (element extract/insert and horizontal ops are the obvious
+  future tenants — not in 4b, see gaps below). Width codes as
+  §8.1 (0=i8 … 5=f64, 6–7 illegal). V_BCAST funct[6:3] = source
+  kind (0 GPR, 1 FP scalar low bits, 2 vector element with the
+  index in the vs2 field [3:0], [4] must be 0; unused vs2 must be
+  0 for kinds 0/1). V_I: imm5 in the vs2 field, funct[6:3] =
+  VSPLAT=0, VSLL_I=1, VSRL_I=2, VSRA_I=3, KAND=8, KOR=9, KXOR=10,
+  KNOT=11, KMOV_K_X=12, KMOV_X_K=13 (4–7, 14–15 reserved).
+  Unary ops (VABS/VNOT/VDEINTERLEAVE) require vs2 = 0; VSPLAT
+  requires vs1 = 0; mask-logic ops require width/mask fields 0
+  and kd/ks fields' high bits 0. Reserved-field violations trap
+  illegal, as everywhere else.
+- **KMOV added beyond the §8 list.** §8.1 named KAND/KOR/KXOR/KNOT
+  in V_I space but no way to move a mask to/from a GPR, which
+  makes mask state unsaveable by an OS and untestable by software.
+  KMOV.K.X / KMOV.X.K fill that hole in the same funct space.
+  Flagged as an addition, not a reading of the spec.
+- **Mask semantics.** `k0` hardwired all-ones (writes discarded),
+  mask field 0 = unmasked. Lane `i` is governed by `k` bit `i`
+  (element lanes; byte lanes for VLD/VST/VSHUFFLE). Inactive
+  lanes are **undisturbed** (§8.1) — including for VLD (old `vd`
+  bytes kept) — with one exception: **compare-to-mask writes 0
+  to inactive lanes** (the destination is a mask, and
+  active-and-true is the value a compiler wants; undisturbed
+  would need the old `kd` as a fourth source). Compare writes
+  zero the `k` bits above the lane count. Masked-off FP lanes
+  raise no `fcsr` flags, and masked-off load/store byte lanes do
+  not fault (PMP/bus checked on active bytes only; a mask=0
+  VLD/VST never faults, even misaligned at MMIO). Alignment is
+  still checked whenever any lane is active.
+- **VLD/VST encoding.** imm12 in bits [14:3], mask in [2:0],
+  byte offset = sext(imm12) << 4 (16-byte scaling, ±32 KiB
+  range). There is **no vector MMIO**: VLD/VST with any active
+  lane outside RAM access-faults (cause 5/7), UART included.
+- **Accumulate forms.** VDOT, VDOT_U8S8 and VFMA accumulate into
+  `vd` (there is no third source register in the V format);
+  masked-off lanes do not accumulate. VFMA is f32×4/f64×2,
+  dynamic rounding, FTZ honoured, flags as scalar FMA. A
+  compiler that must preserve the accumulator copies first
+  (`vmv.v` pseudo). VDOT/VDOT_U8S8 require width code i32
+  (destination geometry); VSHUFFLE requires i8 (index byte
+  masked to 0–15); shifts are integer-width only, shift amount
+  masked to the lane width (i8: 3 bits … i64: 6 bits), register
+  and immediate forms alike.
+- **Second-rank geometry.** VADD_SAT/VSUB_SAT are signed
+  saturating (no unsigned variants specified; VMIN/VMAX likewise
+  signed-only). VMUL_WIDE widens the **low half** of each source
+  (i8×8→i16×8, i16×4→i32×4; width field = source width, mask
+  bits index destination lanes) — the high half needs a
+  shuffle/unzip first. VQMOVN is i32×4→i8 into bytes 0–3 only
+  (upper bytes undisturbed), per-lane rounding shift from the
+  vs2 i32 lanes (low 5 bits), rounding is add-half-then-floor
+  (half up), then clamp to i8. VINTERLEAVE interleaves the low
+  halves; VDEINTERLEAVE puts even elements in the low half and
+  odd in the high. VABS is signed (INT_MIN wraps to itself) and
+  sign-clearing for FP widths; VNOT/VAND/VOR/VXOR are bitwise at
+  any width including FP.
+- **FP SIMD semantics** are scalar FP per lane: canonical qNaN,
+  FMIN/FMAX NaN rules, VCMP_EQ quiet / VCMP_LT signalling,
+  dynamic rounding only (no rounding field in the V format),
+  FTZ honoured, flags OR-accumulated across active lanes. No
+  NaN-boxing inside a vector — f32 lanes are raw 32-bit values.
+- **VS/FS gating.** Every vector instruction (mask ops and
+  KMOV included — mask state is vector state) traps illegal
+  while `sstatus.VS = 0`; a committed vector instruction sets
+  VS = Dirty. FP-width vector *arithmetic* (VADD/VSUB/VMUL/
+  VMIN/VMAX/VCMP/VFMA at f32/f64) additionally requires
+  `FS ≠ 0` and marks FS Dirty, because it touches `fcsr`;
+  bitwise/shuffle/zip/broadcast at FP widths are data movement
+  and need VS only. (Inherited asymmetry, noted not changed:
+  scalar FP writes the low half of a `v` register under FS
+  alone and does not mark VS Dirty — DECISIONS #14 behaviour.)
+- **sarch** is now 0x1003 (FP + SIMD, VLEN 16 bytes).
+- **Assembler syntax:** width suffix required
+  (`vadd.i8`, `vfma.f32`; `vdot.s8`, `vdot_u8s8`, `vshuffle`,
+  `vqmovn` fixed-geometry), optional trailing governing mask
+  (`vadd.i8 v3, v1, v2, k1`), `vcmp_lt.i8 k1, v1, v2`,
+  `vbcast.i32 v3, a0` / `vbcast.f64 v3, v1` /
+  `vbcast.i32 v3, v1[2]`, `vsplat.i8 v3, -3`, shift-immediate
+  distinguished from shift-register by operand form,
+  `vzip`/`vunzip` aliases, `vmv.v` pseudo.
+- **Known gaps (honest):** no element extract/insert, no
+  horizontal add/reduce, no unsigned saturating/min/max, no
+  widening high-half form, no FP↔int vector conversion, no
+  bf16/f16. All have reserved encoding room (V_R2 9–15, V_I
+  4–7/14–15, width codes 6–7) and none is needed by the
+  VDOT inference kernel; add when LenaOS code asks for them.
+- **Microarchitecture (not ISA):** ROB/IQ/LSQ datapath widened
+  to 128 bits (GPR/FP values ride in the low half), third RAT
+  for the mask file, a fourth IQ source slot carries the
+  governing mask, slot 3 carries the destination's old value
+  only when masked or accumulating (unmasked overwrites keep no
+  false dependence). Vector ops issue on the full lane,
+  single-cycle combinational execute in simulation like scalar
+  FP. VLD/VST share the LSQ/forwarding/cache paths (16-byte
+  accesses never cross a 32-byte line); flags and FS/VS Dirty
+  marking happen only at commit. Commit trace encodes a `v`
+  write as rd = 32+vd with the full 128-bit value and a mask
+  write as rd = 64+kd.

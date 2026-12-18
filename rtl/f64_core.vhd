@@ -45,7 +45,12 @@
 -- "# rob_full" / "# mispredict" marker lines.  The harness diffs the
 -- trace against the golden model stepping instruction by instruction.
 --
--- Honest scope: FP/SIMD/atomics/crypto trap illegal (Stage 4),
+-- Stage 4a added scalar IEEE FP; Stage 4b (18 Dec 2026) adds
+-- 128-bit SIMD (VLD/VST masked, lane arithmetic, VDOT.S8/U8S8,
+-- VSHUFFLE, VFMA, mask registers k0-k7; DECISIONS #15): the ROB /
+-- IQ / LSQ datapath widens to 128 bits, a third RAT renames the
+-- mask file, and vector ops issue on the full lane like FP.
+-- Honest scope: atomics/crypto trap illegal (later stages),
 -- paging (ptbr) is storage only, PMP/misalign/bus checks as Stage 2.
 -- Stage-1 SoC map decoded in-core: RAM [0, 256 KiB), UART data
 -- 0x10000000, UART status 0x10000008; everything else faults.
@@ -136,24 +141,30 @@ architecture rtl of f64_core is
     return s;
   end function;
 
+  function hex128(v : u128) return string is
+  begin
+    return hex64(v(127 downto 64)) & hex64(v(63 downto 0));
+  end function;
+
   -- decode classification helpers (opcode = instr[31:25])
   function op_of(instr : std_logic_vector(31 downto 0)) return integer is
   begin
     return to_integer(unsigned(instr(31 downto 25)));
   end function;
 
-  -- Integer loads plus FLW/FLD (Stage 4a): FP loads/stores share
-  -- the LSQ, forwarding, cache and MMIO-serialisation paths.
+  -- Integer loads plus FLW/FLD (Stage 4a) and VLD (Stage 4b):
+  -- FP/vector loads/stores share the LSQ, forwarding and cache
+  -- paths (vector MMIO faults instead of serialising).
   function is_load_op(op : integer) return boolean is
   begin
     return (op >= 16#18# and op <= 16#1E#)
-        or op = 16#30# or op = 16#31#;
+        or op = 16#30# or op = 16#31# or op = 16#38#;
   end function;
 
   function is_store_op(op : integer) return boolean is
   begin
     return (op >= 16#20# and op <= 16#23#)
-        or op = 16#32# or op = 16#33#;
+        or op = 16#32# or op = 16#33# or op = 16#39#;
   end function;
 
   function is_branch_op(op : integer) return boolean is
@@ -169,6 +180,7 @@ architecture rtl of f64_core is
       when 16#18# | 16#1C# | 16#20# => return 1;
       when 16#19# | 16#1D# | 16#21# => return 2;
       when 16#1A# | 16#1E# | 16#22# | 16#30# | 16#32# => return 4;
+      when 16#38# | 16#39# => return 16;
       when others => return 8;
     end case;
   end function;
@@ -1051,9 +1063,464 @@ architecture rtl of f64_core is
   function is_fp_op(op : integer) return boolean is
   begin return op >= 16#30# and op <= 16#36#; end function;
 
+  -- SIMD decode helpers (Stage 4b, DECISIONS #15).  V format:
+  -- funct[9:7] width (0=i8..3=i64, 4=f32, 5=f64), funct[6:3]
+  -- operation, funct[2:0] governing mask register.
+  function is_vec_op(op : integer) return boolean is
+  begin return op >= 16#38# and op <= 16#3D#; end function;
+
+  function vec_width(instr : std_logic_vector(31 downto 0))
+    return integer is
+  begin return to_integer(unsigned(instr(9 downto 7))); end function;
+
+  function vec_op(instr : std_logic_vector(31 downto 0))
+    return integer is
+  begin return to_integer(unsigned(instr(6 downto 3))); end function;
+
+  -- FP-width vector arithmetic touches fcsr, so it needs FS as well
+  -- as VS and marks both Dirty (DECISIONS #15).
+  function vec_is_fp_arith(instr : std_logic_vector(31 downto 0))
+    return boolean is
+    variable o : integer := vec_op(instr);
+  begin
+    return op_of(instr) = 16#3A# and vec_width(instr) >= 4
+       and (o <= 4 or o = 11 or o = 12 or o = 15);
+  end function;
+
+  -- Encoding validity, mirroring the golden model exactly.
+  function vec_valid(instr : std_logic_vector(31 downto 0))
+    return boolean is
+    variable op : integer := op_of(instr);
+    variable w  : integer := vec_width(instr);
+    variable o  : integer := vec_op(instr);
+  begin
+    if op = 16#38# or op = 16#39# then
+      return true;                                   -- VLD/VST
+    elsif w > 5 then
+      return false;
+    elsif op = 16#3A# then                           -- V_R
+      if o = 13 and w /= 0 then return false; end if;   -- VSHUFFLE
+      if o = 14 and w /= 2 then return false; end if;   -- VDOT
+      if o = 15 and w < 4 then return false; end if;    -- VFMA
+      if (o = 8 or o = 9 or o = 10) and w >= 4 then
+        return false;                                   -- shifts
+      end if;
+      if (o = 11 or o = 12) and instr(24 downto 23) /= "00" then
+        return false;                                   -- VCMP kd
+      end if;
+      return true;
+    elsif op = 16#3B# then                           -- V_R2
+      if o > 8 then return false; end if;
+      if (o = 0 or o = 1) and w >= 4 then return false; end if;
+      if o = 2 and w > 1 then return false; end if;     -- VMUL_WIDE
+      if o = 3 and w /= 0 then return false; end if;     -- VQMOVN
+      if o = 4 and w /= 2 then return false; end if;     -- VDOT_U8S8
+      if (o = 5 or o = 6 or o = 8)
+         and instr(14 downto 10) /= "00000" then
+        return false;                    -- unary: vs2 must be 0
+      end if;
+      return true;
+    elsif op = 16#3C# then                           -- V_BCAST
+      if o > 2 then return false; end if;
+      if o < 2 and instr(14 downto 10) /= "00000" then
+        return false;
+      end if;
+      if o = 2 and instr(14) = '1' then return false; end if;
+      return true;
+    elsif op = 16#3D# then                           -- V_I
+      if o = 0 then                                  -- VSPLAT
+        return instr(19 downto 15) = "00000" and w <= 3;
+      elsif o >= 1 and o <= 3 then                   -- shift-imm
+        return w <= 3;
+      elsif o >= 8 and o <= 13 then                  -- mask ops
+        if w /= 0 or instr(2 downto 0) /= "000" then
+          return false;
+        end if;
+        if o = 13 then                               -- KMOV.X.K
+          return instr(19 downto 18) = "00";
+        end if;
+        if instr(24 downto 23) /= "00" then return false; end if;
+        if o = 11 then                               -- KNOT
+          return instr(19 downto 18) = "00"
+             and instr(14 downto 10) = "00000";
+        elsif o = 12 then                            -- KMOV.K.X
+          return true;
+        else                                         -- KAND/KOR/KXOR
+          return instr(19 downto 18) = "00"
+             and instr(14 downto 13) = "00";
+        end if;
+      else
+        return false;
+      end if;
+    else
+      return false;
+    end if;
+  end function;
+
+  -- Vector lane helpers for the execute unit.
+  function lane_u(val : u128; i : integer; ebits : integer)
+    return u64 is
+    variable v : u64 := resize(shift_right(val, i * ebits), 64);
+  begin
+    if ebits < 64 then
+      v := v and (shift_left(to_unsigned(1, 64), ebits) - 1);
+    end if;
+    return v;
+  end function;
+
+  function lane_s(val : u128; i : integer; ebits : integer)
+    return signed is
+    variable u : u64 := lane_u(val, i, ebits);
+    variable s : signed(127 downto 0) := signed(resize(u, 128));
+  begin
+    if u(ebits - 1) = '1' then
+      s := s - shift_left(to_signed(1, 128), ebits);
+    end if;
+    return s;
+  end function;
+
+  function with_lane(val : u128; i : integer; ebits : integer;
+                     laneval : u64) return u128 is
+    variable m : u128 := shift_left(to_unsigned(1, 128), ebits) - 1;
+    variable r : u128 := val;
+  begin
+    r := r and not shift_left(m, i * ebits);
+    r := r or shift_left(resize(laneval, 128) and m, i * ebits);
+    return r;
+  end function;
+
+  type vec_res_t is record
+    result : u128;
+    flags  : unsigned(4 downto 0);
+  end record;
+
+  -- Vector execute (V_R/V_R2/V_BCAST/V_I; VLD/VST go through the
+  -- LSQ paths).  a/b are source slots 1/2 (128-bit), old is the
+  -- destination's previous value (undisturbed/accumulate lanes),
+  -- kmask the governing mask value.  Caller has checked VS/FS
+  -- gating and vec_valid.  Combinational exact-integer datapath,
+  -- simulation-grade like the scalar FP unit.
+  function vec_exec(instr : std_logic_vector(31 downto 0);
+                    a : u128; b : u128; old : u128;
+                    kmask : unsigned(15 downto 0);
+                    fcsr : u64) return vec_res_t is
+    variable op     : integer := op_of(instr);
+    variable w      : integer := vec_width(instr);
+    variable o      : integer := vec_op(instr);
+    variable ebits  : integer;
+    variable lanes  : integer;
+    variable fmt    : integer;
+    variable rm     : integer := to_integer(fcsr(7 downto 5));
+    variable ftz    : boolean := fcsr(8) = '1';
+    variable r      : vec_res_t;
+    variable res    : u128 := old;
+    variable x, y   : u64;
+    variable sx, sy : signed(127 downto 0);
+    variable sv     : signed(127 downto 0);
+    variable fa, fb, fc : fp_val_t;
+    variable fres   : fp_res_t;
+    variable cmp    : integer;
+    variable acc    : signed(63 downto 0);
+    variable isum   : integer;
+    variable sh     : integer;
+    variable elem   : u64;
+  begin
+    r.result := old;
+    r.flags := (others => '0');
+    case w is
+      when 0 => ebits := 8;
+      when 1 => ebits := 16;
+      when 2 | 4 => ebits := 32;
+      when others => ebits := 64;
+    end case;
+    lanes := 128 / ebits;
+    fmt := w - 4;
+
+    if op = 16#3A# and (o = 11 or o = 12) then       -- VCMP -> kd
+      res := (others => '0');
+      for i in 0 to 15 loop
+        if i < lanes and kmask(i) = '1' then
+          if w >= 4 then
+            fa := fp_parse(fmt, fp_box(fmt, lane_u(a, i, ebits)));
+            fb := fp_parse(fmt, fp_box(fmt, lane_u(b, i, ebits)));
+            cmp := fp_compare(fa, fb);
+            if cmp = 2 then
+              if o = 12 or (fa.kind = 3 and not fa.quiet)
+                 or (fb.kind = 3 and not fb.quiet) then
+                r.flags := r.flags or "10000";       -- NV
+              end if;
+            elsif (o = 11 and cmp = 0) or (o = 12 and cmp < 0) then
+              res(i) := '1';
+            end if;
+          elsif o = 11 then
+            if lane_u(a, i, ebits) = lane_u(b, i, ebits) then
+              res(i) := '1';
+            end if;
+          else
+            if lane_s(a, i, ebits) < lane_s(b, i, ebits) then
+              res(i) := '1';
+            end if;
+          end if;
+        end if;
+      end loop;
+      r.result := res;
+      return r;
+    end if;
+
+    if op = 16#3A# and o = 13 then                   -- VSHUFFLE
+      for i in 0 to 15 loop
+        if kmask(i) = '1' then
+          res := with_lane(res, i, 8,
+                    lane_u(a, to_integer(lane_u(b, i, 8)(3 downto 0)),
+                           8));
+        end if;
+      end loop;
+      r.result := res;
+      return r;
+    end if;
+
+    if (op = 16#3A# and o = 14) or (op = 16#3B# and o = 4) then
+      for i in 0 to 3 loop                           -- VDOT family
+        if kmask(i) = '1' then
+          acc := resize(lane_s(old, i, 32), 64);
+          isum := 0;
+          for j in 0 to 3 loop
+            if op = 16#3A# then
+              isum := isum
+                + to_integer(signed(lane_u(a, 4 * i + j, 8)
+                                    (7 downto 0)))
+                * to_integer(signed(lane_u(b, 4 * i + j, 8)
+                                    (7 downto 0)));
+            else
+              isum := isum
+                + to_integer(lane_u(a, 4 * i + j, 8)(7 downto 0))
+                * to_integer(signed(lane_u(b, 4 * i + j, 8)
+                                    (7 downto 0)));
+            end if;
+          end loop;
+          acc := acc + to_signed(isum, 64);
+          res := with_lane(res, i, 32, unsigned(acc));
+        end if;
+      end loop;
+      r.result := res;
+      return r;
+    end if;
+
+    if op = 16#3B# and o = 2 then                    -- VMUL_WIDE
+      for i in 0 to 7 loop
+        if i < lanes / 2 and kmask(i) = '1' then
+          sv := resize(lane_s(a, i, ebits) * lane_s(b, i, ebits),
+                       128);
+          res := with_lane(res, i, ebits * 2,
+                           unsigned(sv(63 downto 0)));
+        end if;
+      end loop;
+      r.result := res;
+      return r;
+    end if;
+
+    if op = 16#3B# and o = 3 then                    -- VQMOVN
+      for i in 0 to 3 loop
+        if kmask(i) = '1' then
+          sv := lane_s(a, i, 32);
+          sh := to_integer(lane_u(b, i, 32)(4 downto 0));
+          if sh > 0 then
+            sv := shift_right(sv + shift_left(to_signed(1, 128),
+                                              sh - 1), sh);
+          end if;
+          if sv > 127 then sv := to_signed(127, 128); end if;
+          if sv < -128 then sv := to_signed(-128, 128); end if;
+          res := with_lane(res, i, 8, unsigned(sv(63 downto 0)));
+        end if;
+      end loop;
+      r.result := res;
+      return r;
+    end if;
+
+    if op = 16#3C# then                              -- V_BCAST
+      if o = 0 or o = 1 then
+        elem := lane_u(a, 0, ebits);
+      else
+        elem := lane_u(a,
+                  to_integer(unsigned(instr(13 downto 10))) mod lanes,
+                  ebits);
+      end if;
+      for i in 0 to 15 loop
+        if i < lanes and kmask(i) = '1' then
+          res := with_lane(res, i, ebits, elem);
+        end if;
+      end loop;
+      r.result := res;
+      return r;
+    end if;
+
+    if op = 16#3D# then                              -- V_I
+      if o >= 8 then                                 -- mask ops
+        res := (others => '0');
+        case o is
+          when 8 => res(15 downto 0) :=
+                      a(15 downto 0) and b(15 downto 0);
+          when 9 => res(15 downto 0) :=
+                      a(15 downto 0) or b(15 downto 0);
+          when 10 => res(15 downto 0) :=
+                       a(15 downto 0) xor b(15 downto 0);
+          when 11 => res(15 downto 0) := not a(15 downto 0);
+          when 12 => res(15 downto 0) := a(15 downto 0);
+          when others => res(15 downto 0) := a(15 downto 0);
+        end case;
+        r.result := res;
+        return r;
+      elsif o = 0 then                               -- VSPLAT
+        elem := unsigned(resize(
+                  signed(instr(14 downto 10)), 64));
+        for i in 0 to 15 loop
+          if i < lanes and kmask(i) = '1' then
+            res := with_lane(res, i, ebits, elem);
+          end if;
+        end loop;
+        r.result := res;
+        return r;
+      else                                           -- shift-imm
+        sh := to_integer(unsigned(instr(14 downto 10)))
+              mod ebits;
+        for i in 0 to 15 loop
+          if i < lanes and kmask(i) = '1' then
+            x := lane_u(a, i, ebits);
+            if o = 1 then
+              elem := shift_left(x, sh);
+            elsif o = 2 then
+              elem := shift_right(x, sh);
+            else
+              sv := shift_right(lane_s(a, i, ebits), sh);
+              elem := unsigned(sv(63 downto 0));
+            end if;
+            res := with_lane(res, i, ebits, elem);
+          end if;
+        end loop;
+        r.result := res;
+        return r;
+      end if;
+    end if;
+
+    -- General lane ops: V_R arithmetic/logic/shift/VFMA and
+    -- V_R2 saturating/abs/not/interleave/deinterleave.
+    for i in 0 to 15 loop
+      if i < lanes and kmask(i) = '1' then
+        x := lane_u(a, i, ebits);
+        y := lane_u(b, i, ebits);
+        sx := lane_s(a, i, ebits);
+        sy := lane_s(b, i, ebits);
+        elem := x;
+        if op = 16#3A# then
+          case o is
+            when 0 | 1 | 2 | 3 | 4 =>
+              if w >= 4 then
+                fa := fp_parse(fmt, fp_box(fmt, x));
+                fb := fp_parse(fmt, fp_box(fmt, y));
+                if o <= 2 then
+                  fa := fp_flush(fa, ftz);
+                  fb := fp_flush(fb, ftz);
+                end if;
+                case o is
+                  when 0 => fres := fp_addsub(fmt, fa, fb, rm, ftz);
+                  when 1 =>
+                    fb.sign := not fb.sign;
+                    fres := fp_addsub(fmt, fa, fb, rm, ftz);
+                  when 2 => fres := fp_mul(fmt, fa, fb, rm, ftz);
+                  when 3 => fres := fp_minmax(fmt, fa, fb, false);
+                  when others =>
+                    fres := fp_minmax(fmt, fa, fb, true);
+                end case;
+                r.flags := r.flags or fres.flags;
+                elem := fres.bits;
+              elsif o = 0 then
+                sv := sx + sy; elem := unsigned(sv(63 downto 0));
+              elsif o = 1 then
+                sv := sx - sy; elem := unsigned(sv(63 downto 0));
+              elsif o = 2 then
+                sv := resize(sx * sy, 128); elem := unsigned(sv(63 downto 0));
+              elsif o = 3 then
+                if sx < sy then elem := x; else elem := y; end if;
+              else
+                if sx > sy then elem := x; else elem := y; end if;
+              end if;
+            when 5 => elem := x and y;
+            when 6 => elem := x or y;
+            when 7 => elem := x xor y;
+            when 8 =>
+              elem := shift_left(x,
+                        to_integer(y(5 downto 0)) mod ebits);
+            when 9 =>
+              elem := shift_right(x,
+                        to_integer(y(5 downto 0)) mod ebits);
+            when 10 =>
+              sv := shift_right(sx,
+                      to_integer(y(5 downto 0)) mod ebits);
+              elem := unsigned(sv(63 downto 0));
+            when 15 =>                               -- VFMA
+              fa := fp_flush(fp_parse(fmt, fp_box(fmt, x)), ftz);
+              fb := fp_flush(fp_parse(fmt, fp_box(fmt, y)), ftz);
+              fc := fp_flush(fp_parse(fmt,
+                        fp_box(fmt, lane_u(old, i, ebits))), ftz);
+              fres := fp_fma(fmt, fa, fb, fc, 0, rm, ftz);
+              r.flags := r.flags or fres.flags;
+              elem := fres.bits;
+            when others => elem := x;
+          end case;
+        else                                         -- V_R2
+          case o is
+            when 0 | 1 =>                            -- saturating
+              if o = 0 then sv := sx + sy; else sv := sx - sy; end if;
+              if sv > shift_left(to_signed(1, 128), ebits - 1) - 1
+              then
+                sv := shift_left(to_signed(1, 128), ebits - 1) - 1;
+              end if;
+              if sv < -shift_left(to_signed(1, 128), ebits - 1) then
+                sv := -shift_left(to_signed(1, 128), ebits - 1);
+              end if;
+              elem := unsigned(sv(63 downto 0));
+            when 5 =>                                -- VABS
+              if w >= 4 then
+                elem := x and shift_right(
+                          shift_left(to_unsigned(1, 64), ebits) - 1,
+                          1);
+                if ebits = 64 then
+                  elem := x and x"7FFFFFFFFFFFFFFF";
+                end if;
+              elsif sx = -shift_left(to_signed(1, 128), ebits - 1)
+              then
+                elem := x;                           -- INT_MIN wraps
+              elsif sx < 0 then
+                sv := -sx; elem := unsigned(sv(63 downto 0));
+              else
+                elem := x;
+              end if;
+            when 6 => elem := not x;                 -- VNOT
+            when 7 =>                                -- VINTERLEAVE
+              if i mod 2 = 0 then
+                elem := lane_u(a, i / 2, ebits);
+              else
+                elem := lane_u(b, i / 2, ebits);
+              end if;
+            when 8 =>                                -- VDEINTERLEAVE
+              if i < lanes / 2 then
+                elem := lane_u(a, 2 * i, ebits);
+              else
+                elem := lane_u(a, 2 * (i - lanes / 2) + 1, ebits);
+              end if;
+            when others => elem := x;
+          end case;
+        end if;
+        res := with_lane(res, i, ebits, elem);
+      end if;
+    end loop;
+    r.result := res;
+    return r;
+  end function;
+
 
   -- Tentative destination decode for rename: 0 = none, 1 = GPR,
-  -- 2 = FP (v) register.  An instruction that later traps may still
+  -- 2 = FP/vector (v) register, 3 = mask (k) register.  An instruction that later traps may still
   -- have been renamed; its younger dependents are flushed at the
   -- trap commit, so this is safe.  Invalid FP encodings decode to
   -- no destination (they trap at execute; nothing younger commits).
@@ -1090,7 +1557,8 @@ architecture rtl of f64_core is
       end if;
     elsif op = 16#30# or op = 16#31# then
       return 2;                                      -- FLW/FLD
-    elsif is_load_op(op) or op = 16#2E# or op = 16#2F# then
+    elsif (is_load_op(op) and op /= 16#38#)
+          or op = 16#2E# or op = 16#2F# then
       return 1;
     elsif op = 16#34# then                           -- FP_R
       if to_integer(unsigned(instr(9 downto 7))) > 1
@@ -1119,6 +1587,25 @@ architecture rtl of f64_core is
       else
         return 2;
       end if;
+    elsif is_vec_op(op) then
+      if not vec_valid(instr) then
+        return 0;
+      elsif op = 16#38# then
+        return 2;                                    -- VLD
+      elsif op = 16#39# then
+        return 0;                                    -- VST
+      elsif op = 16#3A# and (vec_op(instr) = 11
+                             or vec_op(instr) = 12) then
+        return 3;                                    -- VCMP -> kd
+      elsif op = 16#3D# and vec_op(instr) >= 8 then
+        if vec_op(instr) = 13 then
+          return 1;                                  -- KMOV.X.K
+        else
+          return 3;                                  -- mask logic
+        end if;
+      else
+        return 2;
+      end if;
     elsif op >= 16#41# and op <= 16#46# then
       return 1;                                      -- CSR ops
     else
@@ -1144,9 +1631,14 @@ architecture rtl of f64_core is
     return op = 16#00# or (op >= 16#01# and op <= 16#11#);
   end function;
 
-  -- Source register kind for source slot 1/2/3: 0 = none, 1 = GPR,
-  -- 2 = FP register.  Slot 2 is rs2, or the rd slot for store data
-  -- (integer stores read a GPR there, FSW/FSD an FP register).
+  -- Source register kind for source slot 1/2/3/4: 0 = none,
+  -- 1 = GPR, 2 = FP/vector register, 3 = mask register.  Slot 2
+  -- is rs2, or the rd slot for store data (integer stores read a
+  -- GPR there, FSW/FSD/VST a v register).  For vector ops slot 3
+  -- is the destination's old value (undisturbed/accumulate lanes,
+  -- captured only when masked or accumulating, so unmasked
+  -- overwrites keep no false dependence) and slot 4 is the
+  -- governing mask register.
   function src_kind(instr : std_logic_vector(31 downto 0);
                     slot : integer) return integer is
     variable op    : integer := op_of(instr);
@@ -1197,7 +1689,7 @@ architecture rtl of f64_core is
       end if;
     elsif (op >= 16#01# and op <= 16#0D#)
           or (op >= 16#0E# and op <= 16#10#)
-          or is_load_op(op) or op = 16#2F# then
+          or (is_load_op(op) and op /= 16#38#) or op = 16#2F# then
       -- imm ALU / shifts / ADDIW / loads (incl FLW/FLD) / JALR.
       -- LUI/AUIPC/LI20 do not read rs1 architecturally.
       if slot = 1 and op /= 16#0A# and op /= 16#0B#
@@ -1205,6 +1697,65 @@ architecture rtl of f64_core is
         return 1;
       else
         return 0;
+      end if;
+    elsif op = 16#38# then                           -- VLD
+      if slot = 1 then return 1;
+      elsif slot = 3 and instr(2 downto 0) /= "000" then
+        return 2;                                    -- old vd
+      elsif slot = 4 then return 3;
+      else return 0; end if;
+    elsif op = 16#39# then                           -- VST
+      if slot = 1 then return 1;
+      elsif slot = 2 then return 2;
+      elsif slot = 4 then return 3;
+      else return 0; end if;
+    elsif op = 16#3A# then                           -- V_R
+      if slot = 1 or slot = 2 then return 2;
+      elsif slot = 3 and vec_op(instr) /= 11
+            and vec_op(instr) /= 12
+            and (instr(2 downto 0) /= "000"
+                 or vec_op(instr) = 14 or vec_op(instr) = 15) then
+        return 2;                                    -- old vd
+      elsif slot = 4 then return 3;
+      else return 0; end if;
+    elsif op = 16#3B# then                           -- V_R2
+      if slot = 1 then return 2;
+      elsif slot = 2 and vec_op(instr) /= 5
+            and vec_op(instr) /= 6 and vec_op(instr) /= 8 then
+        return 2;
+      elsif slot = 3 and (instr(2 downto 0) /= "000"
+                          or vec_op(instr) = 3
+                          or vec_op(instr) = 4) then
+        return 2;                                    -- old vd
+      elsif slot = 4 then return 3;
+      else return 0; end if;
+    elsif op = 16#3C# then                           -- V_BCAST
+      if slot = 1 then
+        if vec_op(instr) = 0 then return 1; else return 2; end if;
+      elsif slot = 3 and instr(2 downto 0) /= "000" then
+        return 2;
+      elsif slot = 4 then return 3;
+      else return 0; end if;
+    elsif op = 16#3D# then                           -- V_I
+      if vec_op(instr) >= 8 then                     -- mask ops
+        if vec_op(instr) = 12 then                   -- KMOV.K.X
+          if slot = 1 then return 1; else return 0; end if;
+        elsif vec_op(instr) = 11 or vec_op(instr) = 13 then
+          if slot = 1 then return 3; else return 0; end if;
+        else                                         -- KAND/KOR/KXOR
+          if slot <= 2 then return 3; else return 0; end if;
+        end if;
+      elsif vec_op(instr) = 0 then                   -- VSPLAT
+        if slot = 3 and instr(2 downto 0) /= "000" then
+          return 2;
+        elsif slot = 4 then return 3;
+        else return 0; end if;
+      else                                           -- shift-imm
+        if slot = 1 then return 2;
+        elsif slot = 3 and instr(2 downto 0) /= "000" then
+          return 2;
+        elsif slot = 4 then return 3;
+        else return 0; end if;
       end if;
     elsif is_store_op(op) or is_branch_op(op) then
       if slot <= 2 then
@@ -1256,12 +1807,14 @@ begin
       ffault       : boolean;
       rd           : natural range 0 to 31;
       write_rd     : boolean;   -- GPR destination
-      write_fp     : boolean;   -- FP (v) destination, rd = vd
-      is_fp        : boolean;   -- FP instruction (flags/FS at commit)
+      write_fp     : boolean;   -- FP/vector (v) destination, rd = vd
+      write_mask   : boolean;   -- mask (k) destination, rd = kd
+      is_fp        : boolean;   -- FP instr (flags/FS at commit)
+      is_vec       : boolean;   -- vector instr (VS Dirty at commit)
       fp_flags     : unsigned(4 downto 0);
       done         : boolean;
       result_ready : boolean;
-      result       : u64;
+      result       : u128;      -- GPR/FP low 64, vector full 128
       trap         : boolean;
       cause        : u64;
       tval         : u64;
@@ -1272,7 +1825,7 @@ begin
       src_val      : u64;        -- serialising operand (CSR/CACHE rs1)
       mmio         : boolean;    -- load/store to UART, acts at commit
       addr         : u64;
-      size         : natural range 1 to 8;
+      size         : natural range 1 to 16;
       sign         : boolean;
       mem_missed   : boolean;    -- a fill was already counted for it
       pred_next    : u64;
@@ -1283,7 +1836,8 @@ begin
     constant ROB_EMPTY : rob_entry_t :=
       (valid => false, seq => 0, pc => (others => '0'),
        instr => (others => '0'), ffault => false, rd => 0,
-       write_rd => false, write_fp => false, is_fp => false,
+       write_rd => false, write_fp => false, write_mask => false,
+       is_fp => false, is_vec => false,
        fp_flags => (others => '0'),
        done => false, result_ready => false,
        result => (others => '0'), trap => false,
@@ -1298,16 +1852,18 @@ begin
       valid   : boolean;
       rob_idx : natural range 0 to ROB_N - 1;
       seq     : natural;
-      rdy1    : boolean; val1 : u64; tag1 : integer range -1 to ROB_N - 1;
-      rdy2    : boolean; val2 : u64; tag2 : integer range -1 to ROB_N - 1;
-      rdy3    : boolean; val3 : u64; tag3 : integer range -1 to ROB_N - 1;
+      rdy1    : boolean; val1 : u128; tag1 : integer range -1 to ROB_N - 1;
+      rdy2    : boolean; val2 : u128; tag2 : integer range -1 to ROB_N - 1;
+      rdy3    : boolean; val3 : u128; tag3 : integer range -1 to ROB_N - 1;
+      rdy4    : boolean; val4 : u128; tag4 : integer range -1 to ROB_N - 1;
     end record;
     type iq_t is array (0 to IQ_N - 1) of iq_entry_t;
     constant IQ_EMPTY : iq_entry_t :=
       (valid => false, rob_idx => 0, seq => 0,
        rdy1 => true, val1 => (others => '0'), tag1 => -1,
        rdy2 => true, val2 => (others => '0'), tag2 => -1,
-       rdy3 => true, val3 => (others => '0'), tag3 => -1);
+       rdy3 => true, val3 => (others => '0'), tag3 => -1,
+       rdy4 => true, val4 => (others => '0'), tag4 => -1);
 
     type lsq_entry_t is record
       valid      : boolean;
@@ -1316,14 +1872,16 @@ begin
       is_store   : boolean;
       addr_known : boolean;
       addr       : u64;
-      data       : u64;          -- store data (known with the address)
-      size       : natural range 1 to 8;
+      data       : u128;         -- store data (known with the address)
+      size       : natural range 1 to 16;
+      mask       : unsigned(15 downto 0);  -- active bytes (VST)
     end record;
     type lsq_t is array (0 to LSQ_N - 1) of lsq_entry_t;
     constant LSQ_EMPTY : lsq_entry_t :=
       (valid => false, seq => 0, rob_idx => 0, is_store => false,
        addr_known => false, addr => (others => '0'),
-       data => (others => '0'), size => 8);
+       data => (others => '0'), size => 8,
+       mask => (others => '1'));
 
     type fq_entry_t is record
       pc        : u64;
@@ -1357,6 +1915,9 @@ begin
     -- architectural state
     variable regs_v     : regfile_t := (others => (others => '0'));
     variable vregs_v    : vregfile_t := (others => (others => '0'));
+    type kregfile_t is array (0 to 7) of unsigned(15 downto 0);
+    variable kregs_v    : kregfile_t :=
+      (0 => (others => '1'), others => (others => '0'));
     variable mode_s_v   : boolean := true;
     variable fcsr_v     : u64 := (others => '0');
     variable sstatus_v  : u64 := (others => '0');
@@ -1398,6 +1959,12 @@ begin
     -- same ROB-as-rename scheme, tags share the ROB namespace.
     variable frat_valid_v  : rat_valid_t := (others => false);
     variable frat_tag_v    : rat_tag_t := (others => 0);
+    -- Third rename table for the mask file (Stage 4b), k1-k7
+    -- (k0 is hardwired all-ones and never renamed).
+    type krat_valid_t is array (0 to 7) of boolean;
+    type krat_tag_t is array (0 to 7) of natural range 0 to ROB_N - 1;
+    variable krat_valid_v  : krat_valid_t := (others => false);
+    variable krat_tag_v    : krat_tag_t := (others => 0);
     variable seq_next_v    : natural := 0;
     variable serial_in_rob_v : boolean := false;
 
@@ -1436,7 +2003,7 @@ begin
     variable mmio_addr_v  : u64 := (others => '0');
     variable mmio_wdata_v : u64 := (others => '0');
     variable mmio_we_v    : boolean := false;
-    variable mmio_size_v  : natural range 1 to 8 := 8;
+    variable mmio_size_v  : natural range 1 to 16 := 8;
 
     ----------------------------------------------------------------
     -- procedures (access the process variables above)
@@ -1446,6 +2013,14 @@ begin
     begin
       write(l, string'("C ") & hex64(pc) & " "
                & integer'image(rd) & " " & hex64(value));
+      writeline(trace_f, l);
+    end procedure;
+
+    procedure trace_commit128(pc : u64; rd : integer; value : u128) is
+      variable l : line;
+    begin
+      write(l, string'("C ") & hex64(pc) & " "
+               & integer'image(rd) & " " & hex128(value));
       writeline(trace_f, l);
     end procedure;
 
@@ -1464,6 +2039,7 @@ begin
     begin
       rat_valid_v := (others => false);
       frat_valid_v := (others => false);
+      krat_valid_v := (others => false);
       for i in 0 to ROB_N - 1 loop
         if i < rob_count_v then
           idx := (rob_head_v + i) mod ROB_N;
@@ -1474,6 +2050,10 @@ begin
           if rob_v(idx).write_fp then
             frat_valid_v(rob_v(idx).rd) := true;
             frat_tag_v(rob_v(idx).rd) := idx;
+          end if;
+          if rob_v(idx).write_mask and rob_v(idx).rd /= 0 then
+            krat_valid_v(rob_v(idx).rd) := true;
+            krat_tag_v(rob_v(idx).rd) := idx;
           end if;
         end if;
       end loop;
@@ -1490,6 +2070,7 @@ begin
       fq_count_v := 0;
       rat_valid_v := (others => false);
       frat_valid_v := (others => false);
+      krat_valid_v := (others => false);
       serial_in_rob_v := false;
       fetch_stop_v := false;
       i_missed_v := false;
@@ -1537,7 +2118,7 @@ begin
     end procedure;
 
     -- Result broadcast: wake every IQ source waiting on this tag.
-    procedure wakeup(tag : natural; value : u64) is
+    procedure wakeup(tag : natural; value : u128) is
     begin
       for i in 0 to IQ_N - 1 loop
         if iq_v(i).valid then
@@ -1549,6 +2130,9 @@ begin
           end if;
           if not iq_v(i).rdy3 and iq_v(i).tag3 = tag then
             iq_v(i).rdy3 := true; iq_v(i).val3 := value;
+          end if;
+          if not iq_v(i).rdy4 and iq_v(i).tag4 = tag then
+            iq_v(i).rdy4 := true; iq_v(i).val4 := value;
           end if;
         end if;
       end loop;
@@ -1634,30 +2218,45 @@ begin
     end procedure;
 
     -- Pop the ROB head after a commit: architectural register write
-    -- (GPR or FP; scalar FP writes zero the upper 64 bits), RAT
-    -- release, LSQ release, instret and the trace line (rd = 32+vd
-    -- for an FP write).  FP exception flags OR into fcsr and
-    -- sstatus.FS goes Dirty here, at commit, so wrong-path and
-    -- younger-than-trap FP work never touches architectural FP
-    -- state -- precise FP traps/interrupts for free.
+    -- (GPR, v -- scalar FP results already carry zero upper bits,
+    -- vector results the full 128 -- or mask k), RAT release, LSQ
+    -- release, instret and the trace line (rd = 32+vd with the
+    -- 128-bit value for a v write, 64+kd for a mask write).  FP
+    -- exception flags OR into fcsr and sstatus.FS/VS go Dirty
+    -- here, at commit, so wrong-path and younger-than-trap FP/
+    -- vector work never touches architectural state -- precise
+    -- traps/interrupts for free.
     procedure commit_pop is
       variable e : rob_entry_t := rob_v(rob_head_v);
     begin
       if e.write_rd and e.rd /= 0 then
-        regs_v(e.rd) := e.result;
+        regs_v(e.rd) := e.result(63 downto 0);
       end if;
       if e.write_fp then
-        vregs_v(e.rd) := resize(e.result, 128);
+        vregs_v(e.rd) := e.result;
+      end if;
+      if e.write_mask and e.rd /= 0 then
+        kregs_v(e.rd) := e.result(15 downto 0);
       end if;
       if e.is_fp then
         fcsr_v(4 downto 0) := fcsr_v(4 downto 0) or e.fp_flags;
         sstatus_v(6 downto 5) := "11";           -- FS = Dirty
       end if;
+      if e.is_vec then
+        sstatus_v(8 downto 7) := "11";           -- VS = Dirty
+      end if;
       if e.write_fp then
-        trace_commit(e.pc, 32 + e.rd, e.result);
+        trace_commit128(e.pc, 32 + e.rd, e.result);
+      elsif e.write_mask then
+        if e.rd /= 0 then
+          trace_commit(e.pc, 64 + e.rd,
+                       resize(e.result(15 downto 0), 64));
+        else
+          trace_commit(e.pc, 64, (others => '0'));
+        end if;
       elsif e.write_rd then
         if e.rd /= 0 then
-          trace_commit(e.pc, e.rd, e.result);
+          trace_commit(e.pc, e.rd, e.result(63 downto 0));
         else
           trace_commit(e.pc, 0, (others => '0'));
         end if;
@@ -1671,6 +2270,10 @@ begin
       if e.write_fp and frat_valid_v(e.rd)
          and frat_tag_v(e.rd) = rob_head_v then
         frat_valid_v(e.rd) := false;
+      end if;
+      if e.write_mask and e.rd /= 0 and krat_valid_v(e.rd)
+         and krat_tag_v(e.rd) = rob_head_v then
+        krat_valid_v(e.rd) := false;
       end if;
       if e.lsq >= 0 then
         lsq_v(e.lsq).valid := false;
@@ -1850,8 +2453,8 @@ begin
           when 16#C01# => csr_old := time_v; csr_ro := true; csr_sup := false;
           when 16#C02# => csr_old := instret_v; csr_ro := true; csr_sup := false;
           when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
-          when 16#F15# => csr_old := to_unsigned(1, 64); csr_ro := true; csr_sup := false;
-            -- sarch: bit0 FP present (Stage 4a), VLEN 0
+          when 16#F15# => csr_old := to_unsigned(16#1003#, 64); csr_ro := true; csr_sup := false;
+            -- sarch: FP+SIMD present, VLEN 16 (Stage 4b)
           when others => csr_known := false;
         end case;
         if op >= 16#44# then
@@ -1882,7 +2485,7 @@ begin
               sstatus_v(6 downto 5) := "11";     -- FS = Dirty
             end if;
           end if;
-          rob_v(rob_head_v).result := csr_old;
+          rob_v(rob_head_v).result := resize(csr_old, 128);
           rob_v(rob_head_v).result_ready := true;
           resume_commit;
         end if;
@@ -1940,8 +2543,8 @@ begin
       variable imm20 : unsigned(19 downto 0) := unsigned(instr(19 downto 0));
       variable b_imm : integer := to_integer(signed(
         std_logic_vector'(instr(24 downto 20) & instr(9 downto 0))));
-      variable opa : u64 := q.val1;
-      variable opb : u64 := q.val2;
+      variable opa : u64 := q.val1(63 downto 0);
+      variable opb : u64 := q.val2(63 downto 0);
       variable addr : u64;
       variable size : natural;
       variable bus_ok : boolean;
@@ -1955,7 +2558,19 @@ begin
       variable fmt_v, rm_v, cmp_v : integer;
       variable fa_v, fb_v, fc_v : fp_val_t;
       variable fres_v : fp_res_t;
+      variable vres_v : vec_res_t;
+      variable raw128 : u128;
+      variable kmask_v : unsigned(15 downto 0) :=
+        q.val4(15 downto 0);
+      variable pmp_bad : boolean;
       procedure set_result(v : u64) is
+      begin
+        rob_v(ri).result := resize(v, 128);
+        rob_v(ri).result_ready := true;
+        rob_v(ri).done := true;
+        wakeup(ri, resize(v, 128));
+      end procedure;
+      procedure set_result128(v : u128) is
       begin
         rob_v(ri).result := v;
         rob_v(ri).result_ready := true;
@@ -2051,28 +2666,59 @@ begin
           when 1 =>
             if q.val3(0) = '1' then set_result(opa - opb - 1);
             else set_result(opa - opb); end if;
-          when 2 => set_result(resize(opa * opb, 64) + q.val3);
+          when 2 => set_result(resize(opa * opb, 64)
+                               + q.val3(63 downto 0));
           when others => set_illegal;
         end case;
       elsif is_load_op(op) then                                -- loads
         size := mem_size_of(op);
-        addr := opa + imm15u;
+        if op = 16#38# then
+          addr := opa + unsigned(shift_left(
+                    resize(signed(instr(14 downto 3)), 64), 4));
+        else
+          addr := opa + imm15u;
+        end if;
         rob_v(ri).addr := addr;
         rob_v(ri).size := size;
         rob_v(ri).sign := load_sign_of(op);
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
+        if op = 16#38# then
+          -- VLD: masked-off byte lanes do not fault; no vector MMIO.
+          pmp_bad := false;
+          for i in 0 to 15 loop
+            if kmask_v(i) = '1' then
+              if pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                           addr + to_unsigned(i, 64), 0) then
+                pmp_bad := true;
+              end if;
+              if addr + to_unsigned(i, 64)
+                   >= to_unsigned(RAM_SIZE, 64) then
+                bus_ok := false;
+              end if;
+            end if;
+          end loop;
+          if kmask_v = 0 then bus_ok := true; end if;
+        else
+          pmp_bad := pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 0)
+              or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                           addr + to_unsigned(size - 1, 64), 0);
+        end if;
         if (op = 16#30# or op = 16#31#)
            and sstatus_v(6 downto 5) = "00" then
           set_illegal;                 -- FLW/FLD with FS = 0
+        elsif op = 16#38# and sstatus_v(8 downto 7) = "00" then
+          set_illegal;                 -- VLD with VS = 0
+        elsif op = 16#38# and kmask_v = 0 then
+          set_result128(q.val3);       -- no active lanes: no fault,
+                                       -- vd undisturbed
         elsif (size = 2 and addr(0) = '1')
            or (size = 4 and addr(1 downto 0) /= "00")
-           or (size = 8 and addr(2 downto 0) /= "000") then
+           or (size = 8 and addr(2 downto 0) /= "000")
+           or (size = 16 and addr(3 downto 0) /= "0000") then
           set_trap(to_unsigned(4, 64), addr);
-        elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 0)
-              or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
-                           addr + to_unsigned(size - 1, 64), 0) then
+        elsif pmp_bad then
           set_trap(to_unsigned(5, 64), addr);
         elsif not bus_ok then
           set_trap(to_unsigned(5, 64), addr);
@@ -2106,6 +2752,12 @@ begin
                 downto to_integer(addr(4 downto 3)) * 64 + i * 8));
             end loop;
             raw := shift_right(chunk, to_integer(addr(2 downto 0)) * 8);
+            raw128 := (others => '0');
+            for i in 0 to 15 loop
+              raw128(i * 8 + 7 downto i * 8) := unsigned(line_v(
+                boolean'pos(addr(4) = '1') * 128 + i * 8 + 7
+                downto boolean'pos(addr(4) = '1') * 128 + i * 8));
+            end loop;
             -- Store-to-load forwarding: merge bytes from every older
             -- uncommitted store (oldest first, youngest wins).  Issue
             -- selection guaranteed all older store addresses are
@@ -2115,13 +2767,18 @@ begin
                  and rob_v((rob_head_v + oi) mod ROB_N).seq < e.seq
                  and rob_v((rob_head_v + oi) mod ROB_N).is_store
                  and rob_v((rob_head_v + oi) mod ROB_N).lsq >= 0 then
-                for i in 0 to 7 loop
+                for i in 0 to 15 loop
                   if i < size then
-                    for j in 0 to 7 loop
+                    for j in 0 to 15 loop
                       if j < lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).size
+                         and lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).mask(j) = '1'
                          and addr + to_unsigned(i, 64)
                              = lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).addr + to_unsigned(j, 64) then
-                        raw(i * 8 + 7 downto i * 8) :=
+                        if i < 8 then
+                          raw(i * 8 + 7 downto i * 8) :=
+                            lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).data(j * 8 + 7 downto j * 8);
+                        end if;
+                        raw128(i * 8 + 7 downto i * 8) :=
                           lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).data(j * 8 + 7 downto j * 8);
                       end if;
                     end loop;
@@ -2129,6 +2786,17 @@ begin
                 end loop;
               end if;
             end loop;
+            if size = 16 then
+              -- VLD: active byte lanes from memory/forwarding,
+              -- masked-off lanes undisturbed (old vd in slot 3).
+              for i in 0 to 15 loop
+                if kmask_v(i) = '0' then
+                  raw128(i * 8 + 7 downto i * 8) :=
+                    q.val3(i * 8 + 7 downto i * 8);
+                end if;
+              end loop;
+              set_result128(raw128);
+            else
             case size is
               when 1 =>
                 if load_sign_of(op) then
@@ -2153,28 +2821,57 @@ begin
               when others =>
                 set_result(raw);
             end case;
+            end if;
           end if;
         end if;
       elsif op = 16#1F# then                                   -- PREFETCH
         rob_v(ri).done := true;               -- hint, never traps
       elsif is_store_op(op) then                               -- stores
         size := mem_size_of(op);
-        addr := opa + imm15u;
+        if op = 16#39# then
+          addr := opa + unsigned(shift_left(
+                    resize(signed(instr(14 downto 3)), 64), 4));
+        else
+          addr := opa + imm15u;
+        end if;
         rob_v(ri).addr := addr;
         rob_v(ri).size := size;
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
+        if op = 16#39# then
+          -- VST: masked-off byte lanes do not fault; no vector MMIO.
+          pmp_bad := false;
+          for i in 0 to 15 loop
+            if kmask_v(i) = '1' then
+              if pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                           addr + to_unsigned(i, 64), 1) then
+                pmp_bad := true;
+              end if;
+              if addr + to_unsigned(i, 64)
+                   >= to_unsigned(RAM_SIZE, 64) then
+                bus_ok := false;
+              end if;
+            end if;
+          end loop;
+          if kmask_v = 0 then bus_ok := true; end if;
+        else
+          pmp_bad := pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 1)
+              or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                           addr + to_unsigned(size - 1, 64), 1);
+        end if;
         if (op = 16#32# or op = 16#33#)
            and sstatus_v(6 downto 5) = "00" then
           set_illegal;                 -- FSW/FSD with FS = 0
+        elsif op = 16#39# and sstatus_v(8 downto 7) = "00" then
+          set_illegal;                 -- VST with VS = 0
         elsif (size = 2 and addr(0) = '1')
            or (size = 4 and addr(1 downto 0) /= "00")
-           or (size = 8 and addr(2 downto 0) /= "000") then
+           or (size = 8 and addr(2 downto 0) /= "000")
+           or (size = 16 and kmask_v /= 0
+               and addr(3 downto 0) /= "0000") then
           set_trap(to_unsigned(6, 64), addr);
-        elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 1)
-              or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
-                           addr + to_unsigned(size - 1, 64), 1) then
+        elsif pmp_bad then
           set_trap(to_unsigned(7, 64), addr);
         elsif not bus_ok then
           set_trap(to_unsigned(7, 64), addr);
@@ -2184,10 +2881,13 @@ begin
           if e.lsq >= 0 then
             lsq_v(e.lsq).addr_known := true;
             lsq_v(e.lsq).addr := addr;
-            lsq_v(e.lsq).data := opb;
+            lsq_v(e.lsq).data := q.val2;
             lsq_v(e.lsq).size := size;
+            if op = 16#39# then
+              lsq_v(e.lsq).mask := kmask_v;
+            end if;
           end if;
-          if addr >= to_unsigned(RAM_SIZE, 64) then
+          if size <= 8 and addr >= to_unsigned(RAM_SIZE, 64) then
             rob_v(ri).mmio := true;
           end if;
           rob_v(ri).done := true;
@@ -2310,7 +3010,8 @@ begin
           else
             fa_v := fp_flush(fp_parse(fmt_v, opa), fcsr_v(8) = '1');
             fb_v := fp_flush(fp_parse(fmt_v, opb), fcsr_v(8) = '1');
-            fc_v := fp_flush(fp_parse(fmt_v, q.val3), fcsr_v(8) = '1');
+            fc_v := fp_flush(fp_parse(fmt_v, q.val3(63 downto 0)),
+                             fcsr_v(8) = '1');
             fres_v := fp_fma(fmt_v, fa_v, fb_v, fc_v,
                              to_integer(unsigned(instr(3 downto 2))),
                              rm_v, fcsr_v(8) = '1');
@@ -2401,8 +3102,28 @@ begin
             set_result(fres_v.bits);
           end if;
         end if;
+      elsif op >= 16#3A# and op <= 16#3D# then
+        -- SIMD arithmetic / broadcast / immediate / mask ops
+        -- (Stage 4b).  VS gate first, then encoding, then the FS
+        -- gate + dynamic-rounding validity for FP-width
+        -- arithmetic -- the golden model's trap order.  Flags ride
+        -- the ROB entry and OR into fcsr only at commit.
+        if sstatus_v(8 downto 7) = "00" then
+          set_illegal;                 -- VS = 0
+        elsif not vec_valid(instr) then
+          set_illegal;
+        elsif vec_is_fp_arith(instr)
+              and (sstatus_v(6 downto 5) = "00"
+                   or to_integer(fcsr_v(7 downto 5)) > 4) then
+          set_illegal;                 -- FS = 0 / bad dynamic rm
+        else
+          vres_v := vec_exec(instr, q.val1, q.val2, q.val3,
+                             kmask_v, fcsr_v);
+          rob_v(ri).fp_flags := vres_v.flags;
+          set_result128(vres_v.result);
+        end if;
       else
-        -- SIMD/atomics/crypto/reserved: illegal until later stages.
+        -- Atomics/crypto/reserved: illegal until later stages.
         set_illegal;
       end if;
       if not keep_iq then
@@ -2440,12 +3161,15 @@ begin
     variable ffault_v : boolean;
     variable fcause_v : u64;
     variable chunk_v : std_logic_vector(63 downto 0);
+    variable cap_tag_v : natural range 0 to ROB_N - 1;
 
   begin
     if rising_edge(clk) then
       if rst = '1' then
         regs_v := (others => (others => '0'));
         vregs_v := (others => (others => '0'));
+        kregs_v := (0 => (others => '1'),
+                    others => (others => '0'));
         mode_s_v := true;
         fcsr_v := (others => '0'); sstatus_v := (others => '0');
         sie_v := (others => '0'); stvec_v := (others => '0');
@@ -2466,6 +3190,7 @@ begin
         for i in 0 to LSQ_N - 1 loop lsq_v(i) := LSQ_EMPTY; end loop;
         rat_valid_v := (others => false);
         frat_valid_v := (others => false);
+        krat_valid_v := (others => false);
         seq_next_v := 0;
         serial_in_rob_v := false;
         ic_valid_v := (others => (others => false));
@@ -2572,30 +3297,35 @@ begin
             case e_v.size is
               when 1 =>
                 if e_v.sign then
-                  rob_v(rob_head_v).result :=
-                    unsigned(resize(signed(raw_v(7 downto 0)), 64));
+                  rob_v(rob_head_v).result := resize(
+                    unsigned(resize(signed(raw_v(7 downto 0)), 64)),
+                    128);
                 else
-                  rob_v(rob_head_v).result := resize(raw_v(7 downto 0), 64);
+                  rob_v(rob_head_v).result :=
+                    resize(raw_v(7 downto 0), 128);
                 end if;
               when 2 =>
                 if e_v.sign then
-                  rob_v(rob_head_v).result :=
-                    unsigned(resize(signed(raw_v(15 downto 0)), 64));
+                  rob_v(rob_head_v).result := resize(
+                    unsigned(resize(signed(raw_v(15 downto 0)), 64)),
+                    128);
                 else
                   rob_v(rob_head_v).result :=
-                    resize(raw_v(15 downto 0), 64);
+                    resize(raw_v(15 downto 0), 128);
                 end if;
               when 4 =>
                 if op_of(e_v.instr) = 16#30# then   -- FLW: NaN-box
-                  rob_v(rob_head_v).result := fp_box(0, raw_v);
+                  rob_v(rob_head_v).result :=
+                    resize(fp_box(0, raw_v), 128);
                 elsif e_v.sign then
-                  rob_v(rob_head_v).result := sext32(raw_v(31 downto 0));
+                  rob_v(rob_head_v).result :=
+                    resize(sext32(raw_v(31 downto 0)), 128);
                 else
                   rob_v(rob_head_v).result :=
-                    resize(raw_v(31 downto 0), 64);
+                    resize(raw_v(31 downto 0), 128);
                 end if;
               when others =>
-                rob_v(rob_head_v).result := raw_v;
+                rob_v(rob_head_v).result := resize(raw_v, 128);
             end case;
             rob_v(rob_head_v).result_ready := true;
             wakeup(rob_head_v, rob_v(rob_head_v).result);
@@ -2660,11 +3390,15 @@ begin
               mmio_size_v := e_v.size;
               mmio_we_v := e_v.is_store;
               if e_v.is_store and e_v.lsq >= 0 then
-                mmio_wdata_v := lsq_v(e_v.lsq).data;
+                mmio_wdata_v := lsq_v(e_v.lsq).data(63 downto 0);
               else
                 mmio_wdata_v := (others => '0');
               end if;
               exit;
+            elsif e_v.is_store and e_v.lsq >= 0
+                  and lsq_v(e_v.lsq).mask = 0 then
+              commit_pop;              -- VST mask=0: no memory action
+              committed_v := committed_v + 1;
             elsif e_v.is_store then
               cache_lookup(1, e_v.addr, hit_v, way_v, victim_v, set_v);
               if hit_v then
@@ -2674,8 +3408,9 @@ begin
                 if way_v = 0 then dc_lru_v(set_v) := 1;
                 else dc_lru_v(set_v) := 0; end if;
                 line_v := dc_data_v(set_v, way_v);
-                for i in 0 to 7 loop
-                  if i < e_v.size and e_v.lsq >= 0 then
+                for i in 0 to 15 loop
+                  if i < e_v.size and e_v.lsq >= 0
+                     and lsq_v(e_v.lsq).mask(i) = '1' then
                     line_v((to_integer(e_v.addr(4 downto 0)) + i) * 8 + 7
                            downto
                            (to_integer(e_v.addr(4 downto 0)) + i) * 8)
@@ -2716,12 +3451,19 @@ begin
         lane_a_seq_v := natural'high; lane_b_seq_v := natural'high;
         for i in 0 to IQ_N - 1 loop
           if iq_v(i).valid and iq_v(i).rdy1 and iq_v(i).rdy2
-             and iq_v(i).rdy3 then
+             and iq_v(i).rdy3 and iq_v(i).rdy4 then
             e_v := rob_v(iq_v(i).rob_idx);
             ready_v := true;
             if e_v.is_load then
-              addr_v := iq_v(i).val1
-                + unsigned(resize(signed(e_v.instr(14 downto 0)), 64));
+              if op_of(e_v.instr) = 16#38# then
+                addr_v := iq_v(i).val1(63 downto 0)
+                  + unsigned(shift_left(resize(
+                      signed(e_v.instr(14 downto 3)), 64), 4));
+              else
+                addr_v := iq_v(i).val1(63 downto 0)
+                  + unsigned(resize(signed(e_v.instr(14 downto 0)),
+                                    64));
+              end if;
               for s in 0 to LSQ_N - 1 loop
                 if lsq_v(s).valid and lsq_v(s).is_store
                    and lsq_v(s).seq < e_v.seq
@@ -2754,7 +3496,7 @@ begin
           lane_b_v := -1; lane_b_seq_v := natural'high;
           for i in 0 to IQ_N - 1 loop
             if iq_v(i).valid and i /= lane_a_v and iq_v(i).rdy1
-               and iq_v(i).rdy2 and iq_v(i).rdy3
+               and iq_v(i).rdy2 and iq_v(i).rdy3 and iq_v(i).rdy4
                and is_simple_alu(rob_v(iq_v(i).rob_idx).instr)
                and iq_v(i).seq < lane_b_seq_v then
               lane_b_v := i; lane_b_seq_v := iq_v(i).seq;
@@ -2822,7 +3564,8 @@ begin
               raw_v := (others => '0');
             elsif rat_valid_v(src_reg_v) then
               if rob_v(rat_tag_v(src_reg_v)).result_ready then
-                raw_v := rob_v(rat_tag_v(src_reg_v)).result;
+                raw_v := rob_v(rat_tag_v(src_reg_v)).result
+                           (63 downto 0);
               else
                 exit;   -- producer not done yet
               end if;
@@ -2855,7 +3598,10 @@ begin
           else
             e_v.write_rd := writes_rd(fq_e_v.instr);
             e_v.write_fp := dest_kind(fq_e_v.instr) = 2;
-            e_v.is_fp := is_fp_op(op_v);
+            e_v.write_mask := dest_kind(fq_e_v.instr) = 3;
+            e_v.is_fp := is_fp_op(op_v)
+                         or vec_is_fp_arith(fq_e_v.instr);
+            e_v.is_vec := is_vec_op(op_v);
             e_v.is_load := is_load_op(op_v);
             e_v.is_store := is_store_op(op_v);
             if op_v = 16#1F# then
@@ -2876,90 +3622,126 @@ begin
               iq_v(iq_free_v).valid := true;
               iq_v(iq_free_v).rob_idx := rob_tail_v;
               iq_v(iq_free_v).seq := e_v.seq;
-              for src in 1 to 3 loop
+              for src in 1 to 4 loop
                 kind_v := src_kind(fq_e_v.instr, src);
                 if kind_v /= 0 then
                   if src = 1 then
                     src_reg_v :=
                       to_integer(unsigned(fq_e_v.instr(19 downto 15)));
+                    if kind_v = 3 then
+                      src_reg_v := to_integer(
+                        unsigned(fq_e_v.instr(17 downto 15)));
+                    end if;
                   elsif src = 2 then
                     if e_v.is_store then
                       src_reg_v :=
                         to_integer(unsigned(fq_e_v.instr(24 downto 20)));
+                    elsif kind_v = 3 then
+                      src_reg_v := to_integer(
+                        unsigned(fq_e_v.instr(12 downto 10)));
                     else
                       src_reg_v :=
                         to_integer(unsigned(fq_e_v.instr(14 downto 10)));
                     end if;
+                  elsif src = 3 then
+                    if is_vec_op(op_v) then
+                      -- old vd (undisturbed/accumulate lanes)
+                      src_reg_v :=
+                        to_integer(unsigned(fq_e_v.instr(24 downto 20)));
+                    else
+                      src_reg_v :=
+                        to_integer(unsigned(fq_e_v.instr(9 downto 5)));
+                    end if;
                   else
+                    -- governing mask register
                     src_reg_v :=
-                      to_integer(unsigned(fq_e_v.instr(9 downto 5)));
+                      to_integer(unsigned(fq_e_v.instr(2 downto 0)));
                   end if;
                   -- Capture from the architectural file, a completed
-                  -- ROB entry, or wait on its tag.  GPR r0 is zero;
-                  -- FP v0 is an ordinary register.
+                  -- ROB entry, or wait on its tag.  GPR r0 is zero,
+                  -- mask k0 is all-ones; v0 is ordinary.
                   if kind_v = 1 and src_reg_v = 0 then
                     null;           -- rdy, value 0 (IQ_EMPTY)
-                  elsif kind_v = 1 and rat_valid_v(src_reg_v) then
-                    if rob_v(rat_tag_v(src_reg_v)).result_ready then
-                      case src is
-                        when 1 => iq_v(iq_free_v).val1 :=
-                          rob_v(rat_tag_v(src_reg_v)).result;
-                        when 2 => iq_v(iq_free_v).val2 :=
-                          rob_v(rat_tag_v(src_reg_v)).result;
-                        when others => iq_v(iq_free_v).val3 :=
-                          rob_v(rat_tag_v(src_reg_v)).result;
-                      end case;
+                  elsif kind_v = 3 and src_reg_v = 0 then
+                    case src is
+                      when 1 => iq_v(iq_free_v).val1 :=
+                        resize(x"FFFF", 128);
+                      when 2 => iq_v(iq_free_v).val2 :=
+                        resize(x"FFFF", 128);
+                      when 3 => iq_v(iq_free_v).val3 :=
+                        resize(x"FFFF", 128);
+                      when others => iq_v(iq_free_v).val4 :=
+                        resize(x"FFFF", 128);
+                    end case;
+                  elsif (kind_v = 1 and rat_valid_v(src_reg_v))
+                     or (kind_v = 2 and frat_valid_v(src_reg_v))
+                     or (kind_v = 3 and krat_valid_v(src_reg_v)) then
+                    if kind_v = 1 then
+                      cap_tag_v := rat_tag_v(src_reg_v);
+                    elsif kind_v = 2 then
+                      cap_tag_v := frat_tag_v(src_reg_v);
                     else
-                      case src is
-                        when 1 =>
-                          iq_v(iq_free_v).rdy1 := false;
-                          iq_v(iq_free_v).tag1 := rat_tag_v(src_reg_v);
-                        when 2 =>
-                          iq_v(iq_free_v).rdy2 := false;
-                          iq_v(iq_free_v).tag2 := rat_tag_v(src_reg_v);
-                        when others =>
-                          iq_v(iq_free_v).rdy3 := false;
-                          iq_v(iq_free_v).tag3 := rat_tag_v(src_reg_v);
-                      end case;
+                      cap_tag_v := krat_tag_v(src_reg_v);
                     end if;
-                  elsif kind_v = 2 and frat_valid_v(src_reg_v) then
-                    if rob_v(frat_tag_v(src_reg_v)).result_ready then
+                    if rob_v(cap_tag_v).result_ready then
                       case src is
                         when 1 => iq_v(iq_free_v).val1 :=
-                          rob_v(frat_tag_v(src_reg_v)).result;
+                          rob_v(cap_tag_v).result;
                         when 2 => iq_v(iq_free_v).val2 :=
-                          rob_v(frat_tag_v(src_reg_v)).result;
-                        when others => iq_v(iq_free_v).val3 :=
-                          rob_v(frat_tag_v(src_reg_v)).result;
+                          rob_v(cap_tag_v).result;
+                        when 3 => iq_v(iq_free_v).val3 :=
+                          rob_v(cap_tag_v).result;
+                        when others => iq_v(iq_free_v).val4 :=
+                          rob_v(cap_tag_v).result;
                       end case;
                     else
                       case src is
                         when 1 =>
                           iq_v(iq_free_v).rdy1 := false;
-                          iq_v(iq_free_v).tag1 := frat_tag_v(src_reg_v);
+                          iq_v(iq_free_v).tag1 := cap_tag_v;
                         when 2 =>
                           iq_v(iq_free_v).rdy2 := false;
-                          iq_v(iq_free_v).tag2 := frat_tag_v(src_reg_v);
-                        when others =>
+                          iq_v(iq_free_v).tag2 := cap_tag_v;
+                        when 3 =>
                           iq_v(iq_free_v).rdy3 := false;
-                          iq_v(iq_free_v).tag3 := frat_tag_v(src_reg_v);
+                          iq_v(iq_free_v).tag3 := cap_tag_v;
+                        when others =>
+                          iq_v(iq_free_v).rdy4 := false;
+                          iq_v(iq_free_v).tag4 := cap_tag_v;
                       end case;
                     end if;
                   elsif kind_v = 1 then
                     case src is
-                      when 1 => iq_v(iq_free_v).val1 := regs_v(src_reg_v);
-                      when 2 => iq_v(iq_free_v).val2 := regs_v(src_reg_v);
-                      when others =>
-                        iq_v(iq_free_v).val3 := regs_v(src_reg_v);
+                      when 1 => iq_v(iq_free_v).val1 :=
+                        resize(regs_v(src_reg_v), 128);
+                      when 2 => iq_v(iq_free_v).val2 :=
+                        resize(regs_v(src_reg_v), 128);
+                      when 3 => iq_v(iq_free_v).val3 :=
+                        resize(regs_v(src_reg_v), 128);
+                      when others => iq_v(iq_free_v).val4 :=
+                        resize(regs_v(src_reg_v), 128);
+                    end case;
+                  elsif kind_v = 2 then
+                    case src is
+                      when 1 => iq_v(iq_free_v).val1 :=
+                        vregs_v(src_reg_v);
+                      when 2 => iq_v(iq_free_v).val2 :=
+                        vregs_v(src_reg_v);
+                      when 3 => iq_v(iq_free_v).val3 :=
+                        vregs_v(src_reg_v);
+                      when others => iq_v(iq_free_v).val4 :=
+                        vregs_v(src_reg_v);
                     end case;
                   else
                     case src is
                       when 1 => iq_v(iq_free_v).val1 :=
-                        vregs_v(src_reg_v)(63 downto 0);
+                        resize(kregs_v(src_reg_v), 128);
                       when 2 => iq_v(iq_free_v).val2 :=
-                        vregs_v(src_reg_v)(63 downto 0);
-                      when others => iq_v(iq_free_v).val3 :=
-                        vregs_v(src_reg_v)(63 downto 0);
+                        resize(kregs_v(src_reg_v), 128);
+                      when 3 => iq_v(iq_free_v).val3 :=
+                        resize(kregs_v(src_reg_v), 128);
+                      when others => iq_v(iq_free_v).val4 :=
+                        resize(kregs_v(src_reg_v), 128);
                     end case;
                   end if;
                 end if;
@@ -2974,6 +3756,10 @@ begin
           if e_v.write_fp then
             frat_valid_v(e_v.rd) := true;
             frat_tag_v(e_v.rd) := rob_tail_v;
+          end if;
+          if e_v.write_mask and e_v.rd /= 0 then
+            krat_valid_v(e_v.rd) := true;
+            krat_tag_v(e_v.rd) := rob_tail_v;
           end if;
           rob_tail_v := (rob_tail_v + 1) mod ROB_N;
           rob_count_v := rob_count_v + 1;

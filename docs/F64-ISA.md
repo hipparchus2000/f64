@@ -2,14 +2,15 @@
 
 *18 December 2026. Implemented subset: integer core, three-source
 ALU, S/U modes with trap/interrupt dispatch, PMP, UART MMIO, the CSR
-file below, and (Stage 4a) scalar IEEE 754 binary32/binary64 FP
-(§7), in the golden model (`golden/f64_model.py`), assembler
+file below, (Stage 4a) scalar IEEE 754 binary32/binary64 FP
+(§7), and (Stage 4b) 128-bit SIMD with int8 dot product (§8), in
+the golden model (`golden/f64_model.py`), assembler
 (`golden/f64_asm.py`) and the out-of-order RTL (`rtl/`), all
-diffed against each other. SIMD/atomics/crypto and paging remain
-specified-but-not-implemented (Stage 4b/later) and trap illegal.
+diffed against each other. Atomics/crypto and paging remain
+specified-but-not-implemented (later stages) and trap illegal.
 Open questions are resolved or deferred in `docs/DECISIONS.md`
 (smallest sensible reversible options, flagged for Jeff; scalar-FP
-encodings and semantics corners are #14). Where this document and
+corners are #14, SIMD corners #15). Where this document and
 the model disagree, that is a bug in one of them — the model is
 the executable spec for the implemented subset.*
 
@@ -206,9 +207,9 @@ V:  op[31:25] vd[24:20]  vs1[19:15] vs2[14:10] funct[9:3] mask[2:0]
 | 0x30–0x33 | FLW/FLD/FSW/FSD | I/S | **implemented** (Stage 4a) |
 | 0x34 / 0x35 / 0x36 | FP_R / FP_R3 (FMA) / FP_MV (convert/move) | R/R3/R | **implemented** (Stage 4a) |
 | 0x37 | reserved | — | illegal |
-| 0x38 / 0x39 | VLD / VST (128-bit) | I/S | specified, Stage 4b (traps illegal) |
-| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | specified, Stage 4b (traps illegal) |
-| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate) | V/I | specified, Stage 4b (traps illegal) |
+| 0x38 / 0x39 | VLD / VST (128-bit, masked) | V | **implemented** (Stage 4b) |
+| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | **implemented** (Stage 4b) |
+| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate, mask logic) | V | **implemented** (Stage 4b) |
 | 0x3E–0x3F | reserved | — | illegal |
 | 0x40 | SYSTEM (ECALL/EBREAK/WFI/ERET/fences) | I | **implemented*** |
 | 0x41–0x46 | CSRRW/CSRRS/CSRRC + immediate forms | I | **implemented** |
@@ -351,9 +352,9 @@ trick, adopted because it works.
   use in sandboxed apps that should not have it); `fcsr` CSR access
   traps likewise. Any nonzero FS enables FP, and a committed FP
   instruction sets FS = 3 (Dirty). Same for vector with
-  `sstatus.VS` when SIMD lands.
+  `sstatus.VS` (§8, DECISIONS #15).
 
-## 8. SIMD — 128-bit vectors (specified, Stage 4b; traps illegal for now)
+## 8. SIMD — 128-bit vectors (implemented, Stage 4b)
 
 32 × 128-bit registers (§2), 8 mask registers, `k0` = all-ones.
 128-bit is the FPGA-sweet width: one DSP-friendly datapath, 16 int8
@@ -376,25 +377,44 @@ names the governing `k` register; inactive lanes are
 compiler expects. (Zeroing variants were considered and dropped:
 one behaviour, no mode bit.)
 
-`V_R` (0x3A) operations: VADD VSUB VMUL VMIN VMAX VAND VOR VXOR
-VSLL VSRL VSRA VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA.
-`V_R2` (0x3B): the inference/media second rank — saturating
-VADD_SAT/VSUB_SAT, widening VMUL_WIDE (i8×i8→i16, i16×i16→i32),
-narrowing saturating VQMOVN (i32→i8 with rounding shift, the
-requantisation primitive), VDOT_U8S8 (below), VABS, VNOT,
-interleave/deinterleave for media.
-`VLD/VST` (0x38/0x39): 128-bit load/store, 16-byte alignment
-required (misaligned traps). Strided/gather loads are **not**
+`V_R` (0x3A) operations, funct[6:3] in this order: VADD VSUB VMUL
+VMIN VMAX VAND VOR VXOR VSLL VSRL VSRA VCMP_EQ VCMP_LT VSHUFFLE
+VDOT VFMA. Integer lanes wrap; VMIN/VMAX are signed; shifts are
+integer-only with the amount masked to the lane width; FP widths
+(VADD/VSUB/VMUL/VMIN/VMAX/VCMP/VFMA at f32/f64) are scalar-FP
+semantics per lane, dynamic rounding, flags OR-accumulated over
+active lanes (masked-off lanes raise none). VFMA accumulates into
+`vd` (vd = vs1×vs2 + vd), as VDOT does.
+`V_R2` (0x3B), funct[6:3]: VADD_SAT=0, VSUB_SAT=1 (signed
+saturating), VMUL_WIDE=2 (low half widens: i8×8→i16×8,
+i16×4→i32×4), VQMOVN=3 (i32×4→i8 in bytes 0–3, per-lane
+rounding shift from vs2, clamp — the requantisation primitive),
+VDOT_U8S8=4 (below), VABS=5, VNOT=6, VINTERLEAVE=7 (low halves),
+VDEINTERLEAVE=8 (even→low half, odd→high); 9–15 reserved.
+Unary ops require vs2 = 0.
+`VLD/VST` (0x38/0x39): 128-bit load/store, imm12[14:3] mask[2:0],
+byte offset = sext(imm12) << 4, 16-byte alignment required
+(misaligned traps when any lane is active). Masked-off byte
+lanes are undisturbed (load) / unwritten (store) and do not
+fault; a mask=0 access never faults. No vector MMIO: active
+lanes outside RAM access-fault. Strided/gather loads are **not**
 specified: they are LSQ-expensive and LenaOS's inference/media
 kernels are dense. *(DECISIONS #6: none.)*
-`V_BCAST` (0x3C): broadcast GPR low bits / FP scalar / vector element
-to all lanes. `V_I` (0x3D): immediate splat and shift-by-immediate.
+`V_BCAST` (0x3C): broadcast GPR low bits / FP scalar low bits /
+vector element (index in vs2[3:0], masked to the lane count) to
+all lanes, funct[6:3] = 0/1/2. `V_I` (0x3D): imm5 in the vs2
+field; VSPLAT (sign-extended imm5, integer widths) and
+shift-by-immediate, funct[6:3] = 0–3.
 
 Comparisons write a mask register: `VCMP_EQ kd, vs1, vs2` encodes
 `kd` in vd[2:0] (vd[4:3] must be zero), one bit per element lane in
-the low bits of `k`. Mask logic (KAND/KOR/KXOR/KNOT) lives in `V_I`
-funct space. Masked loads/stores use the same mask field; masked-off
-lanes do not fault.
+the low bits of `k`, inactive lanes and bits above the lane count
+written 0 (the one exception to undisturbed — DECISIONS #15).
+Mask logic (KAND/KOR/KXOR/KNOT) and mask↔GPR moves
+(KMOV.K.X/KMOV.X.K) live in `V_I` funct space (8–13). Every
+vector instruction traps illegal while `sstatus.VS = 0` and marks
+VS Dirty at commit; FP-width vector arithmetic also requires
+`FS ≠ 0` and marks FS Dirty (it touches `fcsr`).
 
 ### 8.2 The inference instruction: VDOT
 
@@ -580,7 +600,7 @@ numbering echoes RISC-V supervisor space deliberately.
 | `pmpaddr0–7` | 0x3B0–0x3B7 | PMP region addresses |
 | `cycle` / `time` / `instret` | 0xC00–0xC02 | counters, read-only, U-readable |
 | `hartid` | 0xF14 | core id (0 until SMP) |
-| `sarch` | 0xF15 | feature discovery, read-only: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto, bits[15:8] VLEN bytes (Stage 4a value 0x0001) |
+| `sarch` | 0xF15 | feature discovery, read-only: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto, bits[15:8] VLEN bytes (Stage 4b value 0x1003) |
 
 System instructions (opcode 0x40, funct in imm15): `ECALL` (0),
 `EBREAK` (1), `WFI` (2), `ERET` (3), `FENCE` (4), `FENCE.I` (5),
@@ -592,7 +612,7 @@ access fault (cause 7), `stval` = address. Other selectors are
 NOPs.
 
 The golden model implements this CSR file (including
-`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0x0001),
+`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0x1003),
 read-only/unknown-CSR traps, U-mode CSR rules (`s*`/privileged CSRs
 trap illegal in U; `fcsr`/`cycle`/`time`/`instret`/`hartid`/`sarch`
 are U-readable), mode switching, ERET, interrupt delivery and PMP.
@@ -654,11 +674,12 @@ encoding around its current internals.
 | Integer ALU/imm/load/store/branch/jump | specified | **implemented** | **implemented** |
 | ALU_R3 (ADDC/SUBB/MADD) | specified | **implemented** | **implemented** |
 | ECALL/EBREAK/ERET, S/U modes, trap + interrupt dispatch | specified | **implemented** (dispatch opt-in) | implemented |
-| CSR file (incl. stimecmp, PMP CSRs, sarch=0x0001) | specified | **implemented** | implemented |
+| CSR file (incl. stimecmp, PMP CSRs, sarch=0x1003) | specified | **implemented** | implemented |
 | PMP (8 regions, TOR/NAPOT, lock) | specified | **implemented** | n/a (CSR writes) |
 | UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | n/a (loads/stores) |
 | Scalar FP (§7) | specified | **implemented** (Stage 4a) | **implemented** |
-| SIMD, atomics, crypto | specified | trap illegal (Stage 4b+) | reject mnemonic |
+| SIMD (§8) | specified | **implemented** (Stage 4b) | **implemented** |
+| Atomics, crypto | specified | trap illegal (later stages) | reject mnemonic |
 | Paging, TLB | specified | absent (flat memory + PMP) | n/a |
 | Memory model | TSO specified | single-threaded, trivially TSO | n/a |
 
@@ -688,3 +709,7 @@ and flagged for Jeff. Summary:
 10. **Boot map (Stage 1)** — reset PC 0, RAM at 0, UART at
     `0x10000000`/`0x10000008`; board/DDR map deferred.
 11. **Name** — repo `f64`, prose f00/64, keep.
+
+Implementation-stage corners are recorded the same way:
+#12 caches, #13 OOO rename/serialisation, #14 scalar FP,
+#15 SIMD — all in `docs/DECISIONS.md`, flagged for Jeff.

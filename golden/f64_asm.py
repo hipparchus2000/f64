@@ -9,9 +9,14 @@ fadd.s/.d .. fsgnjx.s/.d with optional rounding-mode suffix operand
 (rne/rtz/rdn/rup/rmm/dyn, default dyn), fmadd/fmsub/fnmadd/fnmsub
 .s/.d, fcvt.*, fmv.x.w/w.x/x.d/d.x, fclass.s/.d -- plus
 pseudo-instructions (nop, mv, li, la, ret, j, call, beqz/bnez, neg,
-not, seqz/snez, csrr/csrw/csrs/csrc, fmv.s/.d, fabs.s/.d, fneg.s/.d).
-SIMD/atomic/crypto mnemonics are specified in ../docs/F64-ISA.md for
-later stages but NOT assembled here; they raise AsmError rather than
+not, seqz/snez, csrr/csrw/csrs/csrc, fmv.s/.d, fabs.s/.d, fneg.s/.d),
+and (Stage 4b) 128-bit SIMD: vld/vst, vadd.i8 .. vfma.f64,
+vdot.s8/vdot.u8s8, vshuffle, saturating/widening/narrowing ops,
+vzip/vunzip, vbcast, vsplat/shift-immediates, mask compare/logic
+(kand/kor/kxor/knot, kmov.k.x/kmov.x.k); an optional trailing k1-k7
+operand is the governing mask (k0/unmasked by default).  Atomic/
+crypto mnemonics are specified in ../docs/F64-ISA.md for later
+stages but NOT assembled here; they raise AsmError rather than
 emitting a guessed encoding.
 
 Syntax:
@@ -27,6 +32,8 @@ Syntax:
             la    r7, label                ; pseudo, AUIPC+ADDI pair
             csrrw r8, sscratch, r6
             fld   v1, 0(r6)         ; FP regs v0..v31 (f0..f31 alias)
+            vadd.i8 v3, v1, v2, k1  ; SIMD, masked by k1
+            vdot.s8 v4, v1, v2      ; int8 dot product, accumulate
             fadd.d v3, v1, v2, rne  ; optional rounding mode
             fcvt.l.d r7, v3
             .org 0x1000
@@ -51,7 +58,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
                        FUNCT_FP_R, FUNCT_FP_R3, FUNCT_FP_MV, F64, enc_r,
                        enc_alu_r, enc_r3, enc_i, enc_s, enc_b, enc_u,
-                       enc_j, enc_fp_r, enc_fp_r3, enc_fp_mv, NOP)
+                       enc_j, enc_fp_r, enc_fp_r3, enc_fp_mv, NOP,
+                       enc_v, enc_vld, enc_vst, enc_vbcast, enc_vi,
+                       enc_k)
 
 ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
        "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
@@ -70,16 +79,10 @@ SYSTEM_OPS = {"ECALL": "ECALL", "EBREAK": "EBREAK", "WFI": "WFI",
               "ERET": "ERET", "FENCE": "FENCE", "FENCE.I": "FENCE_I",
               "SFENCE.VMA": "SFENCE_VMA"}
 # Specified in the ISA doc for later stages, deliberately not assembled:
-# 128-bit SIMD, atomics, crypto.  Base mnemonics; suffixed forms
-# (vadd.i8, amoadd.w, ...) are rejected too -- see the prefix check in
-# encode_instr.  (Scalar FP was in this list until Stage 4a.)
+# atomics, crypto.  Base mnemonics; suffixed forms (amoadd.w, ...)
+# are rejected too -- see the prefix check in encode_instr.
+# (Scalar FP was in this list until Stage 4a, SIMD until Stage 4b.)
 NOT_YET = (
-    # SIMD
-    "vld", "vst", "vadd", "vsub", "vmul", "vmin", "vmax", "vand", "vor",
-    "vxor", "vsll", "vsrl", "vsra", "vcmp_eq", "vcmp_lt", "vshuffle",
-    "vdot", "vfma", "vadd_sat", "vsub_sat", "vmul_wide", "vqmovn",
-    "vdot_u8s8", "vabs", "vnot", "vinterleave", "vdeinterleave",
-    "v_bcast", "v_i", "kand", "kor", "kxor", "knot",
     # Atomics
     "lr", "sc", "amoadd", "amoswap", "amoxor", "amoand", "amoor",
     "amomin", "amomax", "amominu", "amomaxu",
@@ -111,6 +114,30 @@ def parse_vreg(tok, line_no):
     if m and 0 <= int(m.group(1)) <= 31:
         return int(m.group(1))
     raise AsmError(f"line {line_no}: bad FP register {tok!r}")
+
+
+def parse_kreg(tok, line_no):
+    """Mask register k0..k7 (k0 = all-ones)."""
+    t = tok.strip().lower()
+    m = re.fullmatch(r"k(\d+)", t)
+    if m and 0 <= int(m.group(1)) <= 7:
+        return int(m.group(1))
+    raise AsmError(f"line {line_no}: bad mask register {tok!r}")
+
+
+def _is_kreg(tok):
+    return re.fullmatch(r"k[0-7]", tok.strip().lower()) is not None
+
+
+def _vec_mask_suffix(ops):
+    """Optional trailing governing-mask operand -> (ops, mask)."""
+    if ops and _is_kreg(ops[-1]):
+        return ops[:-1], int(ops[-1].strip().lower()[1:])
+    return ops, 0
+
+
+_VEC_WIDTHS = {"i8": "I8", "i16": "I16", "i32": "I32", "i64": "I64",
+               "f32": "F32", "f64": "F64"}
 
 
 _FP_RM_NAMES = {"rne": "RNE", "rtz": "RTZ", "rdn": "RDN",
@@ -474,6 +501,188 @@ def encode_instr(line, pc, labels, line_no):
         return [enc_fp_r(_fp_base, rd, parse_vreg(ops[1], line_no),
                          parse_vreg(ops[2], line_no), fmt=fmt, rm=rm)]
 
+    # SIMD (Stage 4b).  Width suffix .i8/.i16/.i32/.i64/.f32/.f64,
+    # optional trailing governing mask k1..k7 (default k0 unmasked).
+    if mnemonic in ("vld", "vst"):
+        ops, mask = _vec_mask_suffix(ops)
+        m = re.fullmatch(r"(.*?)\(([^)]+)\)", ops[1]) \
+            if len(ops) == 2 else None
+        if not m:
+            raise AsmError(f"line {line_no}: {mnemonic} vd, "
+                           f"offset(base) [, kN]")
+        off = _check_range(
+            parse_int(m.group(1), labels, line_no)
+            if m.group(1).strip() else 0,
+            -32768, 32752, "vector load/store offset", line_no)
+        if off % 16:
+            raise AsmError(f"line {line_no}: {mnemonic} offset must "
+                           f"be a multiple of 16")
+        vd = parse_vreg(ops[0], line_no)
+        base_reg = parse_reg(m.group(2), line_no)
+        if mnemonic == "vld":
+            return [enc_vld(vd, base_reg, off, mask)]
+        return [enc_vst(vd, base_reg, off, mask)]
+    if mnemonic in ("kand", "kor", "kxor"):
+        if len(ops) != 3:
+            raise AsmError(f"line {line_no}: {mnemonic} kd, k1, k2")
+        return [enc_k(mnemonic.upper(), parse_kreg(ops[0], line_no),
+                      parse_kreg(ops[1], line_no),
+                      parse_kreg(ops[2], line_no))]
+    if mnemonic == "knot":
+        if len(ops) != 2:
+            raise AsmError(f"line {line_no}: knot kd, k1")
+        return [enc_k("KNOT", parse_kreg(ops[0], line_no),
+                      parse_kreg(ops[1], line_no))]
+    if mnemonic == "kmov.k.x":
+        if len(ops) != 2:
+            raise AsmError(f"line {line_no}: kmov.k.x kd, rs1")
+        return [enc_k("KMOV_K_X", parse_kreg(ops[0], line_no),
+                      parse_reg(ops[1], line_no))]
+    if mnemonic == "kmov.x.k":
+        if len(ops) != 2:
+            raise AsmError(f"line {line_no}: kmov.x.k rd, k1")
+        return [enc_k("KMOV_X_K", parse_reg(ops[0], line_no),
+                      parse_kreg(ops[1], line_no))]
+    if mnemonic == "vmv.v":
+        if len(ops) != 2:
+            raise AsmError(f"line {line_no}: vmv.v vd, vs1")
+        vs = parse_vreg(ops[1], line_no)
+        return [enc_v("V_R", "VAND", parse_vreg(ops[0], line_no),
+                      vs, vs, width="I64")]
+    _vec_parts = mnemonic.split(".")
+    _vec_base = _vec_parts[0]
+    _V_R_BASES = {"vadd": "VADD", "vsub": "VSUB", "vmul": "VMUL",
+                  "vmin": "VMIN", "vmax": "VMAX", "vand": "VAND",
+                  "vor": "VOR", "vxor": "VXOR", "vsll": "VSLL",
+                  "vsrl": "VSRL", "vsra": "VSRA",
+                  "vcmp_eq": "VCMP_EQ", "vcmp_lt": "VCMP_LT",
+                  "vshuffle": "VSHUFFLE", "vdot": "VDOT",
+                  "vfma": "VFMA"}
+    _V_R2_BASES = {"vadd_sat": "VADD_SAT", "vsub_sat": "VSUB_SAT",
+                   "vmul_wide": "VMUL_WIDE", "vqmovn": "VQMOVN",
+                   "vdot_u8s8": "VDOT_U8S8", "vabs": "VABS",
+                   "vnot": "VNOT", "vinterleave": "VINTERLEAVE",
+                   "vzip": "VINTERLEAVE",
+                   "vdeinterleave": "VDEINTERLEAVE",
+                   "vunzip": "VDEINTERLEAVE"}
+    if _vec_base in _V_R_BASES or _vec_base in _V_R2_BASES \
+            or _vec_base in ("vbcast", "vsplat"):
+        suffix = _vec_parts[1] if len(_vec_parts) == 2 else None
+        if len(_vec_parts) > 2:
+            raise AsmError(f"line {line_no}: bad mnemonic {mnemonic}")
+        ops, mask = _vec_mask_suffix(ops)
+        # Fixed-width forms first.
+        if _vec_base == "vdot":
+            if suffix != "s8":
+                raise AsmError(f"line {line_no}: vdot needs .s8 "
+                               f"suffix (vdot.s8 vd, vs1, vs2)")
+            if len(ops) != 3:
+                raise AsmError(f"line {line_no}: vdot.s8 vd, vs1, vs2")
+            return [enc_v("V_R", "VDOT",
+                          *[parse_vreg(o, line_no) for o in ops],
+                          width="I32", mask=mask)]
+        if _vec_base == "vdot_u8s8":
+            if suffix is not None:
+                raise AsmError(f"line {line_no}: vdot_u8s8 takes no "
+                               f"width suffix")
+            if len(ops) != 3:
+                raise AsmError(f"line {line_no}: "
+                               f"vdot_u8s8 vd, vs1, vs2")
+            return [enc_v("V_R2", "VDOT_U8S8",
+                          *[parse_vreg(o, line_no) for o in ops],
+                          width="I32", mask=mask)]
+        if _vec_base == "vshuffle":
+            if suffix not in (None, "i8"):
+                raise AsmError(f"line {line_no}: vshuffle is bytewise "
+                               f"(.i8 or no suffix)")
+            if len(ops) != 3:
+                raise AsmError(f"line {line_no}: "
+                               f"vshuffle vd, vs1, vs2")
+            return [enc_v("V_R", "VSHUFFLE",
+                          *[parse_vreg(o, line_no) for o in ops],
+                          width="I8", mask=mask)]
+        if _vec_base == "vqmovn":
+            if suffix not in (None, "i8"):
+                raise AsmError(f"line {line_no}: vqmovn narrows "
+                               f"i32->i8 (.i8 or no suffix)")
+            if len(ops) != 3:
+                raise AsmError(f"line {line_no}: "
+                               f"vqmovn vd, vs1, vs2shift")
+            return [enc_v("V_R2", "VQMOVN",
+                          *[parse_vreg(o, line_no) for o in ops],
+                          width="I8", mask=mask)]
+        width = _VEC_WIDTHS.get(suffix)
+        if width is None:
+            raise AsmError(f"line {line_no}: {mnemonic} needs a width "
+                           f"suffix (.i8/.i16/.i32/.i64/.f32/.f64)")
+        if _vec_base == "vfma" and width not in ("F32", "F64"):
+            raise AsmError(f"line {line_no}: vfma is .f32/.f64 only")
+        if _vec_base == "vmul_wide" and width not in ("I8", "I16"):
+            raise AsmError(f"line {line_no}: vmul_wide is .i8/.i16 "
+                           f"(source width)")
+        if _vec_base in ("vsll", "vsrl", "vsra", "vsplat") \
+                and width in ("F32", "F64"):
+            raise AsmError(f"line {line_no}: {mnemonic} is integer-"
+                           f"width only")
+        if _vec_base == "vsplat":
+            if len(ops) != 2:
+                raise AsmError(f"line {line_no}: "
+                               f"vsplat.width vd, imm5")
+            imm = _check_range(parse_int(ops[1], labels, line_no),
+                               -16, 15, "vsplat imm5", line_no)
+            return [enc_vi("VSPLAT", parse_vreg(ops[0], line_no), 0,
+                           imm, width=width, mask=mask)]
+        if _vec_base == "vbcast":
+            if len(ops) != 2:
+                raise AsmError(f"line {line_no}: "
+                               f"vbcast.width vd, src")
+            vd = parse_vreg(ops[0], line_no)
+            src = ops[1].strip().lower()
+            m = re.fullmatch(r"([vf]\d+)\[(\d+)\]", src)
+            if m:
+                idx = _check_range(int(m.group(2)), 0, 15,
+                                   "vbcast element index", line_no)
+                return [enc_vbcast(vd, parse_vreg(m.group(1), line_no),
+                                   kind="ELEM", width=width,
+                                   mask=mask, index=idx)]
+            if re.fullmatch(r"[vf]\d+", src):
+                return [enc_vbcast(vd, parse_vreg(src, line_no),
+                                   kind="FP", width=width, mask=mask)]
+            return [enc_vbcast(vd, parse_reg(src, line_no),
+                               kind="GPR", width=width, mask=mask)]
+        name = (_V_R_BASES.get(_vec_base)
+                or _V_R2_BASES.get(_vec_base))
+        op_name = "V_R" if _vec_base in _V_R_BASES else "V_R2"
+        if name in ("VCMP_EQ", "VCMP_LT"):
+            if len(ops) != 3:
+                raise AsmError(f"line {line_no}: "
+                               f"{mnemonic} kd, vs1, vs2")
+            return [enc_v(op_name, name, parse_kreg(ops[0], line_no),
+                          parse_vreg(ops[1], line_no),
+                          parse_vreg(ops[2], line_no),
+                          width=width, mask=mask)]
+        if name in ("VABS", "VNOT", "VDEINTERLEAVE"):
+            if len(ops) != 2:
+                raise AsmError(f"line {line_no}: "
+                               f"{mnemonic} vd, vs1")
+            return [enc_v(op_name, name, parse_vreg(ops[0], line_no),
+                          parse_vreg(ops[1], line_no), 0,
+                          width=width, mask=mask)]
+        if len(ops) != 3:
+            raise AsmError(f"line {line_no}: "
+                           f"{mnemonic} vd, vs1, vs2")
+        if name in ("VSLL", "VSRL", "VSRA") and \
+                re.fullmatch(r"-?(0x[0-9a-f]+|\d+)",
+                             ops[2].strip().lower()):
+            imm = _check_range(parse_int(ops[2], labels, line_no),
+                               0, 31, "vector shift imm5", line_no)
+            return [enc_vi(name + "_I", parse_vreg(ops[0], line_no),
+                           parse_vreg(ops[1], line_no), imm,
+                           width=width, mask=mask)]
+        return [enc_v(op_name, name,
+                      *[parse_vreg(o, line_no) for o in ops],
+                      width=width, mask=mask)]
+
     # core instructions
     if M in FUNCT_R3:
         if len(ops) != 4:
@@ -725,7 +934,7 @@ def self_test():
 
     # Errors are loud, not silent
     for bad, why in [("fadd f1, f2, f3", "FP needs .s/.d suffix"),
-                     ("vdot v1, v2, v3", "SIMD not yet assembled"),
+                     ("vdot v1, v2, v3", "vdot needs .s8 suffix"),
                      ("add r1, r2, r99", "bad register"),
                      ("addi r1, r2, 99999", "imm15 range"),
                      ("beq r1, r2, nowhere", "undefined label"),
@@ -770,7 +979,7 @@ def self_test():
     check(cpu.regs[7] == 0x10, "csrs returns old value (t2=r7)")
     check(cpu.regs[28] == 0x11, "csrc returns old value (t3=r28)")
     check(cpu.regs[29] == 0x01, "sscratch after csrs/csrc (t4=r29)")
-    check(cpu.regs[30] == 1, "csrr sarch = FP present (t5=r30)")
+    check(cpu.regs[30] == 0x1003, "csrr sarch = FP+SIMD, VLEN 16 (t5=r30)")
     check(cpu.regs[31] == 0x41, "li char literal (t6=r31)")
     check(cpu.regs[19] == 0x48, ".ascii first byte (comment chars in string)")
     check(cpu.regs[20] == 0x21, ".asciz byte after .ascii")
@@ -786,7 +995,7 @@ def self_test():
                      ("fadd.d v1, v2, r3", "FP reg required"),
                      ("amoadd.w a0, a1, (a2)", "atomic rejected"),
                      ("crc32c a0, a1, a2", "crypto rejected"),
-                     ("vdot_u8s8 v1, v2, v3", "SIMD rejected"),
+                     ("vadd v1, v2, v3", "vector op needs width suffix"),
                      ("addc a0, a1, a2", "addc needs 4 operands")]:
         try:
             assemble(bad)
@@ -835,6 +1044,61 @@ def self_test():
     check(cpu.regs[13] == 1, "feq.d via assembler")
     check(cpu.regs[14] == d(3.75), "fsd/ld round trip")
     check(cpu.regs[15] == 0x01, "fcsr NX from fcvt.l.d rounding")
+
+    # Stage 4b: SIMD assembly round-trip through the model.
+    # FS+VS enabled (sstatus 0xA0); splat/dot/mask/broadcast/LS.
+    cpu, _, res = _run("""
+            li   t0, 160
+            csrw sstatus, t0
+            vsplat.i8 v1, 3
+            vsplat.i8 v2, -2
+            vdot.s8 v3, v1, v2
+            vdot_u8s8 v4, v1, v2
+            vadd.i8 v5, v1, v2
+            vcmp_lt.i8 k1, v2, v1
+            vadd.i8 v6, v1, v1, k1
+            kmov.x.k a0, k1
+            li   a1, 0x4000
+            vst  v3, 0(a1)
+            vld  v7, 0(a1)
+            vbcast.i32 v8, a0
+            vbcast.i8 v9, v1[0]
+            vsll.i8 v10, v1, 2
+            vshuffle v11, v1, v2
+            vfma.f32 v12, v1, v2
+            kand k2, k1, k1
+            knot k3, k1
+            vmv.v v13, v3
+            csrr a2, sarch
+            ebreak
+    """)
+    check(res == "ebreak", "SIMD program halts")
+    check(cpu.vregs[3] == 0xFFFFFFE8FFFFFFE8FFFFFFE8FFFFFFE8,
+          "vdot.s8 via assembler (3*-2*4 = -24/lane)")
+    check(cpu.vregs[5] == 0x01010101010101010101010101010101,
+          "vadd.i8 via assembler")
+    check(cpu.kregs[1] == 0xFFFF and cpu.regs[10] == 0xFFFF,
+          "vcmp_lt.i8 + kmov.x.k via assembler")
+    check(cpu.vregs[7] == cpu.vregs[3], "vst/vld round trip")
+    check(cpu.vregs[9] == 0x03030303030303030303030303030303,
+          "vbcast element via assembler")
+    check(cpu.vregs[10] == 0x0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C,
+          "vsll.i8 immediate via assembler")
+    check(cpu.kregs[2] == 0xFFFF and cpu.kregs[3] == 0,
+          "kand/knot via assembler")
+    check(cpu.vregs[13] == cpu.vregs[3], "vmv.v pseudo")
+    check(cpu.regs[12] == 0x1003, "sarch SIMD + VLEN 16")
+    for bad, why in [("vadd.q v1, v2, v3", "bad vector width"),
+                     ("vfma.i32 v1, v2, v3", "vfma integer width"),
+                     ("vld v1, 8(a0)", "vld offset not multiple of 16"),
+                     ("vcmp_eq.i8 v1, v2, v3", "vcmp dest must be k reg"),
+                     ("kand k1, k2", "kand needs 3 operands"),
+                     ("vsplat.i8 v1, 99", "vsplat imm5 range")]:
+        try:
+            assemble(bad)
+            check(False, f"should reject: {why}")
+        except AsmError:
+            check(True, f"rejects {why}")
 
     print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
     return n

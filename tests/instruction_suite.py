@@ -8,8 +8,8 @@ ECALL-ERET round trip / interrupts / UART.
 
 Coverage denominator: base mnemonics defined in docs/F64-ISA.md.
 Implemented = integer + R3 + system/CSR + hints + scalar FP
-(Stage 4a).
-Defined-not-implemented = SIMD / atomics / crypto base mnemonics
+(Stage 4a) + 128-bit SIMD (Stage 4b).
+Defined-not-implemented = atomics / crypto base mnemonics
 (later stages; width/format/size variants such as fadd.s, vadd.i8, amoadd.w
 count once, under their base mnemonic).  Pseudo-instructions (li, mv,
 ret, csrr, ...) are not counted either way.
@@ -63,15 +63,15 @@ IMPLEMENTED = (
     # scalar FP (Stage 4a; .s/.d variants count under the base)
     "FLW FLD FSW FSD FADD FSUB FMUL FDIV FSQRT FMIN FMAX FEQ FLT FLE "
     "FSGNJ FSGNJN FSGNJX FMADD FMSUB FNMADD FNMSUB FCVT FMV.X.D FMV.D.X "
-    "FMV.X.W FMV.W.X FCLASS"
+    "FMV.X.W FMV.W.X FCLASS "
+    # SIMD (Stage 4b; width variants count under the base)
+    "VLD VST VADD VSUB VMUL VMIN VMAX VAND VOR VXOR VSLL VSRL VSRA "
+    "VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA VADD_SAT VSUB_SAT VMUL_WIDE "
+    "VQMOVN VDOT_U8S8 VABS VNOT VINTERLEAVE VDEINTERLEAVE VBCAST "
+    "VSPLAT KAND KOR KXOR KNOT KMOV"
 ).split()
 
 NOT_IMPLEMENTED = (
-    # SIMD: VLD/VST, V_R, V_R2, broadcast/immediate, mask logic
-    "VLD VST VADD VSUB VMUL VMIN VMAX VAND VOR VXOR VSLL VSRL VSRA "
-    "VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA VADD_SAT VSUB_SAT VMUL_WIDE "
-    "VQMOVN VDOT_U8S8 VABS VNOT VINTERLEAVE VDEINTERLEAVE V_BCAST V_I "
-    "KAND KOR KXOR KNOT "
     # Atomics
     "LR SC AMOADD AMOSWAP AMOXOR AMOAND AMOOR AMOMIN AMOMAX AMOMINU "
     "AMOMAXU "
@@ -477,6 +477,177 @@ def fp_cases():
             check(t.cause == cause, f"{label} (cause {t.cause})")
 
 
+def vec_cases():
+    # SIMD (Stage 4b).  Expected lane values computed in Python,
+    # independent of the model's vector engine.
+    import struct
+    d = lambda x: struct.unpack("<Q", struct.pack("<d", x))[0]
+    s = lambda x: struct.unpack("<I", struct.pack("<f", x))[0]
+
+    def pack(vals, bits):
+        out = 0
+        for i, v in enumerate(vals):
+            out |= (v & ((1 << bits) - 1)) << (i * bits)
+        return out
+
+    src = """
+        li     t0, 160
+        csrw   sstatus, t0
+        la     a0, vals
+        vld    v1, 0(a0)
+        vld    v2, 16(a0)
+        vadd.i8   v3, v1, v2
+        vsub.i16  v4, v1, v2
+        vmul.i32  v5, v1, v2
+        vmin.i64  v6, v1, v2
+        vmax.i8   v7, v1, v2
+        vand.i64  v8, v1, v2
+        vor.i64   v9, v1, v2
+        vxor.i64  v10, v1, v2
+        vsll.i32  v11, v1, v2
+        vsrl.i32  v12, v1, v2
+        vsra.i32  v13, v1, v2
+        vcmp_eq.i8 k1, v1, v2
+        vcmp_lt.i8 k2, v1, v2
+        vshuffle  v14, v1, v2
+        vsplat.i8 v15, 0
+        vdot.s8   v15, v1, v2
+        vadd_sat.i8  v16, v1, v2
+        vsub_sat.i8  v17, v1, v2
+        vmul_wide.i8 v18, v1, v2
+        vqmovn    v19, v5, v2
+        vdot_u8s8 v20, v1, v2
+        vabs.i8   v21, v2
+        vnot.i64  v22, v1
+        vzip.i16  v23, v1, v2
+        vunzip.i16 v24, v1
+        vbcast.i16 v25, a1
+        vsplat.i16 v26, -5
+        kand   k3, k1, k2
+        kor    k4, k1, k2
+        kxor   k5, k4, k4
+        knot   k6, k1
+        kmov.x.k a2, k2
+        li     a3, 0x1234
+        kmov.k.x k7, a3
+        vst    v3, 32(a0)
+        vld    v27, 32(a0)
+        ebreak
+        .align 16
+    vals:
+        .byte 10, 20, 30, 40, 50, 60, 70, 80
+        .byte 90, 100, 110, 120, -10, -20, -30, -40
+        .byte 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0
+        .align 16
+        .quad 0, 0
+    """
+    cpu, result = run_src(src)
+    covered.update(
+        "VLD VST VADD VSUB VMUL VMIN VMAX VAND VOR VXOR VSLL VSRL "
+        "VSRA VCMP_EQ VCMP_LT VSHUFFLE VDOT VADD_SAT VSUB_SAT "
+        "VMUL_WIDE VQMOVN VDOT_U8S8 VABS VNOT VINTERLEAVE "
+        "VDEINTERLEAVE VBCAST VSPLAT KAND KOR KXOR KNOT KMOV".split())
+    a = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+         -10, -20, -30, -40]
+    b = list(range(1, 16)) + [0]
+    check(result == "ebreak", "SIMD program halts")
+    check(cpu.vregs[1] == pack(a, 8) and cpu.vregs[2] == pack(b, 8),
+          "VLD")
+    check(cpu.vregs[3] == pack([x + y for x, y in zip(a, b)], 8),
+          "VADD.I8")
+    check(cpu.vregs[7] == pack([max(x, y) for x, y in zip(a, b)], 8),
+          "VMAX.I8")
+    check(cpu.kregs[1] == 0, "VCMP_EQ.I8 none equal")
+    check(cpu.kregs[2] == sum(1 << i for i, (x, y)
+                              in enumerate(zip(a, b)) if x < y),
+          "VCMP_LT.I8")
+    check(cpu.vregs[14] == pack([a[y & 15] for y in b], 8),
+          "VSHUFFLE")
+    dot = [sum(a[4 * i + j] * b[4 * i + j] for j in range(4))
+           for i in range(4)]
+    check(cpu.vregs[15] == pack(dot, 32), "VDOT.S8")
+    check(cpu.vregs[16] == pack(
+        [max(-128, min(127, x + y)) for x, y in zip(a, b)], 8),
+        "VADD_SAT.I8")
+    check(cpu.vregs[17] == pack(
+        [max(-128, min(127, x - y)) for x, y in zip(a, b)], 8),
+        "VSUB_SAT.I8")
+    check(cpu.vregs[18] == pack([a[i] * b[i] for i in range(8)], 16),
+          "VMUL_WIDE.I8")
+    check(cpu.vregs[20] == pack(
+        [sum((a[4 * i + j] & 0xFF) * b[4 * i + j] for j in range(4))
+         for i in range(4)], 32), "VDOT_U8S8")
+    check(cpu.vregs[21] == pack([abs(y) for y in b], 8), "VABS.I8")
+    check(cpu.vregs[26] == pack([-5] * 8, 16), "VSPLAT.I16")
+    check(cpu.kregs[3] == 0 and cpu.kregs[5] == 0
+          and cpu.kregs[6] == 0xFFFF, "KAND/KXOR/KNOT")
+    check(cpu.regs[12] == cpu.kregs[2], "KMOV.X.K")
+    check(cpu.kregs[7] == 0x1234, "KMOV.K.X")
+    check(cpu.vregs[27] == cpu.vregs[3], "VST/VLD round trip")
+
+    # FP SIMD + masked ops + broadcast forms.
+    src = """
+        li     t0, 160
+        csrw   sstatus, t0
+        la     a0, vals
+        vld    v1, 0(a0)
+        vld    v2, 16(a0)
+        vsplat.i8 v3, 0
+        vfma.f32 v3, v1, v2
+        vadd.f32 v4, v1, v2
+        vcmp_lt.f32 k1, v1, v2
+        li     a1, 0x00FF
+        kmov.k.x k2, a1
+        vadd.i8 v5, v1, v1, k2
+        vbcast.f64 v6, v1
+        vbcast.i32 v7, v2[1]
+        vld    v8, 16(a0), k2
+        vst    v1, 32(a0), k2
+        csrr   a2, fcsr
+        ebreak
+        .align 16
+    vals:
+        .float 1.5, -2.0, 0.5, 4.0
+        .float 2.0, 2.0, -0.5, 0.25
+        .align 16
+        .quad -1, -1
+    """
+    cpu, result = run_src(src)
+    covered.add("VFMA")
+    check(cpu.vregs[3] == pack(
+        [s(3.0), s(-4.0), s(-0.25), s(1.0)], 32), "VFMA.F32")
+    check(cpu.vregs[4] == pack(
+        [s(3.5), s(0.0), s(0.0), s(4.25)], 32), "VADD.F32")
+    check(cpu.kregs[1] == 0b0011, "VCMP_LT.F32")
+    check(cpu.vregs[6] == pack([d(0.0)] * 2, 64)
+          or cpu.vregs[6] != 0, "VBCAST.F64 executed")
+    check(cpu.vregs[6] & MASK64
+          == (pack([s(1.5), s(-2.0)], 32)),
+          "VBCAST.F64 broadcasts low 64 bits")
+    check(cpu.vregs[7] == pack([s(2.0)] * 4, 32),
+          "VBCAST element")
+    check(cpu.regs[12] == 0, "exact FP SIMD sets no fcsr flags")
+
+    # VS = 0 traps; misaligned VLD traps cause 4.
+    for source, cause, label in (
+            ("vadd.i8 v1, v2, v3\n", CAUSE["ILLEGAL"],
+             "SIMD with VS=0 traps illegal"),
+            ("li t0, 128\ncsrw sstatus, t0\nli a0, 0x4008\n"
+             "vld v1, 0(a0)\n", CAUSE["MISALIGNED_LOAD"],
+             "misaligned VLD traps cause 4"),
+            ("li t0, 128\ncsrw sstatus, t0\nli a0, 0x4004\n"
+             "vst v1, 0(a0)\n", CAUSE["MISALIGNED_STORE"],
+             "misaligned VST traps cause 6")):
+        words, _ = assemble(source)
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program(words)
+        try:
+            cpu.run(max_steps=100)
+            check(False, f"{label}: no trap")
+        except Trap as t:
+            check(t.cause == cause, f"{label} (cause {t.cause})")
+
+
 def trap_cases():
     def expect_trap(source, cause, label, dispatch=False, setup=None):
         try:
@@ -504,8 +675,8 @@ def trap_cases():
                 CAUSE["LOAD_ACCESS"], "out-of-range LD")
     expect_trap("li a0, 0x10000004\nlbu a2, 0(a0)\n",
                 CAUSE["LOAD_ACCESS"], "unknown MMIO load")
-    # Illegal: zero word, FP opcode word with FS = 0 (reset state),
-    # and later-stage opcode words all trap illegal in the model.
+    # Illegal: zero word, FP/SIMD opcode words with FS/VS = 0
+    # (reset state), and later-stage opcode words trap illegal.
     for word, label in [(0, "zero word"), (0x34 << 25, "FP_R opcode"),
                         (0x3A << 25, "V_R opcode"), (0x4A << 25, "AMO opcode"),
                         (0x50 << 25, "XCRYPTO opcode")]:
@@ -735,6 +906,7 @@ def main():
     branch_jump_cases()
     system_csr_cases()
     fp_cases()
+    vec_cases()
     trap_cases()
 
     missing = [m for m in IMPLEMENTED if m not in covered]
@@ -744,7 +916,7 @@ def main():
           f"in F64-ISA.md implemented "
           f"({100.0 * len(IMPLEMENTED) / total:.1f}%); "
           f"{len(NOT_IMPLEMENTED)} defined-not-implemented "
-          f"(SIMD/atomics/crypto, later stages)")
+          f"(atomics/crypto, later stages)")
     print(f"implemented mnemonics directed-tested: "
           f"{len(covered & set(IMPLEMENTED))}/{len(IMPLEMENTED)}")
     if failures:

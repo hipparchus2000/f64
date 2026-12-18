@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHDL harness for the f64 RTL (OOO core + caches + scalar FP).
+"""GHDL harness for the f64 RTL (OOO core + caches + FP + SIMD).
 
 Run one program:
     python3 tools/ghdl_harness.py --hex prog.hex [--input-hex 5a]
@@ -19,7 +19,8 @@ Directed .hex/.input.hex/.expected.json files are (re)generated under
 rtl/tests/ by the self-test, using the golden model's encoders.
 Randomised programs are generated on the fly from fixed seeds and diffed
 against golden/f64_model.py: all 32 registers plus the full per-commit
-trace (PC, rd, value; rd = 32+vd for FP writes) the core writes to
+trace (PC, rd, value; rd = 32+vd for v writes with the 128-bit
+value, 64+kd for mask writes) the core writes to
 f64_commit_trace.txt in its working directory, compared against the
 golden model stepping one instruction at a time.  Randomised
 programs mix integer and scalar FP work (FS enabled, interesting FP
@@ -42,7 +43,8 @@ sys.path.insert(0, str(ROOT / "golden"))
 from f64_model import (  # noqa: E402
     CSR, F64, FUNCT_ALU, MASK64, NOP, SYS_FUNCT, UNARY_ALU, Trap,
     enc_alu_r, enc_b, enc_fp_mv, enc_fp_r, enc_fp_r3, enc_i, enc_j,
-    enc_r, enc_s, enc_u,
+    enc_r, enc_s, enc_u, enc_v, enc_vbcast, enc_vi, enc_vld,
+    enc_vst, enc_k,
 )
 
 EBREAK = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
@@ -455,7 +457,7 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 3, 21: 3, 22: 11}}))
 
-    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP,
+    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP+SIMD,
     #     hartid zero, fcsr traps while FS = 0 then stores once FS
     #     is enabled, CFREEZE freezes cycle counter.
     p = Prog()
@@ -464,7 +466,7 @@ def directed_programs():
     p.emit(enc_i("ADDI", 22, 22, 1))
     p.emit(csrrw(5, "cycle", 5))                        # RO write: illegal
     p.emit(enc_i("ADDI", 22, 22, 10))
-    p.emit(csrrs(7, 0xF15)).emit(csrrs(8, "hartid"))    # sarch=1, hartid=0
+    p.emit(csrrs(7, 0xF15)).emit(csrrs(8, "hartid"))    # sarch, hartid=0
     p.emit(csrrs(10, "fcsr"))                           # FS=0: illegal
     p.emit(enc_i("ADDI", 22, 22, 100))
     p.li20(2, 32).emit(csrrw(0, "sstatus", 2))          # FS = Initial
@@ -484,7 +486,7 @@ def directed_programs():
     progs.append(dict(
         name="csr_rules", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
-                  "regs": {7: 1, 8: 0, 10: 0x155, 14: 0,
+                  "regs": {7: 0x1003, 8: 0, 10: 0x155, 14: 0,
                            20: 4, 21: 3, 22: 111}}))
 
     # 11. Misaligned fetch via JALR (cause 0, sepc = target), handler
@@ -1176,6 +1178,263 @@ def directed_programs():
                   "regs": {20: 7, 21: 10, 23: d2b(13.5),
                            24: d2b(67.5), 25: 0}}))
 
+    # 36. SIMD basic (Stage 4b): lane arithmetic at all widths,
+    #     saturating/widening/narrowing, shuffle, zip/unzip,
+    #     splat/shift-immediate/broadcast.  Trace diffed vs model
+    #     (v writes rd = 32+vd, 128-bit value).
+    def enable_fs_vs(p, reg=28):
+        return p.li20(reg, 160).emit(csrrw(0, "sstatus", reg))
+
+    def data128(p, value):
+        for i in range(4):
+            p.emit((value >> (32 * i)) & 0xFFFFFFFF)
+        return p
+
+    def pack(vals, bits):
+        out = 0
+        for i, v in enumerate(vals):
+            out |= (v & ((1 << bits) - 1)) << (i * bits)
+        return out
+
+    p = Prog()
+    enable_fs_vs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_vld(1, 10, 0))
+    p.emit(enc_vld(2, 10, 16))
+    p.emit(enc_v("V_R", "VADD", 3, 1, 2, width="I8"))
+    p.emit(enc_v("V_R", "VSUB", 4, 1, 2, width="I16"))
+    p.emit(enc_v("V_R", "VMUL", 5, 1, 2, width="I32"))
+    p.emit(enc_v("V_R", "VMIN", 6, 1, 2, width="I64"))
+    p.emit(enc_v("V_R", "VMAX", 7, 1, 2, width="I8"))
+    p.emit(enc_v("V_R", "VSLL", 8, 1, 2, width="I32"))
+    p.emit(enc_v("V_R", "VSRA", 9, 1, 2, width="I16"))
+    p.emit(enc_v("V_R2", "VADD_SAT", 11, 1, 2, width="I8"))
+    p.emit(enc_v("V_R2", "VMUL_WIDE", 12, 1, 2, width="I8"))
+    p.emit(enc_v("V_R2", "VQMOVN", 13, 5, 2, width="I8"))
+    p.emit(enc_v("V_R2", "VABS", 14, 2, 0, width="I8"))
+    p.emit(enc_v("V_R2", "VNOT", 15, 1, 0, width="I64"))
+    p.emit(enc_v("V_R2", "VINTERLEAVE", 16, 1, 2, width="I16"))
+    p.emit(enc_v("V_R2", "VDEINTERLEAVE", 17, 1, 0, width="I16"))
+    p.emit(enc_v("V_R", "VSHUFFLE", 18, 1, 2, width="I8"))
+    p.emit(enc_vi("VSPLAT", 19, 0, -3, width="I8"))
+    p.emit(enc_vi("VSLL_I", 20, 1, 2, width="I16"))
+    p.li20(11, -12345 & 0xFFFFF)
+    p.emit(enc_vbcast(21, 11, kind="GPR", width="I16"))
+    p.emit(enc_vbcast(22, 1, kind="ELEM", width="I32", index=1))
+    p.li20(12, 0x4000)
+    for vd, off in ((3, 0), (11, 16), (18, 32)):
+        p.emit(enc_vst(vd, 12, off))
+    p.emit(enc_i("LD", 20, 12, 0)).emit(enc_i("LD", 21, 12, 8))
+    p.emit(enc_i("LD", 22, 12, 16)).emit(enc_i("LD", 23, 12, 24))
+    p.emit(enc_i("LD", 24, 12, 32)).emit(enc_i("LD", 25, 12, 40))
+    p.emit(EBREAK)
+    while len(p.words) % 4:
+        p.emit(NOP)
+    p.label("vals")
+    a_bytes = [100, -5, 127, -128] * 4
+    b_bytes = [50, 5, 1, -1] * 4
+    data128(p, pack(a_bytes, 8))
+    data128(p, pack(b_bytes, 8))
+    progs.append(dict(
+        name="vec_basic", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: pack([150, 0, 128, -129] * 2, 8),
+                           21: pack([150, 0, 128, -129] * 2, 8),
+                           22: pack([127, 0, 127, -128] * 2, 8),
+                           24: pack([a_bytes[y & 15]
+                                     for y in b_bytes[:8]], 8)}}))
+
+    # 37. VDOT inference kernel: accumulate int8 dot products in a
+    #     loop, requantise with VQMOVN, store.  The Stage 4b point.
+    p = Prog()
+    enable_fs_vs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_vld(1, 10, 0))                    # activations
+    p.emit(enc_vld(2, 10, 16))                   # weights
+    p.emit(enc_vi("VSPLAT", 3, 0, 0, width="I32"))
+    p.li20(20, 0).emit(enc_i("ADDI", 21, 0, 8))
+    p.label("loop")
+    p.emit(enc_v("V_R", "VDOT", 3, 1, 2, width="I32"))
+    p.emit(enc_i("ADDI", 20, 20, 1)).branch("BLT", 20, 21, "loop")
+    p.emit(enc_v("V_R2", "VDOT_U8S8", 4, 1, 2, width="I32"))
+    p.emit(enc_vld(5, 10, 32))                   # shift amounts
+    p.emit(enc_v("V_R2", "VQMOVN", 6, 3, 5, width="I8"))
+    p.li20(12, 0x4000)
+    p.emit(enc_vst(3, 12, 0)).emit(enc_vst(6, 12, 16))
+    p.emit(enc_i("LD", 22, 12, 0)).emit(enc_i("LD", 23, 12, 8))
+    p.emit(enc_i("LWU", 24, 12, 16))
+    p.emit(EBREAK)
+    while len(p.words) % 4:
+        p.emit(NOP)
+    p.label("vals")
+    data128(p, pack([1, 2, 3, 4] * 4, 8))
+    data128(p, pack([10, -10, 10, -10] * 4, 8))
+    data128(p, pack([1, 2, 3, 0], 32))
+    progs.append(dict(
+        name="vec_vdot", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  # per-lane dot -20, x8 iterations = -160
+                  "regs": {20: 8,
+                           22: pack([-160, -160], 32),
+                           23: pack([-160, -160], 32),
+                           # qmovn: (-160+1)>>1=-80 (floor -79.5),
+                           # (-160+2)>>2=-40, (-160+4)>>3=-20, -128 sat
+                           24: pack([-80, -40, -20, -128], 8)}}))
+
+    # 38. FP SIMD: VFMA f32x4/f64x2 accumulate, VADD/VMIN/VMAX.F32,
+    #     compare-to-mask, inexact flag accumulation.
+    p = Prog()
+    enable_fs_vs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_vld(1, 10, 0))
+    p.emit(enc_vld(2, 10, 16))
+    p.emit(enc_vld(3, 10, 32))
+    p.emit(enc_v("V_R", "VFMA", 3, 1, 2, width="F32"))
+    p.emit(enc_v("V_R", "VADD", 4, 1, 2, width="F32"))
+    p.emit(enc_v("V_R", "VMIN", 5, 1, 2, width="F32"))
+    p.emit(enc_v("V_R", "VMAX", 6, 1, 2, width="F32"))
+    p.emit(enc_v("V_R", "VCMP_LT", 1, 1, 2, width="F32"))
+    p.emit(enc_k("KMOV_X_K", 20, 1))
+    p.emit(enc_vld(7, 10, 48))
+    p.emit(enc_vld(8, 10, 64))
+    p.emit(enc_vld(9, 10, 80))
+    p.emit(enc_v("V_R", "VFMA", 9, 7, 8, width="F64"))
+    p.li20(12, 0x4000)
+    p.emit(enc_vst(3, 12, 0)).emit(enc_vst(9, 12, 16))
+    p.emit(enc_i("LD", 21, 12, 0)).emit(enc_i("LD", 22, 12, 8))
+    p.emit(enc_i("LD", 23, 12, 16)).emit(enc_i("LD", 24, 12, 24))
+    p.emit(csrrs(25, "fcsr"))
+    p.emit(EBREAK)
+    while len(p.words) % 4:
+        p.emit(NOP)
+    p.label("vals")
+    data128(p, pack([s2b(1.5), s2b(-2.0), s2b(0.5), s2b(4.0)], 32))
+    data128(p, pack([s2b(2.0), s2b(2.0), s2b(-0.5), s2b(0.25)], 32))
+    data128(p, pack([s2b(1.0)] * 4, 32))
+    data128(p, pack([d2b(1.5), d2b(-3.0)], 64))
+    data128(p, pack([d2b(2.0), d2b(0.5)], 64))
+    data128(p, pack([d2b(0.25), d2b(1.0)], 64))
+    progs.append(dict(
+        name="vec_fp", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 0b0011,
+                           21: pack([s2b(4.0), s2b(-3.0)], 32),
+                           22: pack([s2b(0.75), s2b(2.0)], 32),
+                           23: d2b(3.25), 24: d2b(-0.5), 25: 0}}))
+
+    # 39. Masked execution + masked VLD/VST + mask logic; a mask=0
+    #     VLD at the UART address must not fault.
+    p = Prog()
+    enable_fs_vs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_vld(1, 10, 0))
+    p.emit(enc_vld(2, 10, 16))
+    p.emit(enc_v("V_R", "VCMP_LT", 1, 1, 2, width="I8"))
+    p.emit(enc_vi("VSPLAT", 3, 0, 7, width="I8"))
+    p.emit(enc_v("V_R", "VADD", 3, 1, 1, width="I8", mask=1))
+    p.emit(enc_k("KNOT", 2, 1))
+    p.emit(enc_k("KAND", 3, 1, 2))
+    p.emit(enc_k("KMOV_X_K", 20, 3))
+    p.li20(11, 0x00FF).emit(enc_k("KMOV_K_X", 4, 11))
+    p.emit(enc_vld(4, 10, 16, mask=4))
+    p.li20(12, 0x4000)
+    p.emit(enc_vst(3, 12, 0, mask=4))
+    p.emit(enc_i("LD", 21, 12, 0)).emit(enc_i("LD", 22, 12, 8))
+    p.li20(13, 0).emit(enc_k("KMOV_K_X", 5, 13))
+    p.emit(enc_u("LUI", 14, 0x10000))
+    p.emit(enc_vld(5, 14, 0, mask=5))            # UART, mask=0
+    p.emit(enc_vst(5, 14, 0, mask=5))
+    p.emit(csrrs(23, "sstatus"))
+    p.emit(EBREAK)
+    while len(p.words) % 4:
+        p.emit(NOP)
+    p.label("vals")
+    data128(p, pack([1, 5, 3, 9] * 4, 8))
+    data128(p, pack([2, 5, 4, 0] * 4, 8))
+    progs.append(dict(
+        name="vec_mask_ls", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 0,
+                           # masked vst low 8 bytes of v3, rest zero
+                           21: pack([2, 7, 6, 7, 2, 7, 6, 7], 8),
+                           22: 0, 23: 0x1A0}}))   # FS+VS Dirty
+
+    # 40. VS = 0 trap: vector instruction traps illegal, handler
+    #     enables FS+VS and ERETs to retry it.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.emit(enc_vi("VSPLAT", 1, 0, 5, width="I8"))   # traps: VS = 0
+    p.emit(enc_v("V_R", "VADD", 2, 1, 1, width="I8"))
+    p.li20(12, 0x4000).emit(enc_vst(2, 12, 0))
+    p.emit(enc_i("LD", 20, 12, 0))
+    p.emit(csrrs(21, "sstatus"))
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(22, "scause"))
+    p.emit(enc_i("ADDI", 23, 23, 1))
+    p.emit(enc_i("ADDI", 28, 0, 3)).branch("BEQ", 22, 28, "halt")
+    p.li20(28, 160).emit(csrrw(0, "sstatus", 28))
+    p.emit(ERET)
+    p.label("halt")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="vec_vs_trap", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: pack([10] * 8, 8), 21: 0x1A2,
+                           22: 3, 23: 2}}))
+
+    # 41. Vector in the OOO core: dependence/WAW/WAR chains,
+    #     VST->VLD forwarding, scalar store partial overlap into a
+    #     VLD, compare->masked-op mask rename chain, wrong-path
+    #     VFMA NaN flags and VDOT accumulation must be invisible,
+    #     VDOT accumulation loop.
+    p = Prog()
+    enable_fs_vs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_vld(1, 10, 0))
+    p.emit(enc_vld(2, 10, 16))
+    p.emit(enc_v("V_R", "VADD", 3, 1, 2, width="I8"))
+    p.emit(enc_v("V_R", "VMUL", 3, 3, 1, width="I8"))   # WAW+RAW
+    p.emit(enc_v("V_R", "VSUB", 4, 3, 2, width="I8"))
+    p.emit(enc_v("V_R", "VADD", 1, 4, 4, width="I8"))   # WAR v1
+    p.li20(11, 0x4000)
+    p.emit(enc_vst(1, 11, 0))
+    p.emit(enc_vld(5, 11, 0))                           # forwarding
+    p.li20(13, -1 & 0xFFFFF)
+    p.emit(enc_s("SD", 13, 11, 8))                      # partial overlap
+    p.emit(enc_vld(6, 11, 0))
+    p.emit(enc_v("V_R", "VCMP_LT", 1, 5, 2, width="I8"))
+    p.emit(enc_vi("VSPLAT", 7, 0, 0, width="I8"))
+    p.emit(enc_v("V_R", "VADD", 7, 5, 5, width="I8", mask=1))
+    p.branch("BEQ", 0, 0, "skip")
+    p.emit(enc_v("V_R", "VFMA", 8, 9, 9, width="F32"))  # wrong path
+    p.emit(enc_v("V_R", "VDOT", 7, 5, 5, width="I32"))  # wrong path
+    p.label("skip")
+    p.emit(enc_vi("VSPLAT", 9, 0, 0, width="I32"))
+    p.li20(20, 0).emit(enc_i("ADDI", 21, 0, 4))
+    p.label("loop")
+    p.emit(enc_v("V_R", "VDOT", 9, 2, 2, width="I32"))
+    p.emit(enc_i("ADDI", 20, 20, 1)).branch("BLT", 20, 21, "loop")
+    p.emit(enc_vst(6, 11, 16)).emit(enc_vst(9, 11, 32))
+    p.emit(enc_i("LD", 22, 11, 16)).emit(enc_i("LD", 23, 11, 24))
+    p.emit(enc_i("LD", 24, 11, 32))
+    p.emit(csrrs(25, "fcsr"))                           # must be 0
+    p.emit(EBREAK)
+    while len(p.words) % 4:
+        p.emit(NOP)
+    p.label("vals")
+    data128(p, pack([1, 2, 3, 4] * 4, 8))
+    data128(p, pack([10, 20, 30, 40] * 4, 8))
+    progs.append(dict(
+        name="vec_ooo", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 4, 25: 0}}))
+
     return progs
 
 
@@ -1214,10 +1473,10 @@ _FP_SEEDS = [
 
 def random_program(rng, n_instr=200):
     words = []
-    # Enable FP (sstatus.FS = Initial) and seed v1..v8 with
+    # Enable FP+SIMD (sstatus.FS/VS = Initial) and seed v1..v8 with
     # interesting constants via FMV.D.X.  r28 is the seed scratch;
     # it is not in the random GPR pool below.
-    words.append(enc_u("LI20", 28, 32))
+    words.append(enc_u("LI20", 28, 160))
     words.append(csrrw(0, "sstatus", 28))
     for vd in range(1, 9):
         seed = rng.choice(_FP_SEEDS) if rng.random() < 0.8 \
@@ -1277,7 +1536,7 @@ def random_program(rng, n_instr=200):
             off = rng.randrange(0, 4096 // size) * size
             words.append(enc_s(op, rng.randint(1, 15),
                                rng.choice([29, 30]), off))
-        elif kind < 0.94:
+        elif kind < 0.86:
             # Scalar FP (Stage 4a): arithmetic/FMA/compare/convert/
             # move/load/store, both formats, all rounding modes.
             # Valid encodings only, FS stays enabled, fcsr rounding
@@ -1317,6 +1576,99 @@ def random_program(rng, n_instr=200):
                 op, size = rng.choice([("FSW", 4), ("FSD", 8)])
                 off = rng.randrange(0, 4096 // size) * size
                 words.append(enc_s(op, vs1, rng.choice([29, 30]), off))
+        elif kind < 0.94:
+            # SIMD (Stage 4b): lane arithmetic all widths, VDOT,
+            # VFMA, shuffle, saturating/widening/narrowing,
+            # broadcast/splat/shift-imm, compare-to-mask, mask
+            # logic, masked VLD/VST.  Valid encodings only, FS+VS
+            # stay enabled, masks k1-k3 written by compares/kmov.
+            vd = rng.randint(0, 12)
+            vs1 = rng.randint(0, 12)
+            vs2 = rng.randint(0, 12)
+            mask = rng.choice([0, 0, 0, 1, 2, 3])
+            iw = rng.choice(["I8", "I16", "I32", "I64"])
+            fw = rng.choice(["F32", "F64"])
+            sub = rng.random()
+            if sub < 0.30:
+                words.append(enc_v(
+                    "V_R", rng.choice(
+                        ["VADD", "VSUB", "VMUL", "VMIN", "VMAX",
+                         "VAND", "VOR", "VXOR", "VSLL", "VSRL",
+                         "VSRA"]), vd, vs1, vs2, width=iw, mask=mask))
+            elif sub < 0.42:
+                words.append(enc_v(
+                    "V_R", rng.choice(
+                        ["VADD", "VSUB", "VMUL", "VMIN", "VMAX"]),
+                    vd, vs1, vs2, width=fw, mask=mask))
+            elif sub < 0.50:
+                words.append(enc_v(
+                    "V_R", rng.choice(["VCMP_EQ", "VCMP_LT"]),
+                    rng.randint(1, 3), vs1, vs2,
+                    width=rng.choice([iw, fw]), mask=mask))
+            elif sub < 0.58:
+                words.append(enc_v("V_R", "VDOT", vd, vs1, vs2,
+                                   width="I32", mask=mask))
+            elif sub < 0.64:
+                words.append(enc_v("V_R", "VFMA", vd, vs1, vs2,
+                                   width=fw, mask=mask))
+            elif sub < 0.68:
+                words.append(enc_v("V_R", "VSHUFFLE", vd, vs1, vs2,
+                                   width="I8", mask=mask))
+            elif sub < 0.78:
+                name = rng.choice(
+                    ["VADD_SAT", "VSUB_SAT", "VMUL_WIDE", "VQMOVN",
+                     "VDOT_U8S8", "VABS", "VNOT", "VINTERLEAVE",
+                     "VDEINTERLEAVE"])
+                width = {"VMUL_WIDE": rng.choice(["I8", "I16"]),
+                         "VQMOVN": "I8", "VDOT_U8S8": "I32"}.get(
+                             name, rng.choice([iw, fw])
+                             if name in ("VABS", "VNOT",
+                                         "VINTERLEAVE",
+                                         "VDEINTERLEAVE") else iw)
+                src2 = 0 if name in ("VABS", "VNOT",
+                                     "VDEINTERLEAVE") else vs2
+                words.append(enc_v("V_R2", name, vd, vs1, src2,
+                                   width=width, mask=mask))
+            elif sub < 0.84:
+                kind_b = rng.choice(["GPR", "FP", "ELEM"])
+                src = rng.choice(pool) if kind_b == "GPR" else vs1
+                words.append(enc_vbcast(
+                    vd, src, kind=kind_b,
+                    width=rng.choice([iw, fw]), mask=mask,
+                    index=rng.randint(0, 15)))
+            elif sub < 0.88:
+                if rng.random() < 0.5:
+                    words.append(enc_vi("VSPLAT", vd, 0,
+                                        rng.randint(-16, 15),
+                                        width=iw, mask=mask))
+                else:
+                    words.append(enc_vi(
+                        rng.choice(["VSLL_I", "VSRL_I", "VSRA_I"]),
+                        vd, vs1, rng.randint(0, 31),
+                        width=iw, mask=mask))
+            elif sub < 0.92:
+                name = rng.choice(["KAND", "KOR", "KXOR", "KNOT",
+                                   "KMOV_K_X", "KMOV_X_K"])
+                if name == "KMOV_X_K":
+                    words.append(enc_k(name, rd, rng.randint(0, 3)))
+                elif name == "KMOV_K_X":
+                    words.append(enc_k(name, rng.randint(1, 3),
+                                       rng.choice(pool)))
+                elif name == "KNOT":
+                    words.append(enc_k(name, rng.randint(1, 3),
+                                       rng.randint(0, 3)))
+                else:
+                    words.append(enc_k(name, rng.randint(1, 3),
+                                       rng.randint(0, 3),
+                                       rng.randint(0, 3)))
+            elif sub < 0.96:
+                off = rng.randrange(0, 4096 // 16) * 16
+                words.append(enc_vld(vd, rng.choice([29, 30]), off,
+                                     mask=mask))
+            else:
+                off = rng.randrange(0, 4096 // 16) * 16
+                words.append(enc_vst(vs1, rng.choice([29, 30]), off,
+                                     mask=mask))
         elif kind < 0.96:
             words.append(enc_b(rng.choice(branches), rng.randint(0, 15),
                                rng.randint(0, 15), rng.choice([8, 12, 16])))
@@ -1333,10 +1685,12 @@ def random_program(rng, n_instr=200):
         else:
             words.append(FENCE_I)
     words += [NOP] * 8
-    # Read back accumulated FP flags and one FP register so the
-    # final GPR comparison covers fcsr as well as the trace.
+    # Read back accumulated FP flags, one FP register and a mask
+    # register so the final GPR comparison covers fcsr/k state as
+    # well as the trace.
     words.append(csrrs(15, "fcsr"))
     words.append(enc_fp_mv("FMV.X.D", 14, 3))
+    words.append(enc_k("KMOV_X_K", 13, 1))
     words.append(EBREAK)
     return words
 

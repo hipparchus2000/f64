@@ -10,13 +10,19 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**Stage 4a scalar FP on the Stage 3 single-core out-of-order core,
-implemented and verified in simulation (18 Dec 2026).** IEEE 754
-binary32 + binary64 scalar FP (loads/stores, arithmetic, FMA,
+**Stage 4b 128-bit SIMD on the Stage 3 single-core out-of-order
+core, implemented and verified in simulation (18 Dec 2026).**
+Masked 128-bit vector registers (lane arithmetic i8/i16/i32/i64
+and f32/f64, VFMA, VDOT.S8/VDOT_U8S8 int8 dot product
+accumulating into i32 lanes, saturating/widening/narrowing
+second rank, shuffle, zip/unzip, broadcast/splat, compare-to-mask
+with k0–k7 mask registers, masked VLD/VST, VS lazy-save gating;
+DECISIONS #15) on top of Stage 4a scalar IEEE 754 binary32 +
+binary64 FP (loads/stores, arithmetic, FMA,
 sqrt, compare, min/max, sign-inject, saturating conversions, bit
 moves, FCLASS; all five rounding modes plus dynamic, fcsr flags,
-optional FTZ, f32 NaN-boxing, FS lazy-save gating) in the golden
-model, assembler and RTL, on top of the 2-wide OOO speculative
+optional FTZ, f32 NaN-boxing, FS lazy-save gating), in the golden
+model, assembler and RTL, on the 2-wide OOO speculative
 VHDL core (integer ISA, supervisor/user, PMP, precise
 traps/interrupts, UART MMIO) with split 8 KiB I/D caches: ROB-as-rename (RAT to ROB tag,
 architectural file written at commit, WAW/WAR eliminated), 96-entry
@@ -26,23 +32,27 @@ lane, no pairing restrictions), 32-entry LSQ (loads bypass older
 stores to other addresses, store-to-load forwarding, stores write
 only at commit, MMIO serialised at commit), and a 64-entry BTB +
 512-entry gshare branch predictor with mispredict flush and RAT
-rebuild; FP gets a second rename table for the v register file,
-issues on the full lane, and updates fcsr flags/FS-Dirty only at
-commit, so FP traps are precise and wrong-path FP work is
+rebuild; the v register file gets a second rename table and the
+mask file a third, vector/FP ops issue on the full lane over a
+128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
+only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-408 checks, assembler 70, instruction suite 223 checks covering
-121/121 implemented mnemonics (121/173 defined), 35 directed GHDL
-programs (including 5 FP-specific: basic, edge cases, FS trap and
-retry, f32 boxing, FP-in-OOO), and randomised integer+FP programs
+455 checks, assembler 86, instruction suite 251 checks covering
+155/155 implemented mnemonics (155/174 defined), 41 directed GHDL
+programs (including 5 FP-specific and 6 SIMD-specific: lane ops,
+VDOT kernel, FP SIMD, masked load/store, VS trap and retry,
+vector-in-OOO), and randomised integer+FP+SIMD programs
 compared register-exact **and commit-trace-exact** (PC/rd/value per
-commit, FP writes as rd = 32+vd, fcsr read back): 24 programs /
-6,926 commits in the standard suite, 48 / 13,775 also run clean.
+commit, v writes as rd = 32+vd with the 128-bit value, mask writes
+as rd = 64+kd, fcsr read back): 24 programs /
+6,933 commits in the standard suite, 48 / 13,817 also run clean.
 hello/fib/hangman transcripts identical in model and RTL, cycle
-counts unchanged by Stage 4a (testbench RAM is zero-latency;
+counts unchanged by Stage 4b (testbench RAM is zero-latency;
 indicative only): hello 239, fib 357, hangman 2,637-3,137. No
-paging/TLB yet, SIMD/atomics/crypto trap illegal (Stage 4b+),
-multiply/divide and FP combinational in execute (exact-integer
-behavioural FP datapath; a pipelined unit is FPGA-stage work),
+paging/TLB yet (Stage 5 next), atomics/crypto trap illegal,
+multiply/divide, FP and SIMD combinational in execute
+(exact-integer behavioural datapath; pipelined units are
+FPGA-stage work),
 cache-miss handling
 blocking for the memory port (ALU/dispatch/commit continue during
 fills), simulation-grade structure with no synthesis/timing/FPGA
@@ -58,8 +68,9 @@ docs/DECISIONS.md, flagged for Jeff's review.
 3. Out-of-order: rename, ROB, speculative load, branch prediction,
    precise in-order commit — done in simulation, 18 Dec 2026.
 4a. Scalar IEEE FP (f32+f64) — done in simulation, 18 Dec 2026.
-   4b. 128-bit SIMD with int8 dot product (local inference).
-5. Supervisor/user, MMU/TLB, interrupts.
+   4b. 128-bit SIMD with int8 dot product (local inference) — done
+       in simulation, 18 Dec 2026.
+5. Paging/MMU/TLB (supervisor/user and interrupts already in).
 6. SoC: DDR, UART, framebuffer/HDMI, SD, Ethernet; boot LenaOS.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
 
@@ -72,7 +83,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/PROPOSAL.md` — f00/64 proposal (architecture, costing, ladder)
 - `docs/F64-ISA.md` — ISA definition draft
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + scalar FP) + GHDL testbench (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD) + GHDL testbench (see rtl/README.md)
 - `programs/` — hello/fib/hangman assembly + .hex images
 - `tools/` — GHDL harness (directed + randomised vs golden model)
 - `tests/` — test harness pattern inherited from polished f00

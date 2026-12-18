@@ -1,4 +1,4 @@
--- f64 Stage 1 testbench / minimal SoC.
+-- f64 Stage 1.5 testbench / minimal SoC (Stage 1 core + I/D caches).
 -- Unified RAM 256 KiB at 0 (combinational read, synchronous write, byte
 -- enables by dmem_size), UART MMIO: 0x10000000 TX write byte / RX read
 -- byte, 0x10000008 status (bit0 RX-ready, bit1 TX-ready, always ready).
@@ -97,6 +97,8 @@ architecture sim of tb_f64 is
   signal dbg_halted : std_logic := '0';
   signal irq_external_r : std_logic := '0';
   signal dbg_reg_addr : std_logic_vector(4 downto 0) := (others => '0');
+  signal dbg_ic_hits, dbg_ic_misses, dbg_dc_hits, dbg_dc_misses
+    : std_logic_vector(63 downto 0) := (others => '0');
 
   function hexval(c : character) return integer is
   begin
@@ -143,7 +145,9 @@ begin
       dmem_size => dmem_size,
       irq_software => '0', irq_timer => '0', irq_external => irq_external_r,
       dbg_pc => dbg_pc, dbg_halted => dbg_halted, dbg_cause => dbg_cause,
-      dbg_reg_addr => dbg_reg_addr, dbg_reg_data => dbg_reg_data
+      dbg_reg_addr => dbg_reg_addr, dbg_reg_data => dbg_reg_data,
+      dbg_icache_hits => dbg_ic_hits, dbg_icache_misses => dbg_ic_misses,
+      dbg_dcache_hits => dbg_dc_hits, dbg_dcache_misses => dbg_dc_misses
     );
 
   -- combinational instruction read
@@ -308,6 +312,12 @@ begin
       write(l, string'("HALTED 0"));
     end if;
     writeline(out_f, l);
+    write(l, string'("CYCLES ") & integer'image(cycles));
+    writeline(out_f, l);
+    write(l, string'("IC_HIT ") & hex64(dbg_ic_hits)); writeline(out_f, l);
+    write(l, string'("IC_MISS ") & hex64(dbg_ic_misses)); writeline(out_f, l);
+    write(l, string'("DC_HIT ") & hex64(dbg_dc_hits)); writeline(out_f, l);
+    write(l, string'("DC_MISS ") & hex64(dbg_dc_misses)); writeline(out_f, l);
     for i in 0 to 31 loop
       dbg_reg_addr <= std_logic_vector(to_unsigned(i, 5));
       wait for 1 ns;

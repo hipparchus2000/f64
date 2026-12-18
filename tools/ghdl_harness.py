@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHDL harness for the f64 Stage 1 RTL.
+"""GHDL harness for the f64 Stage 1.5 RTL (Stage 1 core + I/D caches).
 
 Run one program:
     python3 tools/ghdl_harness.py --hex prog.hex [--input-hex 5a]
@@ -93,7 +93,8 @@ class Ghdl:
 
 def parse_output(text):
     result = {"regs": [0] * 32, "uart": b"", "pc": 0, "cause": 0,
-              "halted": 0}
+              "halted": 0, "cycles": 0, "icache_hits": 0,
+              "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -106,6 +107,13 @@ def parse_output(text):
             result["cause"] = int(parts[1], 16)
         elif parts[0] == "HALTED":
             result["halted"] = int(parts[1])
+        elif parts[0] == "CYCLES":
+            result["cycles"] = int(parts[1])
+        elif parts[0] in ("IC_HIT", "IC_MISS", "DC_HIT", "DC_MISS"):
+            key = {"IC_HIT": "icache_hits", "IC_MISS": "icache_misses",
+                   "DC_HIT": "dcache_hits",
+                   "DC_MISS": "dcache_misses"}[parts[0]]
+            result[key] = int(parts[1], 16)
         elif parts[0].startswith("R"):
             result["regs"][int(parts[0][1:])] = int(parts[1], 16)
     return result
@@ -128,7 +136,8 @@ def check_expected(result, expected):
         if result["uart"] != want_b:
             errors.append(f"uart: got {result['uart'].hex()}, "
                           f"want {expected['uart_hex']}")
-    for key in ("halted", "cause", "pc"):
+    for key in ("halted", "cause", "pc", "cycles", "icache_hits",
+                "icache_misses", "dcache_hits", "dcache_misses"):
         if key in expected:
             want_v = expected[key]
             want_v = int(want_v, 0) if isinstance(want_v, str) else want_v
@@ -190,6 +199,14 @@ def csrrw(rd, csr, rs1):
 
 def csrrs(rd, csr, rs1=0):
     return enc_i("CSRRS", rd, rs1, CSR[csr] if isinstance(csr, str) else csr)
+
+
+def cache_op(sel, rs1):
+    # CACHE imm15: 0 clean / 1 invalidate / 2 clean+invalidate, by rs1
+    return enc_i("CACHE", 0, rs1, sel)
+
+
+FENCE_I = enc_i("SYSTEM", 0, 0, SYS_FUNCT["FENCE_I"])
 
 
 # --------------------------------------------------------------------------
@@ -454,6 +471,159 @@ def directed_programs():
                            8: MASK64 - 1, 9: MASK64, 10: MASK64,
                            20: 2, 21: 3, 22: 99, 23: 6}}))
 
+    # 12. D-cache write-back + CACHE clean/invalidate/flush semantics.
+    #     Invalidate dropping a dirty line proves stores did not write
+    #     through; clean/flush then invalidate proves they wrote back.
+    p = Prog()
+    p.li20(10, 0x10000)
+    p.li20(1, 111).emit(enc_s("SD", 1, 10, 0))          # miss, dirty
+    p.emit(enc_i("LD", 2, 10, 0))                       # hit: 111
+    p.emit(cache_op(1, 10))                             # invalidate (drop)
+    p.emit(enc_i("LD", 3, 10, 0))                       # miss: RAM = 0
+    p.li20(1, 222).emit(enc_s("SD", 1, 10, 0))          # hit, dirty
+    p.emit(cache_op(0, 10))                             # clean: write back
+    p.emit(cache_op(1, 10))                             # invalidate (clean)
+    p.emit(enc_i("LD", 4, 10, 0))                       # miss: RAM = 222
+    p.li20(1, 33).emit(enc_s("SB", 1, 10, 8))           # hit, byte merge
+    p.emit(enc_i("LD", 5, 10, 8))                       # hit: 33
+    p.emit(cache_op(2, 10))                             # flush
+    p.emit(enc_i("LD", 6, 10, 8))                       # miss: RAM = 33
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="cache_writeback_clean_invalidate", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {2: 111, 3: 0, 4: 222, 5: 33, 6: 33},
+                  # misses: SD, LD-after-invalidate, LD-after-clean+inv,
+                  # LD-after-flush; hits: LD, SD, SB, LD
+                  "dcache_misses": 4, "dcache_hits": 4}))
+
+    # 13. D-cache 2-way LRU eviction with dirty writeback.  A/B/C share
+    #     one set (index bits [11:5] = 0, tags differ).
+    p = Prog()
+    p.li20(10, 0x10000).li20(11, 0x11000).li20(12, 0x12000)
+    p.li20(1, 10).emit(enc_s("SD", 1, 10, 0))           # A miss, dirty
+    p.li20(1, 20).emit(enc_s("SD", 1, 11, 0))           # B miss, dirty
+    p.emit(enc_i("LD", 2, 10, 0))                       # A hit -> B is LRU
+    p.li20(1, 30).emit(enc_s("SD", 1, 12, 0))           # C miss, evicts B
+    p.emit(enc_i("LD", 3, 11, 0))                       # B miss: RAM = 20
+    p.emit(enc_i("LD", 4, 10, 0))                       # A miss: RAM = 10
+    p.emit(enc_i("LD", 5, 12, 0))                       # C miss: RAM = 30
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="cache_eviction_lru", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {2: 10, 3: 20, 4: 10, 5: 30},
+                  "dcache_misses": 6, "dcache_hits": 1}))
+
+    # 14. UART MMIO is never cached: consecutive RX loads consume
+    #     distinct bytes, status reflects the queue, no D-cache access
+    #     is counted at all.
+    p = Prog()
+    p.emit(enc_u("LUI", 10, 0x10000))                   # 0x10000000
+    p.emit(enc_i("LB", 1, 10, 0))                       # 'A', consumed
+    p.emit(enc_i("LB", 2, 10, 0))                       # 'B', consumed
+    p.emit(enc_i("LB", 3, 10, 8))                       # status: TX only = 2
+    p.li20(4, ord("X")).emit(enc_s("SB", 4, 10, 0))     # TX 'X'
+    p.emit(enc_i("LB", 5, 10, 8))                       # status still 2
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="cache_mmio_bypass", words=p.build(), input=b"AB",
+        expected={"halted": 1, "cause": 3, "uart": "X",
+                  "regs": {1: 65, 2: 66, 3: 2, 5: 2},
+                  "dcache_hits": 0, "dcache_misses": 0}))
+
+    # 15. Self-modifying code done properly: store new instruction,
+    #     CACHE clean, FENCE.I, execute it (F64-ISA.md section 10).
+    p = Prog()
+    p.jal(0, "start")
+    p.label("target").emit(enc_i("ADDI", 22, 0, 1))     # patched to 77
+    p.emit(EBREAK)
+    p.label("patch").emit(enc_i("ADDI", 22, 0, 77))     # data, not executed
+    p.label("start")
+    p.li20_label(10, "target").li20_label(11, "patch")
+    p.emit(enc_i("LW", 1, 11, 0)).emit(enc_s("SW", 1, 10, 0))
+    p.emit(cache_op(0, 10))                             # clean D line
+    p.emit(FENCE_I)                                     # drop I lines
+    p.jal(0, "target")
+    progs.append(dict(
+        name="cache_selfmod_fencei", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3, "regs": {22: 77}}))
+
+    # 16. I/D coherence is NOT automatic (architectural, ISA section
+    #     10): the same patch without CACHE clean + FENCE.I executes
+    #     the stale cached instruction.  Software must not rely on
+    #     coherence it did not ask for.
+    p = Prog()
+    p.jal(0, "start")
+    p.label("target").emit(enc_i("ADDI", 22, 0, 1))
+    p.emit(EBREAK)
+    p.label("patch").emit(enc_i("ADDI", 22, 0, 77))
+    p.label("start")
+    p.li20_label(10, "target").li20_label(11, "patch")
+    p.emit(enc_i("LW", 1, 11, 0)).emit(enc_s("SW", 1, 10, 0))
+    p.jal(0, "target")                                  # no clean/fence
+    progs.append(dict(
+        name="cache_selfmod_stale_without_fence", words=p.build(),
+        input=b"",
+        expected={"halted": 1, "cause": 3, "regs": {22: 1}}))
+
+    # 17. A cached line does not bypass PMP: load caches the line in
+    #     S mode, then a locked PMP region denies reads and the next
+    #     load faults (cause 5) despite the D-cache hit.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(10, 0x10000).li20(1, 55)
+    p.emit(enc_s("SD", 1, 10, 0)).emit(enc_i("LD", 2, 10, 0))   # 55, cached
+    p.li20(1, 0x5FFF).emit(csrrw(0, 0x3B0, 1))  # 64 KiB NAPOT @ 0x10000
+    p.li20(1, 0x9E).emit(csrrw(0, 0x3A0, 1))    # lock|NAPOT|W|X, no R
+    p.emit(enc_i("LD", 3, 10, 0))                       # PMP fault, cached
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 6, 0, 3)).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="cache_pmp_no_bypass", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {2: 55, 3: 0, 20: 2, 21: 3}}))
+
+    # 18. Timer interrupt lands while the core is thrashing one D-cache
+    #     set (a fill/eviction nearly every load): it is taken
+    #     precisely, the handler runs once, execution resumes and the
+    #     interrupted loads still complete with correct data.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(10, 0x10000).li20(11, 0x11000).li20(12, 0x12000)
+    p.li20(1, 1).emit(enc_s("SD", 1, 10, 0))
+    p.li20(1, 2).emit(enc_s("SD", 1, 11, 0))
+    p.li20(1, 3).emit(enc_s("SD", 1, 12, 0))
+    p.emit(csrrs(2, "time")).emit(enc_i("ADDI", 2, 2, 40))
+    p.emit(csrrw(0, 0x14D, 2))                          # stimecmp
+    p.li20(2, 32).emit(csrrw(0, "sie", 2))              # ST enable
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))           # SIE
+    p.label("loop")
+    p.emit(enc_i("LD", 5, 10, 0)).emit(enc_i("LD", 6, 11, 0))
+    p.emit(enc_i("LD", 7, 12, 0))
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BNE", 20, 0, "done")
+    p.li20(8, 500).branch("BLT", 22, 8, "loop")
+    p.label("done")
+    p.emit(enc_i("LD", 5, 10, 0)).emit(enc_i("LD", 6, 11, 0))
+    p.emit(enc_i("LD", 7, 12, 0)).emit(EBREAK)
+    p.label("handler")                                  # scratch: r9 only
+    p.emit(csrrs(21, "scause")).emit(enc_i("SRLI", 9, 21, 63))
+    p.branch("BNE", 9, 0, "irq")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)           # EBREAK trap: halt
+    p.label("irq")
+    p.li20(9, -1).emit(csrrw(0, 0x14D, 9))              # disarm timer
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    progs.append(dict(
+        name="cache_interrupt_during_miss", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {5: 1, 6: 2, 7: 3, 20: 1}}))
+
     return progs
 
 
@@ -469,7 +639,9 @@ def random_program(rng, n_instr=200):
         if rng.random() < 0.3:
             words.append(enc_i("SLLI", r, r, rng.randint(0, 63)))
     words.append(enc_u("LI20", 30, 0x10000))            # scratch base
-    pool = list(range(0, 16)) + [30]
+    words.append(enc_u("LI20", 29, 0x14000))            # conflicting base:
+    # same cache sets as r30's range, different tags -> evictions
+    pool = list(range(0, 16)) + [29, 30]
     alu_names = list(FUNCT_ALU)
     imm_ops = ["ADDI", "ANDI", "ORI", "XORI", "SLTI", "SLTIU", "ADDIW"]
     shift_ops = ["SLLI", "SRLI", "SRAI", "SLLIW", "SRLIW", "SRAIW"]
@@ -496,16 +668,27 @@ def random_program(rng, n_instr=200):
         elif kind < 0.82:
             op, size = rng.choice(loads)
             off = rng.randrange(0, 4096 // size) * size
-            words.append(enc_i(op, rd, 30, off))
+            words.append(enc_i(op, rd, rng.choice([29, 30]), off))
         elif kind < 0.94:
             op, size = rng.choice(stores)
             off = rng.randrange(0, 4096 // size) * size
-            words.append(enc_s(op, rng.randint(1, 15), 30, off))
-        elif kind < 0.97:
+            words.append(enc_s(op, rng.randint(1, 15),
+                               rng.choice([29, 30]), off))
+        elif kind < 0.96:
             words.append(enc_b(rng.choice(branches), rng.randint(0, 15),
                                rng.randint(0, 15), rng.choice([8, 12, 16])))
-        else:
+        elif kind < 0.97:
             words.append(enc_j(31, rng.choice([8, 12, 16])))
+        elif kind < 0.99:
+            # CACHE clean/flush of a scratch line: architectural NOP in
+            # the golden model, must be data-preserving in RTL.
+            # (Invalidate of a dirty line is deliberately not randomised:
+            # it discards data by design, so the flat model cannot
+            # predict it.  It is covered by directed test 12.)
+            words.append(cache_op(rng.choice([0, 2]),
+                                  rng.choice([29, 30])))
+        else:
+            words.append(FENCE_I)
     words += [NOP] * 8 + [EBREAK]
     return words
 
@@ -532,7 +715,10 @@ def run_self_test(n_random=24, n_instr=200):
             print(f"FAIL directed {prog['name']}: " + "; ".join(errors))
         else:
             print(f"PASS directed {prog['name']} "
-                  f"({len(prog['words'])} words, uart={result['uart']!r})")
+                  f"({len(prog['words'])} words, uart={result['uart']!r}, "
+                  f"cycles={result['cycles']}, "
+                  f"ic {result['icache_hits']}h/{result['icache_misses']}m, "
+                  f"dc {result['dcache_hits']}h/{result['dcache_misses']}m)")
 
     total_instr = 0
     for seed in range(1, n_random + 1):
@@ -603,7 +789,12 @@ def main(argv=None):
     result = Ghdl().run(words, input_bytes, max_cycles=args.max_cycles,
                         generics=generics)
     print(f"halted={result['halted']} pc={result['pc']:#x} "
-          f"cause={result['cause']:#x} uart={result['uart']!r}")
+          f"cause={result['cause']:#x} uart={result['uart']!r} "
+          f"cycles={result['cycles']} "
+          f"icache {result['icache_hits']} hits/"
+          f"{result['icache_misses']} misses "
+          f"dcache {result['dcache_hits']} hits/"
+          f"{result['dcache_misses']} misses")
     for r in range(32):
         print(f"R{r} {result['regs'][r]:016x}")
     if args.expected:

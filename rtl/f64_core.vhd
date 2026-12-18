@@ -1,7 +1,23 @@
--- f64 Stage 1 core: 5-stage in-order pipeline (IF/ID/EX/MEM/WB), integer ISA.
+-- f64 Stage 1.5 core: 5-stage in-order pipeline (IF/ID/EX/MEM/WB), integer
+-- ISA, split I/D caches (Stage 1 core + caches; superscalar is Stage 2).
 --
--- Honest scope (see rtl/README.md): no caches (combinational-read memory
--- interface), multiply/divide are combinational in EX (simulation/FPGA-
+-- Caches: 8 KiB I-cache and 8 KiB D-cache, each 128 sets x 2 ways x 32-byte
+-- lines, LRU replacement.  D-cache is write-back, write-allocate, with
+-- dirty eviction writeback.  MMIO (UART) is never cached.  A miss (or a
+-- CACHE clean/flush writeback) freezes the whole pipeline -- MEM/WB side
+-- effects are gated so nothing retires or stores twice -- while a small
+-- FSM fills/writes back over the existing combinational-read backing
+-- ports (I fill: 8 word beats; D fill/writeback: 4 doubleword beats).
+-- I/D coherence is NOT automatic (F64-ISA.md section 10): after writing
+-- code, software issues CACHE clean over the range, then FENCE.I.
+-- CACHE clean/invalidate/flush (by rs1 address) executes in MEM, in
+-- program order against older stores; FENCE.I invalidates the whole
+-- I-cache and serialises.  PMP/misalignment/bus checks still run on
+-- every fetch and every load/store in EX, cached or not, so a cached
+-- line never bypasses protection.
+--
+-- Honest scope (see rtl/README.md): multiply/divide are combinational
+-- in EX (simulation/FPGA-
 -- unfriendly, to be pipelined/iterated later), FP/SIMD/atomics/crypto trap
 -- illegal, paging (ptbr) is storage only.  Precise traps/interrupts are
 -- taken at the EX boundary: older instructions in MEM/WB always complete,
@@ -44,7 +60,14 @@ entity f64_core is
     dbg_halted   : out std_logic;
     dbg_cause    : out std_logic_vector(63 downto 0);
     dbg_reg_addr : in  std_logic_vector(4 downto 0);
-    dbg_reg_data : out std_logic_vector(63 downto 0)
+    dbg_reg_data : out std_logic_vector(63 downto 0);
+    -- cache statistics (simulation/debug only, not architectural):
+    -- a miss is counted when a fill starts, a hit when an access that
+    -- needed no fill is accepted (fetch latched / MEM access completes)
+    dbg_icache_hits   : out std_logic_vector(63 downto 0);
+    dbg_icache_misses : out std_logic_vector(63 downto 0);
+    dbg_dcache_hits   : out std_logic_vector(63 downto 0);
+    dbg_dcache_misses : out std_logic_vector(63 downto 0)
   );
 end entity f64_core;
 
@@ -114,6 +137,43 @@ architecture rtl of f64_core is
   signal memwb_valid_r : std_logic := '0';
   signal memwb_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
   signal memwb_result_r: u64 := (others => '0');
+  signal exmem_cache_op_r : natural range 0 to 3 := 0;  -- CACHE op in MEM
+
+  -- caches: 128 sets x 2 ways x 32 B lines (8 KiB each), tag = addr[63:12]
+  subtype tag_t is unsigned(51 downto 0);
+  subtype line_t is std_logic_vector(255 downto 0);
+  type tag_array_t  is array (0 to 127, 0 to 1) of tag_t;
+  type line_array_t is array (0 to 127, 0 to 1) of line_t;
+  type bit_array_t  is array (0 to 127, 0 to 1) of std_logic;
+  type lru_array_t  is array (0 to 127) of std_logic;  -- way to evict next
+
+  signal ic_tag_r   : tag_array_t  := (others => (others => (others => '0')));
+  signal ic_data_r  : line_array_t := (others => (others => (others => '0')));
+  signal ic_valid_r : bit_array_t  := (others => (others => '0'));
+  signal ic_lru_r   : lru_array_t  := (others => '0');
+  signal dc_tag_r   : tag_array_t  := (others => (others => (others => '0')));
+  signal dc_data_r  : line_array_t := (others => (others => (others => '0')));
+  signal dc_valid_r : bit_array_t  := (others => (others => '0'));
+  signal dc_dirty_r : bit_array_t  := (others => (others => '0'));
+  signal dc_lru_r   : lru_array_t  := (others => '0');
+
+  signal ic_hits_r, ic_misses_r : u64 := (others => '0');
+  signal dc_hits_r, dc_misses_r : u64 := (others => '0');
+  signal i_missed_r : std_logic := '0';  -- current fetch needed a fill
+  signal d_missed_r : std_logic := '0';  -- current MEM access needed a fill
+
+  -- miss / writeback FSM
+  type cache_state_t is (C_IDLE, C_IFILL, C_DWB, C_DFILL, C_CWB);
+  signal cstate_r   : cache_state_t := C_IDLE;
+  signal beat_r     : natural range 0 to 7 := 0;
+  signal fsm_set_r  : natural range 0 to 127 := 0;
+  signal fsm_way_r  : natural range 0 to 1 := 0;
+  signal fsm_tag_r  : tag_t := (others => '0');
+  signal fsm_addr_r : u64 := (others => '0');   -- fill line base
+  signal fill_line_r: line_t := (others => '0');
+  signal wb_addr_r  : u64 := (others => '0');   -- writeback line base
+  signal wb_line_r  : line_t := (others => '0');
+  signal cwb_op_r   : natural range 0 to 3 := 0;  -- CACHE op awaiting WB
 
   -- helpers ---------------------------------------------------------------
 
@@ -310,6 +370,24 @@ architecture rtl of f64_core is
   signal ex_eret     : std_logic;
   signal ex_wfi      : std_logic;
   signal ex_wfi_stall: std_logic;
+  signal ex_cache_op : natural range 0 to 3;  -- 0 none 1 clean 2 inv 3 flush
+  signal ex_fence_i  : std_logic;
+
+  -- cache lookup / miss control (combinational)
+  signal ic_set    : natural range 0 to 127;
+  signal ic_hit    : std_logic;
+  signal ic_way    : natural range 0 to 1;
+  signal ic_victim : natural range 0 to 1;
+  signal fetch_instr : std_logic_vector(31 downto 0);
+  signal i_miss_req  : std_logic;
+  signal dc_set    : natural range 0 to 127;
+  signal dc_hit    : std_logic;
+  signal dc_way    : natural range 0 to 1;
+  signal dc_victim : natural range 0 to 1;
+  signal dc_ram    : std_logic;   -- MEM load/store to RAM (cacheable)
+  signal d_miss_req  : std_logic;
+  signal cache_wb_req: std_logic; -- CACHE clean/flush of a dirty line
+  signal cache_stall : std_logic;
 
   signal load_use_stall : std_logic;
 
@@ -322,7 +400,49 @@ architecture rtl of f64_core is
 begin
 
   ------------------------------------------------------------------ fetch
-  imem_addr <= std_logic_vector(pc_fetch_r);
+  -- Backing port serves I-cache fills while the FSM runs, else presents
+  -- the fetch PC (data is only consumed by the fill FSM; fetches proper
+  -- read the I-cache).
+  imem_addr <= std_logic_vector(fsm_addr_r + to_unsigned(beat_r * 4, 64))
+               when cstate_r = C_IFILL
+               else std_logic_vector(pc_fetch_r);
+
+  ic_lookup : process(all)
+    variable set_v : natural range 0 to 127;
+    variable line_v : line_t;
+    variable off_v : natural range 0 to 7;
+  begin
+    set_v := to_integer(pc_fetch_r(11 downto 5));
+    ic_set <= set_v;
+    if ic_valid_r(set_v, 0) = '1'
+       and ic_tag_r(set_v, 0) = pc_fetch_r(63 downto 12) then
+      ic_hit <= '1'; ic_way <= 0;
+    elsif ic_valid_r(set_v, 1) = '1'
+          and ic_tag_r(set_v, 1) = pc_fetch_r(63 downto 12) then
+      ic_hit <= '1'; ic_way <= 1;
+    else
+      ic_hit <= '0'; ic_way <= 0;
+    end if;
+    if ic_valid_r(set_v, 0) = '0' then
+      ic_victim <= 0;
+    elsif ic_valid_r(set_v, 1) = '0' then
+      ic_victim <= 1;
+    elsif ic_lru_r(set_v) = '0' then
+      ic_victim <= 0;
+    else
+      ic_victim <= 1;
+    end if;
+    line_v := ic_data_r(set_v, 0);
+    if ic_valid_r(set_v, 1) = '1'
+       and ic_tag_r(set_v, 1) = pc_fetch_r(63 downto 12) then
+      line_v := ic_data_r(set_v, 1);
+    end if;
+    off_v := to_integer(pc_fetch_r(4 downto 2));
+    for i in 0 to 3 loop
+      fetch_instr(i * 8 + 7 downto i * 8)
+        <= line_v(off_v * 32 + i * 8 + 7 downto off_v * 32 + i * 8);
+    end loop;
+  end process;
 
   fetch_check : process(all)
   begin
@@ -335,6 +455,45 @@ begin
       fetch_ffault <= '1'; fetch_fcause <= to_unsigned(1, 64);
     else
       fetch_ffault <= '0'; fetch_fcause <= (others => '0');
+    end if;
+  end process;
+
+  -- Miss requests.  A fetch miss is suppressed when the EX instruction
+  -- is about to redirect/trap/halt (the fetch is wrong-path and will be
+  -- flushed) and while draining after a halt.  D-side requests come
+  -- from the MEM instruction, which always completes, so they are
+  -- never suppressed.  Priority at FSM start: D miss, CACHE writeback,
+  -- I miss (oldest first).
+  miss_req : process(all)
+  begin
+    if fetch_ffault = '0' and ic_hit = '0' and halted_r = '0'
+       and halt_pend_r = '0'
+       and not (idex_valid_r = '1' and (ex_trap = '1' or ex_halt = '1'
+                                        or irq_take = '1'
+                                        or ex_redirect = '1')) then
+      i_miss_req <= '1';
+    else
+      i_miss_req <= '0';
+    end if;
+    if dc_ram = '1' and dc_hit = '0' and halted_r = '0' then
+      d_miss_req <= '1';
+    else
+      d_miss_req <= '0';
+    end if;
+    if exmem_valid_r = '1' and (exmem_cache_op_r = 1
+                                or exmem_cache_op_r = 3)
+       and exmem_addr_r < to_unsigned(RAM_SIZE, 64)
+       and dc_hit = '1' and dc_dirty_r(dc_set, dc_way) = '1'
+       and halted_r = '0' then
+      cache_wb_req <= '1';
+    else
+      cache_wb_req <= '0';
+    end if;
+    if cstate_r /= C_IDLE or d_miss_req = '1' or cache_wb_req = '1'
+       or i_miss_req = '1' then
+      cache_stall <= '1';
+    else
+      cache_stall <= '0';
     end if;
   end process;
 
@@ -478,6 +637,7 @@ begin
     ex_size <= 8; ex_sign <= '0';
     ex_csr_write <= '0'; ex_csr_num <= 0; ex_csr_new <= (others => '0');
     ex_eret <= '0'; ex_wfi <= '0'; ex_wfi_stall <= '0';
+    ex_cache_op <= 0; ex_fence_i <= '0';
 
     if idex_valid_r = '1' then
       if idex_ffault_r = '1' then
@@ -661,8 +821,12 @@ begin
                 ex_target <= sepc_r;
               end if;
             when 4 => null;                                    -- FENCE
-            when 5 | 6 =>                                      -- FENCE.I/SFENCE
+            when 5 =>                                          -- FENCE.I
+              ex_fence_i <= '1';        -- invalidate I-cache (below)
               ex_redirect <= '1';                              -- serialise
+              ex_target <= idex_pc_r + 4;
+            when 6 =>                                          -- SFENCE.VMA
+              ex_redirect <= '1';        -- no TLB yet; serialise only
               ex_target <= idex_pc_r + 4;
             when others => illegal;
           end case;
@@ -722,8 +886,19 @@ begin
             ex_target <= idex_pc_r + 4;
           end if;
         end if;
-      elsif op = 16#47# then                                   -- CACHE: nop
-        null;
+      elsif op = 16#47# then                                   -- CACHE
+        -- imm15: 0 clean / 1 invalidate / 2 clean+invalidate, by rs1
+        -- address (F64-ISA.md section 11).  The operation itself runs
+        -- in MEM (in order against older stores); younger fetches are
+        -- flushed and refetched.  Other selectors and non-RAM addresses
+        -- are NOPs, matching the golden model (no trap).  No PMP check:
+        -- flagged for Jeff in docs/DECISIONS.md.
+        if imm15 >= 0 and imm15 <= 2 then
+          ex_cache_op <= imm15 + 1;
+          ex_addr <= opa;
+          ex_redirect <= '1';
+          ex_target <= idex_pc_r + 4;
+        end if;
       else
         -- FP/SIMD/atomics/crypto/reserved: illegal in Stage 1.
         illegal;
@@ -732,16 +907,99 @@ begin
   end process;
 
   -------------------------------------------------------------------- MEM
-  dmem_addr  <= std_logic_vector(exmem_addr_r);
-  dmem_wdata <= std_logic_vector(exmem_wdata_r);
-  dmem_we <= exmem_valid_r and exmem_isstore_r;
-  dmem_re <= exmem_valid_r and exmem_isload_r;
-  dmem_size <= std_logic_vector(to_unsigned(exmem_size_r, 4));
+  -- D-cache lookup for the MEM instruction (load/store, or CACHE op:
+  -- the set/tag compare is shared, dc_ram marks cacheable accesses).
+  dc_lookup : process(all)
+    variable set_v : natural range 0 to 127;
+  begin
+    set_v := to_integer(exmem_addr_r(11 downto 5));
+    dc_set <= set_v;
+    if dc_valid_r(set_v, 0) = '1'
+       and dc_tag_r(set_v, 0) = exmem_addr_r(63 downto 12) then
+      dc_hit <= '1'; dc_way <= 0;
+    elsif dc_valid_r(set_v, 1) = '1'
+          and dc_tag_r(set_v, 1) = exmem_addr_r(63 downto 12) then
+      dc_hit <= '1'; dc_way <= 1;
+    else
+      dc_hit <= '0'; dc_way <= 0;
+    end if;
+    if dc_valid_r(set_v, 0) = '0' then
+      dc_victim <= 0;
+    elsif dc_valid_r(set_v, 1) = '0' then
+      dc_victim <= 1;
+    elsif dc_lru_r(set_v) = '0' then
+      dc_victim <= 0;
+    else
+      dc_victim <= 1;
+    end if;
+    if exmem_valid_r = '1' and (exmem_isload_r = '1'
+                                or exmem_isstore_r = '1')
+       and exmem_addr_r < to_unsigned(RAM_SIZE, 64) then
+      dc_ram <= '1';
+    else
+      dc_ram <= '0';
+    end if;
+  end process;
+
+  -- Backing data port: FSM writeback/fill beats while they run, else
+  -- the MEM access -- but only MMIO reaches the port now.  RAM loads
+  -- and stores are served by the D-cache (write-back: a store hit
+  -- touches no backing memory).  MMIO side effects are gated with
+  -- not cache_stall so a held MEM instruction fires exactly once, in
+  -- the cycle it completes.
+  dmem_port : process(all)
+    variable chunk : std_logic_vector(63 downto 0);
+  begin
+    chunk := (others => '0');
+    if beat_r <= 3 then               -- beat_r runs to 7 during I-fill
+      for i in 0 to 7 loop
+        chunk(i * 8 + 7 downto i * 8)
+          := wb_line_r(beat_r * 64 + i * 8 + 7 downto beat_r * 64 + i * 8);
+      end loop;
+    end if;
+    if cstate_r = C_DWB or cstate_r = C_CWB then
+      dmem_addr  <= std_logic_vector(wb_addr_r
+                                     + to_unsigned(beat_r * 8, 64));
+      dmem_wdata <= chunk;
+      dmem_we <= '1'; dmem_re <= '0'; dmem_size <= x"8";
+    elsif cstate_r = C_DFILL then
+      dmem_addr  <= std_logic_vector(fsm_addr_r
+                                     + to_unsigned(beat_r * 8, 64));
+      dmem_wdata <= (others => '0');
+      dmem_we <= '0'; dmem_re <= '0'; dmem_size <= x"8";
+    else
+      dmem_addr  <= std_logic_vector(exmem_addr_r);
+      dmem_wdata <= std_logic_vector(exmem_wdata_r);
+      dmem_size  <= std_logic_vector(to_unsigned(exmem_size_r, 4));
+      if exmem_valid_r = '1' and cache_stall = '0'
+         and exmem_addr_r >= to_unsigned(RAM_SIZE, 64) then
+        dmem_we <= exmem_isstore_r;
+        dmem_re <= exmem_isload_r;
+      else
+        dmem_we <= '0'; dmem_re <= '0';
+      end if;
+    end if;
+  end process;
 
   mem_extract : process(all)
     variable raw : u64;
+    variable line_v : line_t;
+    variable chunk : u64;
   begin
-    raw := unsigned(dmem_rdata);
+    if dc_ram = '1' and exmem_isload_r = '1' and dc_hit = '1' then
+      -- bytes from the cached line, shifted so the addressed byte is low
+      line_v := dc_data_r(dc_set, dc_way);
+      chunk := (others => '0');
+      for i in 0 to 7 loop
+        chunk(i * 8 + 7 downto i * 8) := unsigned(line_v(
+          to_integer(exmem_addr_r(4 downto 3)) * 64 + i * 8 + 7
+          downto to_integer(exmem_addr_r(4 downto 3)) * 64 + i * 8));
+      end loop;
+      raw := shift_right(chunk,
+                         to_integer(exmem_addr_r(2 downto 0)) * 8);
+    else
+      raw := unsigned(dmem_rdata);      -- MMIO (or don't-care on a miss)
+    end if;
     if exmem_isload_r = '1' then
       case exmem_size_r is
         when 1 =>
@@ -768,6 +1026,10 @@ begin
             else std_logic_vector(pc_fetch_r);
   dbg_halted <= halted_r;
   dbg_cause <= std_logic_vector(cause_r);
+  dbg_icache_hits   <= std_logic_vector(ic_hits_r);
+  dbg_icache_misses <= std_logic_vector(ic_misses_r);
+  dbg_dcache_hits   <= std_logic_vector(dc_hits_r);
+  dbg_dcache_misses <= std_logic_vector(dc_misses_r);
   dbg_reg_data <= (others => '0') when dbg_reg_addr = "00000"
                   else std_logic_vector(
                          regs_r(to_integer(unsigned(dbg_reg_addr))));
@@ -778,6 +1040,7 @@ begin
     variable cause_val   : u64;
     variable cfg_v       : u64;
     variable byte_v      : unsigned(7 downto 0);
+    variable line_v      : line_t;
   begin
     if rising_edge(clk) then
       if rst = '1' then
@@ -799,6 +1062,14 @@ begin
         exmem_valid_r <= '0'; memwb_valid_r <= '0';
         exmem_rd_r <= (others => '0'); memwb_rd_r <= (others => '0');
         exmem_isload_r <= '0'; exmem_isstore_r <= '0';
+        exmem_cache_op_r <= 0;
+        ic_valid_r <= (others => (others => '0'));
+        dc_valid_r <= (others => (others => '0'));
+        dc_dirty_r <= (others => (others => '0'));
+        ic_hits_r <= (others => '0'); ic_misses_r <= (others => '0');
+        dc_hits_r <= (others => '0'); dc_misses_r <= (others => '0');
+        i_missed_r <= '0'; d_missed_r <= '0';
+        cstate_r <= C_IDLE; beat_r <= 0;
       elsif halted_r = '1' then
         null;                                                  -- frozen
       else
@@ -808,6 +1079,98 @@ begin
           time_r <= time_r + 1;
         end if;
 
+        if cache_stall = '1' then
+          -- Pipeline frozen: no retire, no MEM side effect (ports gated
+          -- above), EX instruction held -- traps/interrupts are simply
+          -- taken later, still precisely.  Only the cache FSM moves.
+          if cstate_r = C_IDLE then
+            beat_r <= 0;
+            if d_miss_req = '1' then
+              dc_misses_r <= dc_misses_r + 1;
+              d_missed_r <= '1';
+              fsm_set_r <= dc_set;
+              fsm_way_r <= dc_victim;
+              fsm_tag_r <= exmem_addr_r(63 downto 12);
+              fsm_addr_r <= shift_left(shift_right(exmem_addr_r, 5), 5);
+              if dc_valid_r(dc_set, dc_victim) = '1'
+                 and dc_dirty_r(dc_set, dc_victim) = '1' then
+                wb_addr_r <= dc_tag_r(dc_set, dc_victim)
+                             & to_unsigned(dc_set, 7) & "00000";
+                wb_line_r <= dc_data_r(dc_set, dc_victim);
+                cstate_r <= C_DWB;            -- dirty victim first
+              else
+                cstate_r <= C_DFILL;
+              end if;
+            elsif cache_wb_req = '1' then
+              fsm_set_r <= dc_set;
+              fsm_way_r <= dc_way;
+              cwb_op_r <= exmem_cache_op_r;
+              wb_addr_r <= shift_left(shift_right(exmem_addr_r, 5), 5);
+              wb_line_r <= dc_data_r(dc_set, dc_way);
+              cstate_r <= C_CWB;
+            else                              -- i_miss_req
+              ic_misses_r <= ic_misses_r + 1;
+              i_missed_r <= '1';
+              fsm_set_r <= ic_set;
+              fsm_way_r <= ic_victim;
+              fsm_tag_r <= pc_fetch_r(63 downto 12);
+              fsm_addr_r <= shift_left(shift_right(pc_fetch_r, 5), 5);
+              cstate_r <= C_IFILL;
+            end if;
+          elsif cstate_r = C_IFILL then
+            line_v := fill_line_r;
+            for i in 0 to 3 loop
+              line_v(beat_r * 32 + i * 8 + 7 downto beat_r * 32 + i * 8)
+                := imem_data(i * 8 + 7 downto i * 8);
+            end loop;
+            fill_line_r <= line_v;
+            if beat_r = 7 then
+              ic_data_r(fsm_set_r, fsm_way_r) <= line_v;
+              ic_tag_r(fsm_set_r, fsm_way_r) <= fsm_tag_r;
+              ic_valid_r(fsm_set_r, fsm_way_r) <= '1';
+              if fsm_way_r = 0 then ic_lru_r(fsm_set_r) <= '1';
+              else ic_lru_r(fsm_set_r) <= '0'; end if;
+              cstate_r <= C_IDLE; beat_r <= 0;
+            else
+              beat_r <= beat_r + 1;
+            end if;
+          elsif cstate_r = C_DFILL then
+            line_v := fill_line_r;
+            for i in 0 to 7 loop
+              line_v(beat_r * 64 + i * 8 + 7 downto beat_r * 64 + i * 8)
+                := dmem_rdata(i * 8 + 7 downto i * 8);
+            end loop;
+            fill_line_r <= line_v;
+            if beat_r = 3 then
+              dc_data_r(fsm_set_r, fsm_way_r) <= line_v;
+              dc_tag_r(fsm_set_r, fsm_way_r) <= fsm_tag_r;
+              dc_valid_r(fsm_set_r, fsm_way_r) <= '1';
+              dc_dirty_r(fsm_set_r, fsm_way_r) <= '0';
+              if fsm_way_r = 0 then dc_lru_r(fsm_set_r) <= '1';
+              else dc_lru_r(fsm_set_r) <= '0'; end if;
+              cstate_r <= C_IDLE; beat_r <= 0;
+            else
+              beat_r <= beat_r + 1;
+            end if;
+          elsif cstate_r = C_DWB then
+            if beat_r = 3 then
+              cstate_r <= C_DFILL; beat_r <= 0;
+            else
+              beat_r <= beat_r + 1;
+            end if;
+          else                                -- C_CWB
+            if beat_r = 3 then
+              dc_dirty_r(fsm_set_r, fsm_way_r) <= '0';
+              if cwb_op_r = 3 then            -- flush: clean+invalidate
+                dc_valid_r(fsm_set_r, fsm_way_r) <= '0';
+              end if;
+              cstate_r <= C_IDLE; beat_r <= 0;
+            else
+              beat_r <= beat_r + 1;
+            end if;
+          end if;
+
+        else
         -- WB: retire
         if memwb_valid_r = '1' then
           instret_r <= instret_r + 1;
@@ -822,9 +1185,47 @@ begin
         memwb_rd_r <= exmem_rd_r;
         memwb_result_r <= mem_result;
 
+        -- MEM instruction completes this cycle (every non-stall cycle,
+        -- including drain/WFI/load-use/trap cycles): apply its D-cache
+        -- effects exactly once.
+        if dc_ram = '1' then
+          if d_missed_r = '0' then
+            dc_hits_r <= dc_hits_r + 1;
+          end if;
+          d_missed_r <= '0';
+          if dc_way = 0 then dc_lru_r(dc_set) <= '1';
+          else dc_lru_r(dc_set) <= '0'; end if;
+          if exmem_isstore_r = '1' then       -- write-back store hit
+            line_v := dc_data_r(dc_set, dc_way);
+            for i in 0 to 7 loop
+              if i < exmem_size_r then
+                line_v((to_integer(exmem_addr_r(4 downto 0)) + i) * 8 + 7
+                       downto
+                       (to_integer(exmem_addr_r(4 downto 0)) + i) * 8)
+                  := std_logic_vector(
+                       exmem_wdata_r(i * 8 + 7 downto i * 8));
+              end if;
+            end loop;
+            dc_data_r(dc_set, dc_way) <= line_v;
+            dc_dirty_r(dc_set, dc_way) <= '1';
+          end if;
+        end if;
+        if exmem_valid_r = '1' and exmem_cache_op_r /= 0
+           and exmem_addr_r < to_unsigned(RAM_SIZE, 64)
+           and dc_hit = '1' then
+          -- clean of a dirty line already went through C_CWB (this is
+          -- the replay, now clean); invalidate drops dirty data by
+          -- design (DMA semantics, F64-ISA.md section 10).
+          if exmem_cache_op_r = 2 or exmem_cache_op_r = 3 then
+            dc_valid_r(dc_set, dc_way) <= '0';
+            dc_dirty_r(dc_set, dc_way) <= '0';
+          end if;
+        end if;
+
         if halt_pend_r = '1' then
           -- draining older instructions after EBREAK halt
           exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
+          exmem_cache_op_r <= 0; i_missed_r <= '0';
           idex_valid_r <= '0'; ifid_valid_r <= '0';
           if exmem_valid_r = '0' and memwb_valid_r = '0' then
             halted_r <= '1';
@@ -833,6 +1234,7 @@ begin
         elsif ex_wfi_stall = '1' and idex_valid_r = '1' then
           -- WFI waits in EX; IF/ID frozen, MEM/WB drain
           exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
+          exmem_cache_op_r <= 0;
           exmem_rd_r <= (others => '0');
 
         elsif load_use_stall = '1' then
@@ -841,6 +1243,7 @@ begin
           exmem_rd_r <= idex_instr_r(24 downto 20);
           exmem_result_r <= ex_result;
           exmem_isload_r <= '1'; exmem_isstore_r <= '0';
+          exmem_cache_op_r <= 0;
           exmem_addr_r <= ex_addr; exmem_wdata_r <= ex_wdata;
           exmem_size_r <= ex_size; exmem_sign_r <= ex_sign;
           idex_valid_r <= '0';
@@ -850,6 +1253,7 @@ begin
               and (ex_trap = '1' or irq_take = '1' or ex_halt = '1') then
           -- precise trap / interrupt / halt at EX boundary
           exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
+          exmem_cache_op_r <= 0; i_missed_r <= '0';
           exmem_rd_r <= (others => '0');
           idex_valid_r <= '0'; ifid_valid_r <= '0';
           if ex_halt = '1' then
@@ -897,6 +1301,7 @@ begin
             exmem_result_r <= ex_result;
             exmem_isload_r <= ex_isload;
             exmem_isstore_r <= ex_isstore;
+            exmem_cache_op_r <= ex_cache_op;
             exmem_addr_r <= ex_addr; exmem_wdata_r <= ex_wdata;
             exmem_size_r <= ex_size; exmem_sign_r <= ex_sign;
 
@@ -937,9 +1342,16 @@ begin
               sstatus_r(0) <= sstatus_r(1);                    -- SIE <- SPIE
               sstatus_r(1) <= '1';                             -- SPIE <- 1
             end if;
+            if ex_fence_i = '1' then
+              for si in 0 to 127 loop         -- FENCE.I: drop all I lines
+                ic_valid_r(si, 0) <= '0';
+                ic_valid_r(si, 1) <= '0';
+              end loop;
+            end if;
           else
             exmem_valid_r <= '0'; exmem_isload_r <= '0';
             exmem_isstore_r <= '0'; exmem_rd_r <= (others => '0');
+            exmem_cache_op_r <= 0;
           end if;
 
           if idex_valid_r = '1' and ex_redirect = '1' then
@@ -947,6 +1359,7 @@ begin
             pc_fetch_r <= ex_target;
             ifid_valid_r <= '0';
             idex_valid_r <= '0';
+            i_missed_r <= '0';
           else
             -- ID -> EX, IF -> ID
             idex_valid_r <= ifid_valid_r;
@@ -960,12 +1373,21 @@ begin
             idex_rs3v_r <= id_rs3v;
             ifid_valid_r <= '1';
             ifid_pc_r <= pc_fetch_r;
-            ifid_instr_r <= imem_data;
+            ifid_instr_r <= fetch_instr;
             ifid_ffault_r <= fetch_ffault;
             ifid_fcause_r <= fetch_fcause;
             pc_fetch_r <= pc_fetch_r + 4;
+            if fetch_ffault = '0' then
+              if i_missed_r = '0' then
+                ic_hits_r <= ic_hits_r + 1;
+              end if;
+              if ic_way = 0 then ic_lru_r(ic_set) <= '1';
+              else ic_lru_r(ic_set) <= '0'; end if;
+            end if;
+            i_missed_r <= '0';
           end if;
         end if;
+        end if;                               -- cache_stall
       end if;
     end if;
   end process;

@@ -23,8 +23,15 @@ def main():
         result = ghdl.run(words, input_bytes=uart_in, max_cycles=200000)
         got = result["uart"].decode("latin-1")
         ok = result["halted"] == 1 and got == expected
+        def rate(h, m):
+            return f"{100.0 * h / (h + m):.1f}%" if h + m else "n/a"
         print(f"GHDL {name} input={uart_in!r}: {'ok' if ok else 'MISMATCH'} "
-              f"(halted={result['halted']}, cause={result['cause']})")
+              f"(halted={result['halted']}, cause={result['cause']}, "
+              f"cycles={result['cycles']}, "
+              f"icache {result['icache_hits']}h/{result['icache_misses']}m "
+              f"({rate(result['icache_hits'], result['icache_misses'])} hit), "
+              f"dcache {result['dcache_hits']}h/{result['dcache_misses']}m "
+              f"({rate(result['dcache_hits'], result['dcache_misses'])} hit))")
         if not ok:
             failures += 1
             print(f"  expected: {expected!r}")

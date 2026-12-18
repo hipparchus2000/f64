@@ -1,0 +1,12 @@
+{
+  "halted": 1,
+  "cause": 3,
+  "regs": {
+    "2": 10,
+    "3": 20,
+    "4": 10,
+    "5": 30
+  },
+  "dcache_misses": 6,
+  "dcache_hits": 1
+}

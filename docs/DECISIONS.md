@@ -1,4 +1,4 @@
-# f00/64 — ISA decisions (Stage 1)
+# f00/64 — ISA decisions (Stage 1, + Stage 1.5 caches)
 
 *18 December 2026. This resolves or explicitly defers the 11 open
 questions that were in `F64-ISA.md` §15. Each entry takes the smallest
@@ -158,3 +158,48 @@ easy to get wrong by RISC-V habit:
   `MADD` (2) `rd = rs1×rs2 + rs3` (low 64).
 - **Still illegal in Stage 1:** FP, SIMD, atomics and crypto trap
   illegal in the model and are rejected by the assembler (Stage 4+).
+
+
+---
+
+## 12. Caches (Stage 1.5, 18 Dec 2026) — geometry and maintenance semantics
+
+Implemented in the RTL (see `rtl/README.md` for the full description);
+the ISA already defined `CACHE clean/invalidate/flush` by address,
+`FENCE.I`, non-automatic I/D coherence and uncached MMIO, so this
+records the microarchitectural choices and the few semantic corners
+the ISA left open. **Flagged for Jeff.**
+
+- **Geometry/policy:** split I/D, 8 KiB each, 128 sets × 2 ways ×
+  32-byte lines, LRU. D-cache write-back + write-allocate with dirty
+  eviction writeback (write-through would waste the DDR bandwidth the
+  cache exists to save; the stale-RAM consequence is the documented
+  software-managed coherence). I-cache read-only. Physically
+  indexed/tagged — there is no translation yet; revisit VIPT/PIPT
+  when paging lands. Sizes are not architectural and `sarch` does not
+  advertise them; if LenaOS ever needs cache geometry discovery, that
+  is a new CSR/`sarch` decision, not assumed here.
+- **`CACHE` semantics:** executes in MEM in program order; clean =
+  write back if dirty, keep line; invalidate = drop line, **dirty
+  data discarded** (DMA semantics); flush = clean then invalidate.
+  Non-RAM addresses and selectors other than 0/1/2 are NOPs (matching
+  the golden model, which treats `CACHE`/`FENCE.I` as NOPs in flat
+  memory — note the model therefore cannot predict invalidate-of-dirty,
+  which is directed-tested in RTL only). **No PMP check on `CACHE`**:
+  a U-mode app could clean/invalidate lines outside its PMP region.
+  That can only affect performance/coherence of lines it cannot read
+  or write (invalidate discarding another context's dirty data is
+  the sharp edge). Smallest fix if Jeff wants it: PMP-check the
+  address for write permission and trap cause 7, or make `CACHE`
+  S-mode only. Not done unilaterally because either changes the ISA
+  contract.
+- **`FENCE.I`** invalidates the whole I-cache (no by-address form in
+  the ISA) and serialises. **`FENCE`** remains a NOP (single core,
+  in-order, TSO: nothing to order against yet; it does not clean the
+  D-cache — `CACHE clean` is the mechanism). **`PREFETCH`** remains a
+  NOP hint; a real prefetch into D-cache is possible later.
+- **Miss handling** blocks the whole pipeline (no miss-under-miss,
+  no store buffer). Correct and simple for the in-order core; the
+  superscalar/OOO stages will need to revisit it, as they will the
+  combinational-read cache arrays (synchronous BRAM read changes hit
+  latency).

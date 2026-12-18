@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""GHDL harness for the f64 Stage 1 RTL.
+
+Run one program:
+    python3 tools/ghdl_harness.py --hex prog.hex [--input-hex 5a]
+        [--expected expected.json] [--max-cycles 100000]
+
+    prog.hex: one 8-hex-digit word per line, loaded at address 0.
+    expected JSON (all fields optional):
+        {"regs": {"1": 110, "7": "0xffffffffffffff44"},
+         "uart": "Hi\\nZ", "uart_hex": "48690a5a",
+         "halted": 1, "cause": 3, "pc": 123}
+    Prints PASS/FAIL, exit status 0 only on PASS.
+
+Self-test (directed programs + randomised golden-model comparison):
+    python3 tools/ghdl_harness.py --self-test [--random 24]
+
+Directed .hex/.input.hex/.expected.json files are (re)generated under
+rtl/tests/ by the self-test, using the golden model's encoders.
+Randomised programs are generated on the fly from fixed seeds and diffed
+against golden/f64_model.py (registers only; they avoid traps/MMIO/CSRs,
+which the seed golden model does not dispatch).
+"""
+
+import argparse
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "golden"))
+
+from f64_model import (  # noqa: E402
+    CSR, F64, FUNCT_ALU, MASK64, NOP, SYS_FUNCT, UNARY_ALU,
+    enc_alu_r, enc_b, enc_i, enc_j, enc_r, enc_s, enc_u,
+)
+
+EBREAK = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+ECALL = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ECALL"])
+ERET = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+
+
+def ghdl_path():
+    env = os.environ.get("GHDL")
+    if env:
+        return env
+    local = Path.home() / "workspace/tools/ghdl/root/usr/bin/ghdl"
+    if local.exists():
+        return str(local)
+    return shutil.which("ghdl") or "ghdl"
+
+
+class Ghdl:
+    """Compile core+TB once, run many programs against the elaboration."""
+
+    def __init__(self):
+        self.build = Path(tempfile.mkdtemp(prefix="f64-ghdl-"))
+        ghdl = ghdl_path()
+        for cmd in (
+            [ghdl, "-a", "--std=08", f"--workdir={self.build}",
+             str(ROOT / "rtl/f64_core.vhd"), str(ROOT / "rtl/tb_f64.vhd")],
+            [ghdl, "-e", "--std=08", f"--workdir={self.build}", "tb_f64"],
+        ):
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"GHDL compile failed: {' '.join(cmd)}\n"
+                                   f"{r.stdout}{r.stderr}")
+
+    def run(self, words, input_bytes=b"", max_cycles=100000,
+            generics=None):
+        prog = self.build / "prog.hex"
+        inp = self.build / "input.hex"
+        out = self.build / "output.txt"
+        prog.write_text("".join(f"{w & 0xFFFFFFFF:08x}\n" for w in words))
+        inp.write_text("".join(f"{b:02x}\n" for b in input_bytes))
+        cmd = [ghdl_path(), "-r", "--std=08", f"--workdir={self.build}",
+               "tb_f64", f"-gPROG_FILE={prog}", f"-gINPUT_FILE={inp}",
+               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}"]
+        for key, value in (generics or {}).items():
+            cmd.append(f"-g{key}={value}")
+        cmd.append("--ieee-asserts=disable")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0 or not out.exists():
+            raise RuntimeError(f"GHDL run failed: {' '.join(cmd)}\n"
+                               f"{r.stdout}{r.stderr}")
+        return parse_output(out.read_text())
+
+
+def parse_output(text):
+    result = {"regs": [0] * 32, "uart": b"", "pc": 0, "cause": 0,
+              "halted": 0}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "UART":
+            result["uart"] = bytes.fromhex(parts[1]) if len(parts) > 1 else b""
+        elif parts[0] == "PC":
+            result["pc"] = int(parts[1], 16)
+        elif parts[0] == "CAUSE":
+            result["cause"] = int(parts[1], 16)
+        elif parts[0] == "HALTED":
+            result["halted"] = int(parts[1])
+        elif parts[0].startswith("R"):
+            result["regs"][int(parts[0][1:])] = int(parts[1], 16)
+    return result
+
+
+def check_expected(result, expected):
+    """Return list of mismatch strings (empty = pass)."""
+    errors = []
+    for reg, want in (expected.get("regs") or {}).items():
+        want_v = int(want, 0) & MASK64 if isinstance(want, str) else want & MASK64
+        got = result["regs"][int(reg)]
+        if got != want_v:
+            errors.append(f"r{reg}: got {got:#018x}, want {want_v:#018x}")
+    if "uart" in expected:
+        want_b = expected["uart"].encode("latin-1")
+        if result["uart"] != want_b:
+            errors.append(f"uart: got {result['uart']!r}, want {want_b!r}")
+    if "uart_hex" in expected:
+        want_b = bytes.fromhex(expected["uart_hex"])
+        if result["uart"] != want_b:
+            errors.append(f"uart: got {result['uart'].hex()}, "
+                          f"want {expected['uart_hex']}")
+    for key in ("halted", "cause", "pc"):
+        if key in expected:
+            want_v = expected[key]
+            want_v = int(want_v, 0) if isinstance(want_v, str) else want_v
+            if result[key] != want_v:
+                errors.append(f"{key}: got {result[key]:#x}, want {want_v:#x}")
+    return errors
+
+
+# --------------------------------------------------------------------------
+# Tiny program builder with labels (directed tests only)
+# --------------------------------------------------------------------------
+
+class Prog:
+    def __init__(self):
+        self.words = []
+        self.labels = {}
+        self.fixups = []          # (index, kind, label, extra)
+
+    def label(self, name):
+        self.labels[name] = len(self.words) * 4
+        return self
+
+    def emit(self, word):
+        self.words.append(word & 0xFFFFFFFF)
+        return self
+
+    def li20(self, rd, value):
+        return self.emit(enc_u("LI20", rd, value & 0xFFFFF))
+
+    def li20_label(self, rd, name):
+        self.fixups.append((len(self.words), "li20", name, rd))
+        return self.emit(0)
+
+    def branch(self, op, rs1, rs2, name):
+        self.fixups.append((len(self.words), "branch", name, (op, rs1, rs2)))
+        return self.emit(0)
+
+    def jal(self, rd, name):
+        self.fixups.append((len(self.words), "jal", name, rd))
+        return self.emit(0)
+
+    def build(self):
+        words = list(self.words)
+        for idx, kind, name, extra in self.fixups:
+            target = self.labels[name]
+            if kind == "li20":
+                words[idx] = enc_u("LI20", extra, target & 0xFFFFF)
+            elif kind == "branch":
+                op, rs1, rs2 = extra
+                words[idx] = enc_b(op, rs1, rs2, target - idx * 4)
+            elif kind == "jal":
+                words[idx] = enc_j(extra, target - idx * 4)
+        return words
+
+
+def csrrw(rd, csr, rs1):
+    return enc_i("CSRRW", rd, rs1, CSR[csr] if isinstance(csr, str) else csr)
+
+
+def csrrs(rd, csr, rs1=0):
+    return enc_i("CSRRS", rd, rs1, CSR[csr] if isinstance(csr, str) else csr)
+
+
+# --------------------------------------------------------------------------
+# Directed programs (hand-computed expected state)
+# --------------------------------------------------------------------------
+
+def directed_programs():
+    progs = []
+
+    # 1. ALU / branch loop / load-store / call / ALU_R3 / bit tricks.
+    p = Prog()
+    p.li20(1, 0).li20(2, 1).li20(3, 11)                 # sum, i, limit
+    p.label("loop").emit(enc_alu_r("ADD", 1, 1, 2))
+    p.emit(enc_i("ADDI", 2, 2, 1)).branch("BLT", 2, 3, "loop")
+    p.jal(31, "double")
+    p.li20(5, 100).li20(6, -7)
+    p.emit(enc_alu_r("MUL", 7, 5, 6))                   # -700
+    p.emit(enc_alu_r("DIV", 8, 5, 6))                   # -14
+    p.emit(enc_alu_r("REM", 9, 5, 6))                   # 2
+    p.li20(10, 0x1000)
+    p.emit(enc_s("SD", 7, 10, 16))
+    p.emit(enc_i("LD", 11, 10, 16))                     # -700
+    p.emit(enc_i("LW", 12, 10, 16))                     # sext32(-700)
+    p.emit(enc_i("LBU", 13, 10, 16))                    # low byte of -700
+    p.li20(14, 5).li20(15, 7).li20(16, 1)
+    p.emit(enc_r("ALU_R3", 17, 14, 15, (16 << 5) | 0))  # ADDC 5+7+1=13
+    p.emit(enc_r("ALU_R3", 18, 14, 15, (16 << 5) | 1))  # SUBB 5-7-1=-3
+    p.emit(enc_r("ALU_R3", 19, 14, 15, (16 << 5) | 2))  # MADD 5*7+1=36
+    p.emit(enc_alu_r("CLZ", 20, 16))                    # 63
+    p.emit(enc_alu_r("POPCNT", 21, 7))                  # popcount(-700)
+    p.emit(enc_alu_r("MIN", 22, 5, 6))                  # -7
+    p.emit(enc_alu_r("MAXU", 23, 5, 6))                 # -7 as unsigned
+    p.label("end").emit(EBREAK)
+    p.label("double").emit(enc_alu_r("ADD", 1, 1, 1))
+    p.emit(enc_i("JALR", 0, 31, 0))
+    progs.append(dict(
+        name="alu_branch_ls_call", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 110, 2: 11, 7: (-700) & MASK64,
+                           8: (-14) & MASK64, 9: 2, 11: (-700) & MASK64,
+                           12: (-700) & MASK64, 13: (-700) & 0xFF,
+                           17: 13, 18: (-3) & MASK64, 19: 36, 20: 63,
+                           21: bin((-700) & MASK64).count("1"),
+                           22: (-7) & MASK64, 23: (-7) & MASK64}}))
+
+    # 2. Trap dispatch + ERET: ECALL, illegal, misaligned load, EBREAK.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.emit(enc_i("ADDI", 22, 0, 1))
+    p.emit(ECALL)
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    p.emit(0x7F << 25)                                  # reserved opcode
+    p.emit(enc_i("ADDI", 22, 22, 100))
+    p.li20(2, 0x1002).emit(enc_i("LD", 3, 2, 0))        # misaligned
+    p.emit(enc_i("ADDI", 22, 22, 1000))
+    p.emit(EBREAK)                                      # trap (stvec != 0)
+    p.label("handler")
+    p.emit(csrrs(21, "scause"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 5, 0, 3)).branch("BEQ", 21, 5, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="trap_eret", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {3: 0, 20: 4, 21: 3, 22: 1111}}))
+
+    # 3. PMP: U-mode confined to low 64 KiB NAPOT RWX region.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(1, 8191).emit(csrrw(0, 0x3B0, 1))            # pmpaddr0: 64K@0
+    p.li20(1, 0x1F).emit(csrrw(0, 0x3A0, 1))            # pmpcfg0 RWX NAPOT
+    p.li20_label(1, "user").emit(csrrw(0, "sepc", 1))
+    p.emit(csrrs(2, "sstatus")).emit(enc_i("ANDI", 2, 2, -5))  # SPP=U
+    p.emit(csrrw(0, "sstatus", 2)).emit(ERET)
+    p.label("user")
+    p.emit(enc_i("ADDI", 22, 0, 7))
+    p.li20(3, 0x20000).emit(enc_i("LD", 4, 3, 0))       # PMP load fault
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    p.li20(3, 0x1000).emit(enc_s("SD", 22, 3, 0))
+    p.emit(enc_i("LD", 5, 3, 0))
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 6, 0, 3)).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)              # back to U
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="pmp_user", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {4: 0, 5: 17, 20: 2, 21: 3, 22: 17}}))
+
+    # 4. UART hello + RX echo (poll status, read byte, write it back).
+    p = Prog()
+    p.emit(enc_u("LUI", 10, 0x10000))                   # 0x10000000
+    for ch in b"Hi\n":
+        p.li20(1, ch).emit(enc_s("SB", 1, 10, 0))
+    p.label("poll").emit(enc_i("LB", 2, 10, 8))
+    p.emit(enc_i("ANDI", 2, 2, 1)).branch("BEQ", 2, 0, "poll")
+    p.emit(enc_i("LB", 3, 10, 0)).emit(enc_s("SB", 3, 10, 0))
+    p.emit(enc_i("ADDI", 22, 3, 0)).emit(EBREAK)
+    progs.append(dict(
+        name="uart_hello_echo", words=p.build(), input=b"Z",
+        expected={"halted": 1, "cause": 3, "uart": "Hi\nZ",
+                  "regs": {22: ord("Z")}}))
+
+    # 5. Timer interrupt (stimecmp) interrupting a spin loop.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.emit(csrrs(2, "time")).emit(enc_i("ADDI", 2, 2, 80))
+    p.emit(csrrw(0, 0x14D, 2))                          # stimecmp
+    p.li20(2, 32).emit(csrrw(0, "sie", 2))              # ST enable
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))           # SIE
+    p.label("loop").emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BEQ", 20, 0, "loop")
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("SRLI", 6, 21, 63))
+    p.branch("BNE", 6, 0, "irq")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)           # EBREAK trap: halt
+    p.label("irq")
+    p.li20(6, -1).emit(csrrw(0, 0x14D, 6))              # disarm timer
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(enc_i("ADDI", 23, 23, 1))
+    p.emit(ERET)
+    progs.append(dict(
+        name="timer_interrupt", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3, "regs": {20: 1, 23: 1}}))
+
+    # 6. Vectored traps + software interrupt via sip.
+    p = Prog()
+    p.li20_label(1, "vectors").emit(enc_i("ADDI", 1, 1, 1))  # vectored
+    p.emit(csrrw(0, "stvec", 1))
+    p.li20(2, 2).emit(csrrw(0, "sip", 2))               # SS pending
+    p.emit(csrrw(0, "sie", 2))                          # SS enable
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))           # SIE
+    p.label("loop").emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BEQ", 20, 0, "loop")
+    p.emit(EBREAK)                                      # cause 3 -> slot 3
+    p.label("vectors")
+    p.emit(NOP)                                         # slot 0
+    p.jal(0, "irq_body")                                # slot 1 (SS)
+    p.emit(NOP)                                         # slot 2
+    p.jal(0, "halt_body")                               # slot 3 (EBREAK)
+    p.label("irq_body")
+    p.emit(csrrw(0, "sip", 0)).emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    p.label("halt_body")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="vectored_software_irq", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3, "regs": {20: 1}}))
+
+
+    # 7. External interrupt pin (TB asserts it from cycle 60).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 512).emit(csrrw(0, "sie", 2))             # SE enable
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))           # SIE
+    p.label("loop").emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BEQ", 20, 0, "loop")
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("SRLI", 6, 21, 63))
+    p.branch("BNE", 6, 0, "irq")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    p.label("irq")
+    p.emit(csrrw(0, "sie", 0))                          # pin stays high
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    progs.append(dict(
+        name="external_interrupt", words=p.build(), input=b"",
+        generics={"EXT_IRQ_CYCLE": 60},
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 1, 21: 3}}))
+
+    # 8. WFI wakes on enabled-but-globally-masked timer, then retires.
+    p = Prog()
+    p.emit(csrrs(2, "time")).emit(enc_i("ADDI", 2, 2, 60))
+    p.emit(csrrw(0, 0x14D, 2))                          # stimecmp
+    p.li20(2, 32).emit(csrrw(0, "sie", 2))              # ST enable, SIE=0
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("ADDI", 22, 0, 42)).emit(EBREAK)       # stvec=0: halt
+    progs.append(dict(
+        name="wfi_wake", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3, "regs": {22: 42}}))
+
+    # 9. Locked PMP region faults S-mode stores; locked cfg write ignored.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(1, 8191).emit(csrrw(0, 0x3B0, 1))            # 64K NAPOT @0
+    p.li20(1, 0x9D).emit(csrrw(0, 0x3A0, 1))            # lock|NAPOT|R|X
+    p.li20(3, 0x1000).emit(enc_s("SD", 22, 3, 0))       # S store: fault 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.li20(1, 0).emit(csrrw(0, 0x3A0, 1))               # unlock: ignored
+    p.emit(enc_s("SD", 22, 3, 0))                       # faults again
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 6, 0, 3)).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="pmp_locked", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 3, 21: 3, 22: 11}}))
+
+    # 10. CSR rules: unknown/RO-write illegal, sarch/hartid zero,
+    #     fcsr storage, CFREEZE freezes cycle counter.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.emit(enc_i("CSRRW", 5, 5, 0x777))                 # unknown: illegal
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(csrrw(5, "cycle", 5))                        # RO write: illegal
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    p.emit(csrrs(7, 0xF15)).emit(csrrs(8, "hartid"))    # both zero
+    p.li20(9, 0x155).emit(csrrw(0, "fcsr", 9))
+    p.emit(csrrs(10, "fcsr"))                           # 0x155 & 0x1FF
+    p.emit(csrrs(11, "cycle"))
+    p.li20(2, 512).emit(csrrw(0, "sstatus", 2))         # CFREEZE
+    p.emit(csrrs(12, "cycle")).emit(csrrs(13, "cycle"))
+    p.emit(enc_alu_r("SUB", 14, 13, 12))                # frozen: 0
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 6, 0, 3)).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="csr_rules", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {7: 0, 8: 0, 10: 0x155, 14: 0,
+                           20: 3, 21: 3, 22: 11}}))
+
+    # 11. Misaligned fetch via JALR (cause 0, sepc = target), handler
+    #     redirects sepc to a resume label; divide corners.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 1).emit(enc_i("SLLI", 2, 2, 63))          # INT64_MIN
+    p.li20(3, -1)
+    p.emit(enc_alu_r("DIV", 4, 2, 3))                   # INT_MIN / -1
+    p.emit(enc_alu_r("REM", 5, 2, 3))                   # 0
+    p.emit(enc_alu_r("DIV", 16, 2, 0))                   # div0: all ones
+    p.emit(enc_alu_r("REMU", 7, 2, 0))                  # div0: dividend
+    p.emit(enc_alu_r("MULHU", 8, 3, 3))                 # (2^64-1)^2 >> 64
+    p.emit(enc_alu_r("MULHSU", 9, 3, 3))                 # -1 * (2^64-1) >> 64
+    p.emit(enc_alu_r("DIVW", 10, 3, 0))                 # -1
+    p.li20(1, 6).emit(enc_i("JALR", 31, 1, 0))          # fetch @6: fault
+    p.label("resume").emit(enc_i("ADDI", 22, 0, 99)).emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 6, 0, 3)).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(23, "sepc"))                           # faulting pc = 6
+    p.li20_label(6, "resume").emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="misalign_fetch_div", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {4: 1 << 63, 5: 0, 16: MASK64, 7: 1 << 63,
+                           8: MASK64 - 1, 9: MASK64, 10: MASK64,
+                           20: 2, 21: 3, 22: 99, 23: 6}}))
+
+    return progs
+
+
+# --------------------------------------------------------------------------
+# Randomised safe programs, diffed against the golden model
+# --------------------------------------------------------------------------
+
+def random_program(rng, n_instr=200):
+    words = []
+    for r in range(1, 16):
+        words.append(enc_u("LI20", r, rng.randint(-(1 << 19), (1 << 19) - 1)
+                           & 0xFFFFF))
+        if rng.random() < 0.3:
+            words.append(enc_i("SLLI", r, r, rng.randint(0, 63)))
+    words.append(enc_u("LI20", 30, 0x10000))            # scratch base
+    pool = list(range(0, 16)) + [30]
+    alu_names = list(FUNCT_ALU)
+    imm_ops = ["ADDI", "ANDI", "ORI", "XORI", "SLTI", "SLTIU", "ADDIW"]
+    shift_ops = ["SLLI", "SRLI", "SRAI", "SLLIW", "SRLIW", "SRAIW"]
+    loads = [("LB", 1), ("LBU", 1), ("LH", 2), ("LHU", 2),
+             ("LW", 4), ("LWU", 4), ("LD", 8)]
+    stores = [("SB", 1), ("SH", 2), ("SW", 4), ("SD", 8)]
+    branches = ["BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU"]
+    for _ in range(n_instr):
+        kind = rng.random()
+        rd = rng.randint(1, 15)
+        if kind < 0.40:
+            name = rng.choice(alu_names)
+            rs2 = 0 if name in UNARY_ALU else rng.choice(pool)
+            words.append(enc_alu_r(name, rd, rng.choice(pool), rs2))
+        elif kind < 0.58:
+            words.append(enc_i(rng.choice(imm_ops), rd, rng.choice(pool),
+                               rng.randint(-16384, 16383)))
+        elif kind < 0.65:
+            words.append(enc_i(rng.choice(shift_ops), rd, rng.choice(pool),
+                               rng.randint(0, 63)))
+        elif kind < 0.70:
+            words.append(enc_u(rng.choice(["LUI", "AUIPC", "LI20"]), rd,
+                               rng.randint(0, 0xFFFFF)))
+        elif kind < 0.82:
+            op, size = rng.choice(loads)
+            off = rng.randrange(0, 4096 // size) * size
+            words.append(enc_i(op, rd, 30, off))
+        elif kind < 0.94:
+            op, size = rng.choice(stores)
+            off = rng.randrange(0, 4096 // size) * size
+            words.append(enc_s(op, rng.randint(1, 15), 30, off))
+        elif kind < 0.97:
+            words.append(enc_b(rng.choice(branches), rng.randint(0, 15),
+                               rng.randint(0, 15), rng.choice([8, 12, 16])))
+        else:
+            words.append(enc_j(31, rng.choice([8, 12, 16])))
+    words += [NOP] * 8 + [EBREAK]
+    return words
+
+
+def run_self_test(n_random=24, n_instr=200):
+    ghdl = Ghdl()
+    failures = 0
+
+    tests_dir = ROOT / "rtl" / "tests"
+    tests_dir.mkdir(exist_ok=True)
+    directed = directed_programs()
+    for prog in directed:
+        (tests_dir / f"{prog['name']}.hex").write_text(
+            "".join(f"{w:08x}\n" for w in prog["words"]))
+        (tests_dir / f"{prog['name']}.input.hex").write_text(
+            "".join(f"{b:02x}\n" for b in prog["input"]))
+        (tests_dir / f"{prog['name']}.expected.json").write_text(
+            json.dumps(prog["expected"], indent=2) + "\n")
+        result = ghdl.run(prog["words"], prog["input"],
+                          generics=prog.get("generics"))
+        errors = check_expected(result, prog["expected"])
+        if errors:
+            failures += 1
+            print(f"FAIL directed {prog['name']}: " + "; ".join(errors))
+        else:
+            print(f"PASS directed {prog['name']} "
+                  f"({len(prog['words'])} words, uart={result['uart']!r})")
+
+    total_instr = 0
+    for seed in range(1, n_random + 1):
+        rng = random.Random(0xF64_0000 + seed)
+        words = random_program(rng, n_instr)
+        total_instr += n_instr
+        cpu = F64(mem_size=262144)
+        cpu.load_program(words)
+        outcome = cpu.run(max_steps=100000)
+        result = ghdl.run(words, b"", max_cycles=50000)
+        errors = []
+        if outcome != "ebreak":
+            errors.append(f"golden outcome {outcome}")
+        if result["halted"] != 1:
+            errors.append(f"rtl halted={result['halted']} "
+                          f"pc={result['pc']:#x} cause={result['cause']:#x}")
+        for r in range(32):
+            if result["regs"][r] != cpu.regs[r]:
+                errors.append(f"r{r}: rtl {result['regs'][r]:#018x} "
+                              f"golden {cpu.regs[r]:#018x}")
+        if errors:
+            failures += 1
+            print(f"FAIL random seed={seed}: " + "; ".join(errors[:8]))
+    print(f"randomised: {n_random} programs x {n_instr} instructions "
+          f"({total_instr} generated instructions), "
+          f"{'all registers match golden model' if failures == 0 else 'FAILURES above'}")
+
+    if failures:
+        print(f"SELF-TEST FAIL ({failures} failing programs)")
+        return 1
+    print(f"SELF-TEST PASS ({len(directed)} directed + {n_random} randomised)")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--random", type=int, default=24,
+                    help="randomised programs in self-test (default 24)")
+    ap.add_argument("--hex", help="program .hex file (8 hex digits/line)")
+    ap.add_argument("--input-hex", default="",
+                    help="UART RX input as hex string, e.g. 5a0a")
+    ap.add_argument("--input-file",
+                    help="UART RX input file (2 hex digits/line)")
+    ap.add_argument("--expected", help="expected-state JSON file")
+    ap.add_argument("--max-cycles", type=int, default=100000)
+    ap.add_argument("--ext-irq-cycle", type=int, default=-1,
+                    help="assert irq_external from this cycle (TB hook)")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test(n_random=args.random)
+    if not args.hex:
+        ap.error("give --hex or --self-test")
+
+    words = [int(line.strip(), 16)
+             for line in Path(args.hex).read_text().splitlines()
+             if line.strip()]
+    if args.input_file:
+        input_bytes = bytes(
+            int(line.strip(), 16)
+            for line in Path(args.input_file).read_text().splitlines()
+            if line.strip())
+    else:
+        input_bytes = bytes.fromhex(args.input_hex)
+    generics = ({"EXT_IRQ_CYCLE": args.ext_irq_cycle}
+                if args.ext_irq_cycle >= 0 else None)
+    result = Ghdl().run(words, input_bytes, max_cycles=args.max_cycles,
+                        generics=generics)
+    print(f"halted={result['halted']} pc={result['pc']:#x} "
+          f"cause={result['cause']:#x} uart={result['uart']!r}")
+    for r in range(32):
+        print(f"R{r} {result['regs'][r]:016x}")
+    if args.expected:
+        expected = json.loads(Path(args.expected).read_text())
+        errors = check_expected(result, expected)
+        if errors:
+            print("FAIL: " + "; ".join(errors))
+            return 1
+        print("PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""f00/64 ("f64") golden ISA model -- executable specification, core subset.
+"""f00/64 ("f64") golden ISA model -- executable specification, Stage 1.
 
 This is the reference the VHDL will be diffed against (commit trace:
-PC, rd, value).  It implements the integer core defined in ../F64-ISA.md:
+PC, rd, value).  It implements the Stage 1 subset defined in
+../docs/F64-ISA.md and ../docs/DECISIONS.md:
 
   IMPLEMENTED   ALU register/immediate (incl. mul/div, rotates, clz/ctz/
-                popcnt, min/max, byte-reverse, 32-bit "W" ops), LUI/AUIPC/
-                LI20, loads/stores (byte..doubleword, sign/zero extend),
-                conditional branches, JAL/JALR, ECALL/EBREAK traps,
-                CSR read/write over a small stub CSR file, precise traps
-                for illegal instruction / misaligned access / access fault.
-  STUBBED       FP scalar, 128-bit SIMD, atomics, crypto extension,
-                privilege-mode switching, MMU/TLB, interrupts: these are
-                *specified* in F64-ISA.md but raise IllegalInstruction
-                here.  Every stub is marked STUB below.  Do not read stub
+                popcnt, min/max, byte-reverse, 32-bit "W" ops), three-source
+                ADDC/SUBB/MADD, LUI/AUIPC/LI20, loads/stores (byte..
+                doubleword, sign/zero extend), conditional branches,
+                JAL/JALR, ECALL/EBREAK/ERET, S/U modes, opt-in trap and
+                interrupt dispatch to stvec, PMP (8 regions, TOR/NAPOT),
+                timer/software/external interrupts, CSR file (incl.
+                stimecmp, pmpcfg0/pmpaddr0-7, sarch=0), UART MMIO at
+                0x10000000, precise traps for illegal instruction /
+                misaligned access / access fault / PMP fault.
+  STUBBED       FP scalar, 128-bit SIMD, atomics, crypto extension and
+                paging/MMU/TLB: *specified* in F64-ISA.md (Stage 4+/later)
+                but raise IllegalInstruction here.  Do not read stub
                 behaviour as architectural intent beyond "traps for now".
+
+Trap dispatch is opt-in: F64(dispatch_traps=True) vectors traps and
+interrupts to stvec; the default (False) preserves the original
+self-test behaviour of raising Trap to the caller.
 
 Encoding (fixed 32-bit parcels, little-endian, 4-byte aligned):
 
@@ -45,7 +53,7 @@ OP = {
     "SLTI": 0x05, "SLTIU": 0x06, "SLLI": 0x07, "SRLI": 0x08, "SRAI": 0x09,
     "LUI": 0x0A, "AUIPC": 0x0B, "LI20": 0x0C,
     "ADDIW": 0x0D, "SLLIW": 0x0E, "SRLIW": 0x0F, "SRAIW": 0x10,
-    "ALU_R3": 0x11,  # three-source ALU (ADDC/SUBB/MADD) -- STUB in model
+    "ALU_R3": 0x11,  # three-source ALU (ADDC/SUBB/MADD)
     # 0x12..0x17 reserved (ALU extension space)
     "LB": 0x18, "LH": 0x19, "LW": 0x1A, "LD": 0x1B,
     "LBU": 0x1C, "LHU": 0x1D, "LWU": 0x1E, "PREFETCH": 0x1F,
@@ -89,6 +97,28 @@ FUNCT_ALU = {
 }
 UNARY_ALU = {"CLZ", "CTZ", "POPCNT", "REV8", "SEXT_B", "SEXT_H", "SEXT_W"}
 
+# ALU_R3 funct[4:0] (R3 format: rs3 in bits [9:5])
+FUNCT_R3 = {"ADDC": 0, "SUBB": 1, "MADD": 2}
+
+# Stage 1 boot / MMIO map (docs/DECISIONS.md #10): reset PC 0, RAM at 0,
+# UART data (TX write / RX read) and status.  Board/DDR map is deferred.
+UART_BASE = 0x10000000
+UART_DATA = 0x10000000    # store: TX byte (low byte); load: RX byte, consumed
+UART_STATUS = 0x10000008  # load: bit0 RX-ready, bit1 TX-ready (always 1)
+
+# sstatus bits.  NOTE Stage 1 SPP encoding: SPP=1 means the previous mode
+# was U, SPP=0 means S (the opposite polarity to RISC-V; see DECISIONS.md).
+SSTATUS = {"SIE": 1 << 0, "SPIE": 1 << 1, "SPP": 1 << 2, "SUM": 1 << 3,
+           "MXR": 1 << 4, "FS": 0b11 << 5, "VS": 0b11 << 7,
+           "CFREEZE": 1 << 9}
+SSTATUS_MASK = 0x3FF      # bits [9:0] all writable in Stage 1
+
+# Interrupt bits in sie/sip: SS=1, ST=5, SE=9.
+IRQ = {"SS": 1, "ST": 5, "SE": 9}
+IRQ_MASK = (1 << 1) | (1 << 5) | (1 << 9)
+_IRQ_ALIASES = {"SS": 1, "SOFTWARE": 1, "ST": 5, "TIMER": 5,
+                "SE": 9, "EXTERNAL": 9}
+
 # SYSTEM imm15 sub-functions
 SYS_FUNCT = {
     "ECALL": 0, "EBREAK": 1, "WFI": 2, "ERET": 3,
@@ -96,7 +126,7 @@ SYS_FUNCT = {
 }
 
 # Trap causes (F64-ISA.md section 9).  Interrupt causes have the top bit set
-# in scause; the model never raises interrupts (STUB).
+# in scause.
 CAUSE = {
     "MISALIGNED_FETCH": 0, "FETCH_ACCESS": 1, "ILLEGAL": 2,
     "BREAKPOINT": 3, "MISALIGNED_LOAD": 4, "LOAD_ACCESS": 5,
@@ -112,12 +142,19 @@ CSR = {
     "fcsr": 0x003,
     "sstatus": 0x100, "sie": 0x104, "stvec": 0x105,
     "sscratch": 0x140, "sepc": 0x141, "scause": 0x142,
-    "stval": 0x143, "sip": 0x144, "ptbr": 0x180,
+    "stval": 0x143, "sip": 0x144, "stimecmp": 0x14D, "ptbr": 0x180,
+    "pmpcfg0": 0x3A0,
+    **{f"pmpaddr{i}": 0x3B0 + i for i in range(8)},
     "cycle": 0xC00, "time": 0xC01, "instret": 0xC02,
     "hartid": 0xF14,
+    # Feature discovery: Stage 1 has no FP/SIMD/atomics/crypto and VLEN=0,
+    # so the read-only value is 0.
+    "sarch": 0xF15,
 }
 CSR_BY_NUM = {v: k for k, v in CSR.items()}
-CSR_READ_ONLY = {"cycle", "time", "instret", "hartid"}
+CSR_READ_ONLY = {"cycle", "time", "instret", "hartid", "sarch"}
+# CSRs readable/writable from U mode; every other CSR traps illegal in U.
+CSR_U_ACCESSIBLE = {"fcsr", "cycle", "time", "instret", "hartid", "sarch"}
 
 
 def _sext(value, bits):
@@ -144,6 +181,11 @@ def enc_r(op_name, rd, rs1, rs2, funct):
 
 def enc_alu_r(mnemonic, rd, rs1, rs2=0):
     return enc_r("ALU_R", rd, rs1, rs2, FUNCT_ALU[mnemonic])
+
+
+def enc_r3(mnemonic, rd, rs1, rs2, rs3):
+    return ((OP["ALU_R3"] << 25) | (rd << 20) | (rs1 << 15)
+            | (rs2 << 10) | (rs3 << 5) | FUNCT_R3[mnemonic])
 
 
 def enc_i(op_name, rd, rs1, imm15):
@@ -180,9 +222,10 @@ NOP = enc_i("ADDI", 0, 0, 0)
 
 
 class Trap(Exception):
-    """Precise trap.  In hardware: sepc/scause/stval set, PC <- stvec.
-    In this model the trap propagates to the caller (STUB: no handler
-    dispatch, no privilege switch -- see F64-ISA.md section 9)."""
+    """Precise trap.  With dispatch_traps=True the model sets
+    sepc/scause/stval and vectors to stvec (F64-ISA.md section 9);
+    otherwise the trap propagates to the caller, as in the original
+    self-tests."""
 
     def __init__(self, cause, epc, tval=0):
         super().__init__(f"trap cause={cause} epc={epc:#x} tval={tval:#x}")
@@ -192,17 +235,100 @@ class Trap(Exception):
 
 
 class F64:
-    """Golden model.  Flat physical memory, supervisor mode, no MMU (STUB)."""
+    """Golden model, Stage 1.  Flat RAM at 0 plus UART MMIO; S/U modes,
+    PMP, opt-in trap/interrupt dispatch.  No paging (later stage)."""
 
-    def __init__(self, mem_size=16 * 1024 * 1024, pc=0):
+    def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
+                 dispatch_traps=False, uart_in=b""):
         self.mem = bytearray(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
         self.pc = pc
-        self.mode = "S"               # STUB: no U-mode execution yet
+        self.mode = "S"               # reset enters S, PC 0 (DECISIONS #10)
+        self.dispatch_traps = dispatch_traps
         self.csrs = {name: 0 for name in CSR}
+        # Reset stimecmp to "never" so no spurious timer interrupt fires
+        # before software arms it (time starts at 0).
+        self.csrs["stimecmp"] = MASK64
         self.instret = 0
         self.trace = []               # (pc, rd, value) commit trace
+        # UART: transmitted bytes are captured; received bytes are a queue.
+        # uart_in may be assigned bytes/list/bytearray at any time; loads
+        # consume from the front.
+        self.uart_out = bytearray()
+        self.uart_in = bytearray(uart_in)
+        # Externally injected pending interrupts: a set of names
+        # ("SS"/"software", "ST"/"timer", "SE"/"external") and/or bit
+        # numbers (1/5/9).  The timer also pends when time >= stimecmp.
+        self.pending_interrupts = set()
+
+    # -- UART --------------------------------------------------------------
+    def _uart_rx_ready(self):
+        return len(self.uart_in) > 0
+
+    def _uart_rx_pop(self):
+        if isinstance(self.uart_in, (bytes, bytearray)):
+            if not self.uart_in:
+                return 0
+            byte = self.uart_in[0]
+            self.uart_in = bytearray(self.uart_in[1:])
+            return byte
+        # list (or other sequence) queue
+        if not self.uart_in:
+            return 0
+        return self.uart_in.pop(0) & 0xFF
+
+    def _uart_status(self):
+        return (1 if self._uart_rx_ready() else 0) | (1 << 1)  # TX-ready=1
+
+    # -- PMP ---------------------------------------------------------------
+    def _pmp_region(self, addr):
+        """Index of the first region matching addr, or None."""
+        cfg = self.csrs["pmpcfg0"]
+        for i in range(8):
+            byte = (cfg >> (8 * i)) & 0xFF
+            mode = (byte >> 3) & 0x3
+            if mode == 0:
+                continue                    # OFF
+            pmpaddr = self.csrs[f"pmpaddr{i}"]
+            if mode == 1:                   # TOR
+                lo = (self.csrs[f"pmpaddr{i - 1}"] << 2) if i else 0
+                hi = pmpaddr << 2
+                if lo <= addr < hi:
+                    return i
+            elif mode == 3:                 # NAPOT (standard encoding)
+                trailing = 0
+                a = pmpaddr
+                while a & 1:
+                    trailing += 1
+                    a >>= 1
+                size = 1 << (trailing + 3)
+                base = (pmpaddr >> (trailing + 1)) << (trailing + 3)
+                if base <= addr < base + size:
+                    return i
+            # mode 2 is reserved in Stage 1: treated as no match.
+        return None
+
+    def _pmp_check(self, addr, size, kind, epc):
+        """First matching region decides.  U mode is always checked;
+        in S mode an unlocked matching region allows the access and
+        only a locked region can deny it.  No match: U faults, S is ok.
+        Every byte of the access is checked (boundaries included)."""
+        perm_bit = {"fetch": 2, "load": 0, "store": 1}[kind]  # X, R, W
+        cause = {"fetch": CAUSE["FETCH_ACCESS"],
+                 "load": CAUSE["LOAD_ACCESS"],
+                 "store": CAUSE["STORE_ACCESS"]}[kind]
+        for a in range(addr, addr + size):
+            i = self._pmp_region(a)
+            if i is None:
+                if self.mode == "U":
+                    raise Trap(cause, epc, addr)
+                continue
+            byte = (self.csrs["pmpcfg0"] >> (8 * i)) & 0xFF
+            if self.mode == "S" and not (byte & 0x80):
+                continue                    # unlocked: S always allowed
+            if not (byte >> perm_bit) & 1:
+                raise Trap(cause, epc, addr)
 
     # -- memory ------------------------------------------------------------
     def load_program(self, words, base=0):
@@ -216,7 +342,14 @@ class F64:
                      "store": CAUSE["MISALIGNED_STORE"],
                      "fetch": CAUSE["MISALIGNED_FETCH"]}[kind]
             raise Trap(cause, epc, addr)
+        self._pmp_check(addr, size, kind, epc)
+        if kind in ("load", "store") and addr in (UART_DATA, UART_STATUS):
+            if kind == "store" and addr == UART_STATUS:
+                raise Trap(CAUSE["STORE_ACCESS"], epc, addr)  # read-only
+            return
         if addr < 0 or addr + size > self.mem_size:
+            # Includes every other MMIO address (only the two UART
+            # registers exist in Stage 1) and fetch from MMIO.
             cause = {"load": CAUSE["LOAD_ACCESS"],
                      "store": CAUSE["STORE_ACCESS"],
                      "fetch": CAUSE["FETCH_ACCESS"]}[kind]
@@ -224,10 +357,17 @@ class F64:
 
     def read_mem(self, addr, size, epc=0):
         self._check(addr, size, "load", epc)
+        if addr == UART_DATA:
+            return self._uart_rx_pop()      # 0 if none; consumes if present
+        if addr == UART_STATUS:
+            return self._uart_status()
         return int.from_bytes(self.mem[addr:addr + size], "little")
 
     def write_mem(self, addr, size, value, epc=0):
         self._check(addr, size, "store", epc)
+        if addr == UART_DATA:
+            self.uart_out.append(value & 0xFF)
+            return
         self.mem[addr:addr + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
 
     def _wr(self, rd, value, pc):
@@ -236,10 +376,71 @@ class F64:
             self.regs[rd] = value
         self.trace.append((pc, rd, value if rd else 0))
 
+    # -- interrupts ----------------------------------------------------------
+    def _hw_pending_bits(self):
+        bits = 0
+        for item in self.pending_interrupts:
+            if isinstance(item, int):
+                if item in IRQ.values():
+                    bits |= 1 << item
+            else:
+                n = _IRQ_ALIASES.get(str(item).upper())
+                if n is not None:
+                    bits |= 1 << n
+        if self.csrs["time"] >= self.csrs["stimecmp"]:
+            bits |= 1 << IRQ["ST"]
+        return bits
+
+    def _sip_read(self):
+        # Stored sip holds only the software-writable SS bit; hardware
+        # pending (timer/external/injected) is ORed in on read.
+        return (self.csrs["sip"] & (1 << IRQ["SS"])) | self._hw_pending_bits()
+
+    def _take_interrupt(self):
+        """At an instruction boundary: dispatch a pending enabled
+        interrupt if dispatch is on and sstatus.SIE is set.
+        Priority SE > ST > SS.  Returns True if one was taken."""
+        if not self.dispatch_traps:
+            return False
+        if not (self.csrs["sstatus"] & SSTATUS["SIE"]):
+            return False
+        pending = self.csrs["sie"] & self._sip_read() & IRQ_MASK
+        if not pending or self.csrs["stvec"] == 0:
+            return False
+        for name in ("SE", "ST", "SS"):
+            if pending & (1 << IRQ[name]):
+                cause = (1 << 63) | IRQ[name]
+                self._dispatch(cause, self.pc, 0, IRQ[name])
+                return True
+        return False
+
+    def _dispatch(self, cause, epc, tval, vector_index):
+        stvec = self.csrs["stvec"]
+        self.csrs["sepc"] = epc & MASK64
+        self.csrs["scause"] = cause & MASK64
+        self.csrs["stval"] = tval & MASK64
+        status = self.csrs["sstatus"]
+        # SPP=1 iff previous mode was U (Stage 1 encoding, see above);
+        # SPIE <- SIE; SIE <- 0; mode <- S.
+        status &= ~(SSTATUS["SPP"] | SSTATUS["SPIE"] | SSTATUS["SIE"])
+        if self.mode == "U":
+            status |= SSTATUS["SPP"]
+        if self.csrs["sstatus"] & SSTATUS["SIE"]:
+            status |= SSTATUS["SPIE"]
+        self.csrs["sstatus"] = status & SSTATUS_MASK
+        self.mode = "S"
+        base = stvec & ~0x3
+        if (stvec & 0x3) == 1:              # vectored
+            self.pc = (base + 4 * vector_index) & MASK64
+        else:                               # direct
+            self.pc = base
+
     # -- execution ---------------------------------------------------------
     def run(self, max_steps=1_000_000):
-        """Run until EBREAK (returns 'ebreak'), ECALL trap propagates,
-        or max_steps exhausted (returns 'step-limit')."""
+        """Run until EBREAK (returns 'ebreak'; with dispatch_traps and a
+        non-zero stvec, EBREAK vectors to the handler instead), another
+        trap propagates (dispatch off, or stvec == 0), or max_steps is
+        exhausted (returns 'step-limit')."""
         for _ in range(max_steps):
             try:
                 self.step()
@@ -250,6 +451,17 @@ class F64:
         return "step-limit"
 
     def step(self):
+        if self._take_interrupt():
+            return
+        try:
+            self._step_inner()
+        except Trap as t:
+            if self.dispatch_traps and self.csrs["stvec"] != 0:
+                self._dispatch(t.cause, t.epc, t.tval, t.cause)
+                return
+            raise
+
+    def _step_inner(self):
         pc = self.pc
         self._check(pc, 4, "fetch", pc)
         word = int.from_bytes(self.mem[pc:pc + 4], "little")
@@ -268,6 +480,19 @@ class F64:
 
         if op == OP["ALU_R"]:
             self._wr(rd, self._alu_r(funct, a, b, rs2, pc, word), pc)
+        elif op == OP["ALU_R3"]:
+            rs3 = (word >> 5) & 0x1F
+            c = self.regs[rs3]
+            funct5 = word & 0x1F
+            if funct5 == FUNCT_R3["ADDC"]:
+                r = a + b + (c & 1)
+            elif funct5 == FUNCT_R3["SUBB"]:
+                r = a - b - (c & 1)
+            elif funct5 == FUNCT_R3["MADD"]:
+                r = a * b + c
+            else:
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            self._wr(rd, r, pc)
         elif op in (OP["ADDI"], OP["ANDI"], OP["ORI"], OP["XORI"],
                     OP["SLTI"], OP["SLTIU"], OP["ADDIW"]):
             imm = imm15 & MASK64
@@ -319,7 +544,7 @@ class F64:
                 raw = _sext(raw, 8 * size)
             self._wr(rd, raw, pc)
         elif op == OP["PREFETCH"]:
-            pass  # hint only; rd field carries prefetch type, no state change
+            pass  # hint only; rd field carries prefetch type, never traps
         elif op in (OP["SB"], OP["SH"], OP["SW"], OP["SD"]):
             size = {OP["SB"]: 1, OP["SH"]: 2, OP["SW"]: 4, OP["SD"]: 8}[op]
             self.write_mem((a + imm15) & MASK64, size, self.regs[rd], pc)
@@ -342,57 +567,109 @@ class F64:
             self._wr(rd, pc + 4, pc)
             npc = target
         elif op == OP["SYSTEM"]:
-            self._system(word & 0x7FFF, rd, rs1, pc)
-            # WFI/FENCE fall through as NOPs in the model (see _system)
+            npc = self._system(word & 0x7FFF, rd, rs1, pc, word)
         elif op in (OP["CSRRW"], OP["CSRRS"], OP["CSRRC"],
                     OP["CSRRWI"], OP["CSRRSI"], OP["CSRRCI"]):
-            self._csr(op, rd, rs1, word & 0x7FFF, pc)
+            self._csr(op, rd, rs1, word & 0x7FFF, pc, word)
         elif op == OP["CACHE"]:
-            pass  # STUB: cache maintenance is a no-op in a flat-memory model
+            pass  # cache maintenance is a no-op in a flat-memory model
         else:
-            # STUB: FP_R/FP_R3/FP_MV/FLW/FLD/FSW/FSD, VLD/VST/V_R/V_BCAST/
-            # V_I, LR/SC/AMO, XCRYPTO and all reserved opcodes trap here
-            # until their stages land.  Specified in F64-ISA.md.
+            # STUB: FP_R/FP_R3/FP_MV/FLW/FLD/FSW/FSD, VLD/VST/V_R/V_R2/
+            # V_BCAST/V_I, LR/SC/AMO, XCRYPTO and all reserved opcodes
+            # trap illegal until their stages land (F64-ISA.md).
             raise Trap(CAUSE["ILLEGAL"], pc, word)
 
         self.pc = npc & MASK64
         self.instret += 1
         self.csrs["instret"] = self.instret
-        self.csrs["cycle"] = self.instret  # model: 1 cycle/instr, not timing
+        # Model timing: 1 cycle/instruction.  sstatus.CFREEZE (sampled at
+        # commit) freezes cycle/time for deterministic runs; instret
+        # still counts retired instructions.
+        if not (self.csrs["sstatus"] & SSTATUS["CFREEZE"]):
+            self.csrs["cycle"] = (self.csrs["cycle"] + 1) & MASK64
+            self.csrs["time"] = (self.csrs["time"] + 1) & MASK64
 
-    def _system(self, funct15, rd, rs1, pc):
+    def _system(self, funct15, rd, rs1, pc, word):
+        """Returns next PC (ERET redirects; others fall through)."""
         if rd or rs1:
-            raise Trap(CAUSE["ILLEGAL"], pc, funct15)
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
         if funct15 == SYS_FUNCT["ECALL"]:
             cause = CAUSE["ECALL_S"] if self.mode == "S" else CAUSE["ECALL_U"]
             raise Trap(cause, pc)
         if funct15 == SYS_FUNCT["EBREAK"]:
             raise Trap(CAUSE["BREAKPOINT"], pc)
-        if funct15 in (SYS_FUNCT["WFI"], SYS_FUNCT["FENCE"],
-                       SYS_FUNCT["FENCE_I"], SYS_FUNCT["SFENCE_VMA"]):
-            return  # no architectural state change visible to the model
-        # ERET and anything else: STUB (no privilege switch implemented)
-        raise Trap(CAUSE["ILLEGAL"], pc, funct15)
+        if funct15 == SYS_FUNCT["ERET"]:
+            if self.mode == "U":
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            status = self.csrs["sstatus"]
+            # SPP=1 -> return to U, SPP=0 -> S; SIE <- SPIE; SPIE <- 1.
+            self.mode = "U" if status & SSTATUS["SPP"] else "S"
+            status &= ~SSTATUS["SIE"]
+            if status & SSTATUS["SPIE"]:
+                status |= SSTATUS["SIE"]
+            status |= SSTATUS["SPIE"]
+            self.csrs["sstatus"] = status & SSTATUS_MASK
+            return self.csrs["sepc"] & MASK64
+        if funct15 == SYS_FUNCT["WFI"]:
+            if self.mode == "U":
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            return pc + 4  # model: no idle state; interrupt checks at step()
+        if funct15 in (SYS_FUNCT["FENCE"], SYS_FUNCT["FENCE_I"],
+                       SYS_FUNCT["SFENCE_VMA"]):
+            return pc + 4  # no architectural state change in the model
+        raise Trap(CAUSE["ILLEGAL"], pc, word)
 
-    def _csr(self, op, rd, rs1, csr_num, pc):
+    def _csr_read(self, name):
+        if name == "sip":
+            return self._sip_read()
+        return self.csrs[name]
+
+    def _csr_write(self, name, value):
+        value &= MASK64
+        if name == "sstatus":
+            value &= SSTATUS_MASK
+        elif name in ("sie", "sip"):
+            # sip: only SS is software-writable; ST/SE are hardware bits.
+            value &= (1 << IRQ["SS"]) if name == "sip" else IRQ_MASK
+        elif name == "fcsr":
+            value &= 0x1FF      # flags[4:0], rounding[7:5], FTZ[8]
+        elif name == "sepc":
+            value &= ~0x3
+        elif name == "pmpcfg0":
+            old = self.csrs["pmpcfg0"]
+            out = old
+            for i in range(8):
+                if (old >> (8 * i)) & 0x80:
+                    continue    # locked region: cfg byte write ignored
+                byte = (value >> (8 * i)) & 0x9F  # R/W/X, mode[4:3], lock
+                out = (out & ~(0xFF << (8 * i))) | (byte << (8 * i))
+            value = out
+        elif name.startswith("pmpaddr"):
+            i = int(name[-1])
+            if (self.csrs["pmpcfg0"] >> (8 * i)) & 0x80:
+                return          # locked region: addr write ignored
+        self.csrs[name] = value
+
+    def _csr(self, op, rd, rs1, csr_num, pc, word):
         name = CSR_BY_NUM.get(csr_num)
         if name is None:
-            raise Trap(CAUSE["ILLEGAL"], pc, csr_num)
-        # STUB: privilege check is nominal -- model always runs in S mode.
-        # In hardware, s* CSRs trap from U mode; fcsr/counters are U-readable.
-        old = self.csrs[name]
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        if self.mode == "U" and name not in CSR_U_ACCESSIBLE:
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        old = self._csr_read(name)
         src = rs1 if op >= OP["CSRRWI"] else self.regs[rs1]  # imm5 forms
         writes = not (op in (OP["CSRRS"], OP["CSRRC"],
                              OP["CSRRSI"], OP["CSRRCI"]) and rs1 == 0)
         if writes:
             if name in CSR_READ_ONLY:
-                raise Trap(CAUSE["ILLEGAL"], pc, csr_num)
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
             if op in (OP["CSRRW"], OP["CSRRWI"]):
-                self.csrs[name] = src & MASK64
+                new = src
             elif op in (OP["CSRRS"], OP["CSRRSI"]):
-                self.csrs[name] = (old | src) & MASK64
+                new = old | src
             else:
-                self.csrs[name] = (old & ~src) & MASK64
+                new = old & ~src
+            self._csr_write(name, new)
         self._wr(rd, old, pc)
 
     def _alu_r(self, funct, a, b, rs2_field, pc, word):
@@ -722,6 +999,229 @@ def self_test():
     ])
     check(cpu.regs[1] == 42, "hint/fence instructions are NOPs in model")
     check(NOP == 0x02000000, "NOP encoding")
+
+    # ---- Stage 1: R3, UART, dispatch/ERET, PMP, interrupts, new CSRs ----
+    cpu = _run_words([
+        enc_u("LI20", 1, 100), enc_u("LI20", 2, 23), enc_u("LI20", 3, 1),
+        enc_r3("ADDC", 4, 1, 2, 3),          # 100+23+1
+        enc_r3("SUBB", 5, 1, 2, 3),          # 100-23-1
+        enc_r3("MADD", 6, 1, 2, 3),          # 100*23+1
+        enc_u("LI20", 3, 2),                 # carry/borrow use bit0 only
+        enc_r3("ADDC", 7, 1, 2, 3),
+    ])
+    check(cpu.regs[4] == 124, "ADDC")
+    check(cpu.regs[5] == 76, "SUBB")
+    check(cpu.regs[6] == 2301, "MADD")
+    check(cpu.regs[7] == 123, "ADDC uses rs3[0] only")
+    expect_trap([(OP["ALU_R3"] << 25) | 3], CAUSE["ILLEGAL"],
+                "ALU_R3 reserved funct illegal")
+
+    # UART: TX capture, RX consume/empty, status bits, other MMIO faults
+    cpu = F64(mem_size=1 << 20, uart_in=b"Hi")
+    cpu.load_program([
+        enc_u("LI20", 1, 0),                  # build UART base below
+        enc_i("ADDI", 1, 0, 1), enc_i("SLLI", 1, 1, 28),   # 0x10000000
+        enc_i("LBU", 2, 1, 8),                # status: RX ready + TX ready
+        enc_i("LBU", 3, 1, 0),                # 'H', consumed
+        enc_i("LBU", 4, 1, 0),                # 'i', consumed
+        enc_i("LBU", 5, 1, 8),                # status: TX ready only
+        enc_i("LBU", 6, 1, 0),                # empty RX reads 0
+        enc_i("ADDI", 7, 0, 0x41), enc_s("SB", 7, 1, 0),
+        enc_i("ADDI", 7, 0, 0x142), enc_s("SW", 7, 1, 0),  # low byte 'B'
+        enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"]),
+    ])
+    check(cpu.run() == "ebreak", "UART program runs")
+    check(cpu.regs[2] == 0b11 and cpu.regs[5] == 0b10, "UART status bits")
+    check(cpu.regs[3] == 0x48 and cpu.regs[4] == 0x69, "UART RX consume")
+    check(cpu.regs[6] == 0, "UART RX empty reads 0")
+    check(bytes(cpu.uart_out) == b"AB", "UART TX capture, low byte stored")
+    cpu.uart_in = [0x5A]                      # list queue also accepted
+    check(cpu.read_mem(UART_DATA, 1) == 0x5A, "UART RX from list queue")
+    expect_trap([enc_i("ADDI", 1, 0, 1), enc_i("SLLI", 1, 1, 28),
+                 enc_i("LBU", 2, 1, 4)],
+                CAUSE["LOAD_ACCESS"], "other MMIO load faults")
+    expect_trap([enc_i("ADDI", 1, 0, 1), enc_i("SLLI", 1, 1, 28),
+                 enc_s("SB", 2, 1, 8)],
+                CAUSE["STORE_ACCESS"], "UART status store faults")
+
+    # Trap dispatch + ERET round trip through U mode.  PMP region 0 is a
+    # NAPOT RWX window over 0..16MiB so U-mode fetch/data are allowed.
+    #  0: set pmpaddr0/pmpcfg0, stvec=handler, sepc=user, SPP=1, eret
+    #  user: addi a0,a0,7 ; ecall ; (return here) ebreak
+    #  handler: record scause, sepc += 4, eret
+    handler = 0x100
+    prog = [NOP] * (handler // 4 + 16)
+    prog[0] = enc_u("LI20", 1, 0x1FFFFF)      # NAPOT 16MiB at 0
+    prog[1] = enc_i("CSRRW", 0, 1, CSR["pmpaddr0"])
+    prog[2] = enc_i("ADDI", 1, 0, (3 << 3) | 0b111)   # NAPOT, R|W|X
+    prog[3] = enc_i("CSRRW", 0, 1, CSR["pmpcfg0"])
+    prog[4] = enc_u("LI20", 1, handler)
+    prog[5] = enc_i("CSRRW", 0, 1, CSR["stvec"])
+    prog[6] = enc_u("LI20", 1, 0x80)          # user code at 0x80
+    prog[7] = enc_i("CSRRW", 0, 1, CSR["sepc"])
+    prog[8] = enc_i("ADDI", 1, 0, SSTATUS["SPP"])     # SPP=1 -> U
+    prog[9] = enc_i("CSRRW", 0, 1, CSR["sstatus"])
+    prog[10] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+    prog[0x80 // 4] = enc_i("ADDI", 10, 10, 7)
+    prog[0x80 // 4 + 1] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ECALL"])
+    prog[0x80 // 4 + 2] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    h = handler // 4
+    prog[h] = enc_i("CSRRS", 20, 0, CSR["scause"])
+    prog[h + 1] = enc_i("CSRRS", 21, 0, CSR["sepc"])
+    prog[h + 2] = enc_i("ADDI", 21, 21, 4)
+    prog[h + 3] = enc_i("CSRRW", 0, 21, CSR["sepc"])
+    prog[h + 4] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program(prog)
+    # EBREAK in U with stvec set would dispatch; make the final ebreak
+    # halt by clearing stvec in the handler is complex -- instead run
+    # bounded steps and inspect state after the round trip.
+    for _ in range(40):
+        cpu.step()
+        if cpu.pc == 0x80 + 8 and cpu.mode == "U":
+            break
+    check(cpu.regs[10] == 7, "ERET to U, ECALL dispatched, returned")
+    check(cpu.regs[20] == CAUSE["ECALL_U"], "scause = ECALL from U")
+    check(cpu.mode == "U", "ERET restored U mode (SPP=1)")
+
+    # EBREAK with dispatch on but stvec==0 still halts/raises.
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program([enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])])
+    check(cpu.run() == "ebreak", "EBREAK, dispatch on, stvec=0 halts")
+
+    # Vectored dispatch: illegal at 0 -> handler at base+4*2.
+    prog = [NOP] * 0x40
+    prog[0] = enc_u("LI20", 1, 0x81)          # base 0x80, vectored
+    prog[1] = enc_i("CSRRW", 0, 1, CSR["stvec"])
+    prog[2] = 0                               # illegal word
+    prog[(0x80 + 8) // 4] = enc_i("ADDI", 10, 0, 99)
+    prog[(0x80 + 8) // 4 + 1] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    # EBREAK would dispatch to base+12; point that at a second ebreak
+    # with stvec cleared first.
+    prog[(0x80 + 12) // 4] = enc_i("CSRRW", 0, 0, CSR["stvec"])
+    prog[(0x80 + 12) // 4 + 1] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program(prog)
+    check(cpu.run() == "ebreak" and cpu.regs[10] == 99,
+          "vectored stvec dispatch base+4*cause")
+    check(cpu.csrs["scause"] == CAUSE["ILLEGAL"], "scause from illegal")
+
+    # PMP: U-mode no-match faults; locked region denies S; lock is sticky.
+    cpu = F64(mem_size=1 << 20)
+    cpu.mode = "U"
+    cpu.load_program([NOP])
+    try:
+        cpu.step(); check(False, "U fetch with no PMP match faults")
+    except Trap as t:
+        check(t.cause == CAUSE["FETCH_ACCESS"], "U no-match fetch fault")
+    cpu = F64(mem_size=1 << 20)
+    cpu.load_program([
+        enc_u("LI20", 1, 0x1FFFFF),
+        enc_i("CSRRW", 0, 1, CSR["pmpaddr0"]),
+        # locked NAPOT, R|X but no W: S-mode store must fault
+        enc_i("ADDI", 1, 0, 0x80 | (3 << 3) | 0b101),
+        enc_i("CSRRW", 0, 1, CSR["pmpcfg0"]),
+        enc_i("ADDI", 1, 0, 0),               # try to unlock/clear cfg
+        enc_i("CSRRW", 0, 1, CSR["pmpcfg0"]), # ignored (locked)
+        enc_i("CSRRS", 10, 0, CSR["pmpcfg0"]),
+        enc_u("LI20", 2, 0x2000),
+        enc_s("SD", 0, 2, 0),                 # denied by locked region
+    ])
+    try:
+        cpu.run(max_steps=100); check(False, "locked PMP denies S store")
+    except Trap as t:
+        check(t.cause == CAUSE["STORE_ACCESS"], "locked PMP store fault")
+    check(cpu.regs[10] & 0xFF == (0x80 | (3 << 3) | 0b101),
+          "locked pmpcfg write ignored")
+    # TOR region: [0, 0x2000) RWX for U; store at 0x2000 faults (no match).
+    cpu = F64(mem_size=1 << 20)
+    cpu.load_program([
+        enc_u("LI20", 1, 0x2000 >> 2),
+        enc_i("CSRRW", 0, 1, CSR["pmpaddr0"]),
+        enc_i("ADDI", 1, 0, (1 << 3) | 0b111),        # TOR RWX
+        enc_i("CSRRW", 0, 1, CSR["pmpcfg0"]),
+    ])
+    cpu.run(max_steps=4)
+    cpu.mode = "U"; cpu.pc = 0x2000
+    cpu.mem[0x2000:0x2004] = NOP.to_bytes(4, "little")
+    try:
+        cpu.step(); check(False, "TOR boundary fetch faults in U")
+    except Trap as t:
+        check(t.cause == CAUSE["FETCH_ACCESS"], "TOR hi bound exclusive")
+
+    # Interrupts: timer (time>=stimecmp) and priority SE>ST>SS, sip bits.
+    prog = [NOP] * 0x60
+    prog[0] = enc_u("LI20", 1, 0x100)
+    prog[1] = enc_i("CSRRW", 0, 1, CSR["stvec"])
+    prog[2] = enc_i("ADDI", 1, 0, 3)
+    prog[3] = enc_i("CSRRW", 0, 1, CSR["stimecmp"])   # fires soon
+    prog[4] = enc_i("ADDI", 1, 0, 1 << IRQ["ST"])
+    # sie value 32 does not fit ADDI? it does (imm15).
+    prog[5] = enc_i("CSRRW", 0, 1, CSR["sie"])
+    prog[6] = enc_i("ADDI", 1, 0, SSTATUS["SIE"])
+    prog[7] = enc_i("CSRRW", 0, 1, CSR["sstatus"])
+    prog[8] = enc_i("ADDI", 10, 0, 1)         # interrupted before/around here
+    prog[9] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    h = 0x100 // 4
+    prog[h] = enc_i("CSRRS", 20, 0, CSR["scause"])
+    prog[h + 1] = enc_u("LI20", 1, 0x7FFFF)   # push stimecmp far away
+    prog[h + 2] = enc_i("CSRRW", 0, 1, CSR["stimecmp"])
+    prog[h + 3] = enc_i("CSRRW", 0, 0, CSR["stvec"])  # final ebreak halts
+    prog[h + 4] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    check(cpu.csrs["stimecmp"] == MASK64, "stimecmp resets to 2^64-1")
+    cpu.load_program(prog)
+    check(cpu.run(max_steps=200) == "ebreak", "timer interrupt program halts")
+    check(cpu.regs[20] == (1 << 63) | IRQ["ST"], "timer cause (1<<63)|5")
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.pending_interrupts = {"SS", "timer", "external"}
+    check(cpu._sip_read() == IRQ_MASK, "sip ORs hardware pending")
+    cpu.csrs["sie"] = IRQ_MASK
+    cpu.csrs["sstatus"] = SSTATUS["SIE"]
+    cpu.csrs["stvec"] = 0x100
+    cpu.step()
+    check(cpu.csrs["scause"] == (1 << 63) | IRQ["SE"],
+          "interrupt priority SE>ST>SS")
+    check(cpu.csrs["sepc"] == 0, "interrupt sepc = next pc")
+    # sip software write: only SS sticks.
+    cpu = _run_words([
+        enc_u("LI20", 1, IRQ_MASK),
+        enc_i("CSRRW", 0, 1, CSR["sip"]),
+        enc_i("CSRRS", 10, 0, CSR["sip"]),
+    ])
+    check(cpu.regs[10] == (1 << IRQ["SS"]), "sip writable bit is SS only")
+
+    # New CSRs: sarch=0 read-only, U-mode CSR rules, CFREEZE.
+    cpu = _run_words([enc_i("CSRRS", 10, 0, CSR["sarch"]),
+                      enc_i("CSRRS", 11, 0, CSR["hartid"])])
+    check(cpu.regs[10] == 0, "sarch=0 (no FP/SIMD/atomics/crypto, VLEN 0)")
+    check(cpu.regs[11] == 0, "hartid=0")
+    expect_trap([enc_i("CSRRW", 1, 2, CSR["sarch"])],
+                CAUSE["ILLEGAL"], "sarch is read-only")
+    cpu = F64(mem_size=1 << 20)
+    cpu.mode = "U"
+    cpu.load_program([enc_i("CSRRS", 10, 0, CSR["sstatus"])])
+    cpu.mem[0:4] = cpu.mem[0:4]  # (fetch PMP would fault first in U)
+    cpu.csrs["pmpaddr0"] = 0x1FFFFF
+    cpu.csrs["pmpcfg0"] = (3 << 3) | 0b111
+    try:
+        cpu.step(); check(False, "U-mode sstatus access traps")
+    except Trap as t:
+        check(t.cause == CAUSE["ILLEGAL"], "U-mode s* CSR illegal")
+    cpu = _run_words([
+        enc_i("ADDI", 1, 0, SSTATUS["CFREEZE"]),
+        enc_i("CSRRW", 0, 1, CSR["sstatus"]),
+        enc_i("CSRRS", 10, 0, CSR["time"]),
+        NOP, NOP, NOP,
+        enc_i("CSRRS", 11, 0, CSR["time"]),
+        enc_i("CSRRS", 12, 0, CSR["cycle"]),
+        enc_i("CSRRW", 0, 0, CSR["sstatus"]),  # unfreeze
+        NOP, NOP,
+        enc_i("CSRRS", 13, 0, CSR["time"]),
+    ])
+    check(cpu.regs[10] == cpu.regs[11] == cpu.regs[12],
+          "CFREEZE freezes cycle/time")
+    check(cpu.regs[13] > cpu.regs[11], "counters resume after CFREEZE clear")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

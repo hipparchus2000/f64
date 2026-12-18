@@ -1,0 +1,8 @@
+{
+  "halted": 1,
+  "cause": 3,
+  "uart": "Hi\nZ",
+  "regs": {
+    "22": 90
+  }
+}

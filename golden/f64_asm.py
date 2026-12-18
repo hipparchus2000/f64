@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """f00/64 assembler skeleton -- core integer subset, two-pass, labels.
 
-Scope (honest): assembles exactly what f64_model.py executes -- ALU
-register/immediate, LUI/AUIPC/LI20, loads/stores, branches, JAL/JALR,
-ECALL/EBREAK/WFI/FENCE, CSR ops, PREFETCH/CACHE hints -- plus
-pseudo-instructions (nop, mv, li, la, ret, j, call, beqz/bnez, neg, not,
-seqz/snez).  FP/SIMD/atomic/crypto mnemonics are specified in
-../F64-ISA.md but NOT assembled here yet; they raise AsmError rather
-than emitting a guessed encoding.
+Scope (honest): assembles exactly what f64_model.py executes (Stage 1)
+-- ALU register/immediate, three-source addc/subb/madd, LUI/AUIPC/LI20,
+loads/stores, branches, JAL/JALR, ECALL/EBREAK/WFI/ERET/FENCE, CSR ops,
+PREFETCH/CACHE hints -- plus pseudo-instructions (nop, mv, li, la, ret,
+j, call, beqz/bnez, neg, not, seqz/snez, csrr/csrw/csrs/csrc).
+FP/SIMD/atomic/crypto mnemonics are specified in ../docs/F64-ISA.md for
+later stages but NOT assembled here; they raise AsmError rather than
+emitting a guessed encoding.
 
 Syntax:
     label:  add   r3, r1, r2        ; comment ( ; or # )
@@ -25,20 +26,23 @@ Syntax:
             .quad 0x1122334455667788
             .word label
             .byte 0x41, 0x42
+            .ascii "Hi"             ; no terminator
+            .asciz "Hi\n"           ; NUL-terminated
             .align 4
 
 Registers: r0..r31, or ABI names zero ra sp gp tp fp s0..s11 a0..a7
 t0..t6 (see F64-ISA.md section 3 for the ABI).
 """
 
+import ast
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from f64_model import (OP, FUNCT_ALU, UNARY_ALU, SYS_FUNCT, CSR, F64,
-                       enc_r, enc_alu_r, enc_i, enc_s, enc_b, enc_u, enc_j,
-                       NOP)
+from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
+                       F64, enc_r, enc_alu_r, enc_r3, enc_i, enc_s, enc_b,
+                       enc_u, enc_j, NOP)
 
 ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
        "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
@@ -56,10 +60,28 @@ CSR_I_OPS = ["CSRRWI", "CSRRSI", "CSRRCI"]
 SYSTEM_OPS = {"ECALL": "ECALL", "EBREAK": "EBREAK", "WFI": "WFI",
               "ERET": "ERET", "FENCE": "FENCE", "FENCE.I": "FENCE_I",
               "SFENCE.VMA": "SFENCE_VMA"}
-# Specified in the ISA doc, deliberately not assembled yet.
-NOT_YET = ("fadd", "fsub", "fmul", "fdiv", "fsqrt", "fmadd", "fld", "fsd",
-           "flw", "fsw", "vadd", "vsub", "vmul", "vdot", "vld", "vst",
-           "lr.d", "sc.d", "amoadd.d", "crc32c", "clmul")
+# Specified in the ISA doc for later stages, deliberately not assembled
+# (Stage 1): scalar FP, 128-bit SIMD, atomics, crypto.  Base mnemonics;
+# suffixed forms (fadd.s, vadd.i8, amoadd.w, ...) are rejected too --
+# see the prefix check in encode_instr.
+NOT_YET = (
+    # FP loads/stores + FP_R + FP_R3 + FP_MV
+    "flw", "fld", "fsw", "fsd", "fadd", "fsub", "fmul", "fdiv", "fsqrt",
+    "fmin", "fmax", "feq", "flt", "fle", "fsgnj", "fsgnjn", "fsgnjx",
+    "fmadd", "fmsub", "fnmadd", "fnmsub", "fcvt", "fmv", "fclass",
+    # SIMD
+    "vld", "vst", "vadd", "vsub", "vmul", "vmin", "vmax", "vand", "vor",
+    "vxor", "vsll", "vsrl", "vsra", "vcmp_eq", "vcmp_lt", "vshuffle",
+    "vdot", "vfma", "vadd_sat", "vsub_sat", "vmul_wide", "vqmovn",
+    "vdot_u8s8", "vabs", "vnot", "vinterleave", "vdeinterleave",
+    "v_bcast", "v_i", "kand", "kor", "kxor", "knot",
+    # Atomics
+    "lr", "sc", "amoadd", "amoswap", "amoxor", "amoand", "amoor",
+    "amomin", "amomax", "amominu", "amomaxu",
+    # Crypto
+    "crc32c", "clmul", "clmulh", "aesenc", "aesdec", "aeskey",
+    "sha256msg", "sha256sum",
+)
 
 
 class AsmError(Exception):
@@ -86,6 +108,11 @@ def parse_int(tok, labels, line_no, pc=0):
         return base + delta if m.group(2) == "+" else base - delta
     if t in labels:
         return labels[t]
+    if len(t) >= 3 and t[0] == "'" and t[-1] == "'":
+        try:
+            return ord(ast.literal_eval(t))
+        except Exception:
+            raise AsmError(f"line {line_no}: bad character literal {tok!r}")
     try:
         return int(t, 0)
     except ValueError:
@@ -146,6 +173,40 @@ def _la_words(rd, target, pc):
     return [enc_u("AUIPC", rd, hi & 0xFFFFF), enc_i("ADDI", rd, rd, lo)]
 
 
+def _strip_comment(raw):
+    """Strip ; or # comments, respecting double-quoted strings."""
+    in_str = False
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if in_str:
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in ";#":
+            return raw[:i]
+        i += 1
+    return raw
+
+
+def _parse_string_directive(arg, line_no):
+    """One or more double-quoted strings -> bytes (escapes honoured)."""
+    tokens = re.findall(r'"(?:[^"\\]|\\.)*"', arg)
+    if not tokens:
+        raise AsmError(f"line {line_no}: .ascii/.asciz needs a quoted string")
+    blob = bytearray()
+    for tok in tokens:
+        try:
+            text = ast.literal_eval(tok)
+        except Exception:
+            raise AsmError(f"line {line_no}: bad string literal {tok!r}")
+        blob += text.encode("latin-1")
+    return bytes(blob)
+
+
 def assemble(source, origin=0):
     """Assemble source text -> (words, labels).  Words are 32-bit ints,
     in address order from origin; .org gaps are zero-filled (which the
@@ -156,7 +217,7 @@ def assemble(source, origin=0):
 
     # ---- pass 1: labels + sizing -------------------------------------
     for line_no, raw in enumerate(source.splitlines(), 1):
-        line = raw.split(";")[0].split("#")[0].strip()
+        line = _strip_comment(raw).strip()
         if not line:
             continue
         while True:
@@ -187,6 +248,12 @@ def assemble(source, origin=0):
                     raise AsmError(f"line {line_no}: .align needs power of 2")
                 addr = (addr + n - 1) & ~(n - 1)
                 items.append((addr, "org", None, line_no))
+            elif directive in (".ascii", ".asciz", ".string"):
+                blob = _parse_string_directive(arg, line_no)
+                if directive in (".asciz", ".string"):
+                    blob += b"\x00"
+                items.append((addr, "bytes", blob, line_no))
+                addr += len(blob)
             elif directive in (".byte", ".half", ".word", ".quad"):
                 size = {".byte": 1, ".half": 2, ".word": 4, ".quad": 8}[directive]
                 vals = [v.strip() for v in arg.split(",") if v.strip()]
@@ -202,8 +269,8 @@ def assemble(source, origin=0):
             if len(ops) != 2:
                 raise AsmError(f"line {line_no}: li rd, value")
             try:
-                value = int(ops[1], 0)
-            except ValueError:
+                value = parse_int(ops[1], {}, line_no)
+            except AsmError:
                 raise AsmError(f"line {line_no}: li takes a numeric "
                                f"constant (use la for labels)")
             words = li_words(parse_reg(ops[0], line_no), value)
@@ -224,6 +291,8 @@ def assemble(source, origin=0):
         if kind == "words":
             for i, w in enumerate(payload):
                 out[addr + 4 * i] = (w & 0xFFFFFFFF).to_bytes(4, "little")
+        elif kind == "bytes":
+            out[addr] = payload
         elif kind == "data":
             size, vals = payload
             for i, v in enumerate(vals):
@@ -253,9 +322,10 @@ def encode_instr(line, pc, labels, line_no):
     ops = [o.strip() for o in parts[1].split(",")] if len(parts) > 1 else []
     M = mnemonic.upper()
 
-    if mnemonic in NOT_YET:
+    if mnemonic in NOT_YET or mnemonic.split(".")[0] in NOT_YET:
         raise AsmError(f"line {line_no}: {mnemonic} is specified in "
-                       f"F64-ISA.md but not yet assembled (skeleton)")
+                       f"F64-ISA.md for a later stage and is not "
+                       f"assembled in Stage 1")
 
     # pseudo-instructions
     if mnemonic == "nop":
@@ -296,6 +366,15 @@ def encode_instr(line, pc, labels, line_no):
                           parse_reg(ops[1], line_no))]
 
     # core instructions
+    if M in FUNCT_R3:
+        if len(ops) != 4:
+            raise AsmError(f"line {line_no}: {mnemonic} rd, rs1, rs2, rs3")
+        return [enc_r3(M, parse_reg(ops[0], line_no),
+                       parse_reg(ops[1], line_no),
+                       parse_reg(ops[2], line_no),
+                       parse_reg(ops[3], line_no))]
+    if M in ("SEXT.B", "SEXT.H", "SEXT.W"):
+        M = M.replace(".", "_")
     if M in FUNCT_ALU:
         rd = parse_reg(ops[0], line_no)
         rs1 = parse_reg(ops[1], line_no)
@@ -329,6 +408,13 @@ def encode_instr(line, pc, labels, line_no):
         if M in LOADS:
             return [enc_i(M, reg, base, off)]
         return [enc_s(M, reg, base, off)]
+    if mnemonic in ("bgt", "ble", "bgtu", "bleu"):
+        # pseudo: swapped-operand forms of blt/bge/bltu/bgeu
+        base = {"bgt": "BLT", "ble": "BGE",
+                "bgtu": "BLTU", "bleu": "BGEU"}[mnemonic]
+        return [enc_b(base, parse_reg(ops[1], line_no),
+                      parse_reg(ops[0], line_no),
+                      parse_int(ops[2], labels, line_no) - pc)]
     if M in BRANCHES:
         return [enc_b(M, parse_reg(ops[0], line_no),
                       parse_reg(ops[1], line_no),
@@ -365,6 +451,13 @@ def encode_instr(line, pc, labels, line_no):
         if csr is None:
             csr = parse_int(ops[1], labels, line_no)
         return [enc_i("CSRRS", parse_reg(ops[0], line_no), 0, csr)]
+    if mnemonic in ("csrs", "csrc"):   # pseudo: csrs/csrc rd, csr, rs
+        csr = CSR.get(ops[1].lower(), None)
+        if csr is None:
+            csr = parse_int(ops[1], labels, line_no)
+        return [enc_i("CSRRS" if mnemonic == "csrs" else "CSRRC",
+                      parse_reg(ops[0], line_no),
+                      parse_reg(ops[2], line_no), csr)]
     if mnemonic == "csrw":   # pseudo: csrw csr, rs
         csr = CSR.get(ops[0].lower(), None)
         if csr is None:
@@ -376,6 +469,21 @@ def encode_instr(line, pc, labels, line_no):
             raise AsmError(f"line {line_no}: prefetch offset(base)")
         off = parse_int(m.group(1), labels, line_no) if m.group(1).strip() else 0
         return [enc_i("PREFETCH", 0, parse_reg(m.group(2), line_no), off)]
+    if M == "CACHE":
+        # cache clean|invalidate|flush, offset(base)  (flush = clean+inv)
+        sel = {"clean": 0, "invalidate": 1, "flush": 2,
+               "clean+invalidate": 2}.get(ops[0].lower())
+        if sel is None:
+            raise AsmError(f"line {line_no}: cache clean|invalidate|flush, "
+                           f"offset(base)")
+        m = re.fullmatch(r"(.*?)" + r"\(([^)]+)\)", ops[1])
+        if not m:
+            raise AsmError(f"line {line_no}: cache op, offset(base)")
+        off = parse_int(m.group(1), labels, line_no) if m.group(1).strip() else 0
+        if off:
+            raise AsmError(f"line {line_no}: cache address is rs1 exactly, "
+                           f"no offset")
+        return [enc_i("CACHE", 0, parse_reg(m.group(2), line_no), sel)]
 
     raise AsmError(f"line {line_no}: unknown mnemonic {mnemonic!r}")
 
@@ -513,6 +621,62 @@ def self_test():
                      ("addi r1, r2, 99999", "imm15 range"),
                      ("beq r1, r2, nowhere", "undefined label"),
                      ("frobnicate r1", "unknown mnemonic")]:
+        try:
+            assemble(bad)
+            check(False, f"should reject: {why}")
+        except AsmError:
+            check(True, f"rejects {why}")
+
+    # Stage 1: addc/subb/madd, .ascii/.asciz, csrs/csrc, cache, char li,
+    # new CSR names (stimecmp/pmpcfg0/pmpaddr0/sarch via the CSR table)
+    cpu, labels, _ = _run("""
+            li   a0, 100
+            li   a1, 23
+            li   a2, 1
+            addc a3, a0, a1, a2
+            subb a4, a0, a1, a2
+            madd a5, a0, a1, a2
+            li   t0, 0x10
+            csrw sscratch, t0
+            li   t1, 0x01
+            csrs t2, sscratch, t1
+            csrc t3, sscratch, t0
+            csrr t4, sscratch
+            csrr t5, sarch
+            li   t6, 'A'
+            cache clean, 0(a0)
+            cache invalidate, (a0)
+            cache flush, (a0)
+            la   s2, msg
+            lbu  s3, 0(s2)
+            lbu  s4, 6(s2)
+            lbu  s5, 7(s2)
+            ebreak
+    msg:    .ascii "Hi; #x"
+            .asciz "!"
+    """)
+    check(cpu.regs[13] == 124, "addc via assembler")
+    check(cpu.regs[14] == 76, "subb via assembler")
+    check(cpu.regs[15] == 2301, "madd via assembler")
+    check(cpu.regs[7] == 0x10, "csrs returns old value (t2=r7)")
+    check(cpu.regs[28] == 0x11, "csrc returns old value (t3=r28)")
+    check(cpu.regs[29] == 0x01, "sscratch after csrs/csrc (t4=r29)")
+    check(cpu.regs[30] == 0, "csrr sarch = 0 (t5=r30)")
+    check(cpu.regs[31] == 0x41, "li char literal (t6=r31)")
+    check(cpu.regs[19] == 0x48, ".ascii first byte (comment chars in string)")
+    check(cpu.regs[20] == 0x21, ".asciz byte after .ascii")
+    check(cpu.regs[21] == 0, ".asciz NUL terminator")
+    cpu, _, _ = _run("li a0, 5\nli a1, 3\nbgt a0, a1, yes\n"
+                     "li a2, 1\nebreak\nyes: li a2, 2\nebreak\n")
+    check(cpu.regs[12] == 2, "bgt pseudo-instruction")
+    words, _ = assemble("csrw stimecmp, a0\ncsrw pmpcfg0, a0\n"
+                        "csrw pmpaddr7, a0\neret\n")
+    check(len(words) == 4, "new CSR names + eret assemble")
+    for bad, why in [("fadd.s f1, f2, f3", "FP suffixed form rejected"),
+                     ("amoadd.w a0, a1, (a2)", "atomic rejected"),
+                     ("crc32c a0, a1, a2", "crypto rejected"),
+                     ("vdot_u8s8 v1, v2, v3", "SIMD rejected"),
+                     ("addc a0, a1, a2", "addc needs 4 operands")]:
         try:
             assemble(bad)
             check(False, f"should reject: {why}")

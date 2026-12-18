@@ -1,11 +1,15 @@
 # f00/64 ("f64") — Instruction Set Architecture, draft v0.1
 
-*Phase 2 design artefact, 18 December 2026. Design only: no RTL yet.
-Companion files: `golden/f64_model.py` (executable golden model, integer
-core implemented, FP/SIMD/privilege stubbed) and `golden/f64_asm.py`
-(assembler skeleton, round-trip tested against the model). Where this
-document and the model disagree, that is a bug in one of them — the model
-is the executable spec for the integer core.*
+*18 December 2026. Stage 1 implemented subset: integer core, three-source
+ALU, S/U modes with trap/interrupt dispatch, PMP, UART MMIO and the CSR
+file below, in the golden model (`golden/f64_model.py`) and assembler
+(`golden/f64_asm.py`), both self-tested; RTL is a separate workstream
+and is not assessed by this document. FP/SIMD/atomics/crypto and paging
+remain specified-but-not-implemented (Stage 4+/later) and trap illegal.
+The 11 former open questions are resolved or deferred in
+`docs/DECISIONS.md` (smallest sensible reversible options, flagged for
+Jeff). Where this document and the model disagree, that is a bug in one
+of them — the model is the executable spec for the Stage 1 subset.*
 
 Jeff's direction (17–18 Dec 2026): bespoke ISA, 64-bit, out-of-order
 speculative, FP + SIMD, supervisor/user, FPGA first, Rust via Cranelift
@@ -36,8 +40,8 @@ general-purpose market.
    partial state change. Divide-by-zero, overflow, shift masking,
    misaligned access: all defined, none implementation-defined. The
    only non-deterministic architected state is the cycle/time counters
-   (and they can be frozen by firmware if a deterministic mode is
-   wanted — §13, open decision 9).
+   (and they can be frozen with `sstatus.CFREEZE` for a deterministic
+   mode — §11, DECISIONS #9).
 5. **Privilege for sandboxing, not for processes.** Two modes, S and U
    (§9). S runs LenaOS itself; U runs sandboxed apps confined by PMP
    regions first and page tables later. No machine mode, no hypervisor
@@ -110,7 +114,8 @@ The assembler implements exactly this table. Temporaries are split
 grounds that whoever writes the Cranelift backend will find familiar
 landmarks cheaper than contiguous numbering.
 
-Vector ABI (provisional): `v0`–`v7` caller-saved temporaries,
+Vector ABI (provisional, kept — DECISIONS #1; confirm at Cranelift
+backend time): `v0`–`v7` caller-saved temporaries,
 `v8`–`v15` argument/return, `v16`–`v23` callee-saved, `v24`–`v31`
 caller-saved. Scalar FP arguments pass in `v8`–`v15` low halves.
 Mask registers are all caller-saved. This is a backend decision, not
@@ -135,7 +140,7 @@ Justification, honestly weighed:
   opcodes with the top bit pattern reserved in §5 can become a
   16-bit parcel escape without breaking existing encodings — but
   that is a deliberate future decision, not a day-one feature.
-  *(Open decision 2.)*
+  *(DECISIONS #2: reserve the escape, build none.)*
 - f00's variable length (16-bit + optional immediate word) was right
   for 64 KB Harvard spaces. It would be wrong here: the immediate
   word is exactly what fixed 32-bit encoding absorbs.
@@ -188,7 +193,7 @@ V:  op[31:25] vd[24:20]  vs1[19:15] vs2[14:10] funct[9:3] mask[2:0]
 |---|---|---|---|
 | 0x00 | ALU_R (funct-selected, §6.1) | R | **implemented** |
 | 0x01–0x10 | ALU immediate, LUI/AUIPC/LI20, W-shifts | I/U | **implemented** |
-| 0x11 | ALU_R3 (ADDC/SUBB/MADD) | R3 | specified, model stub |
+| 0x11 | ALU_R3 (ADDC/SUBB/MADD) | R3 | **implemented** |
 | 0x12–0x17 | reserved (ALU extension) | — | illegal |
 | 0x18–0x1E | loads LB…LWU | I | **implemented** |
 | 0x1F | PREFETCH (hint) | I | implemented as NOP |
@@ -196,22 +201,23 @@ V:  op[31:25] vd[24:20]  vs1[19:15] vs2[14:10] funct[9:3] mask[2:0]
 | 0x24–0x27 | reserved (paired/vector-adjacent LS) | — | illegal |
 | 0x28–0x2D | branches BEQ…BGEU | B | **implemented** |
 | 0x2E / 0x2F | JAL / JALR | J / I | **implemented** |
-| 0x30–0x33 | FLW/FLD/FSW/FSD | I/S | specified, model stub |
-| 0x34 / 0x35 / 0x36 | FP_R / FP_R3 (FMA) / FP_MV (convert/move) | R/R3/R | specified, model stub |
+| 0x30–0x33 | FLW/FLD/FSW/FSD | I/S | specified, Stage 4+ (traps illegal) |
+| 0x34 / 0x35 / 0x36 | FP_R / FP_R3 (FMA) / FP_MV (convert/move) | R/R3/R | specified, Stage 4+ (traps illegal) |
 | 0x37 | reserved | — | illegal |
-| 0x38 / 0x39 | VLD / VST (128-bit) | I/S | specified, model stub |
-| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | specified, model stub |
-| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate) | V/I | specified, model stub |
+| 0x38 / 0x39 | VLD / VST (128-bit) | I/S | specified, Stage 4+ (traps illegal) |
+| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | specified, Stage 4+ (traps illegal) |
+| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate) | V/I | specified, Stage 4+ (traps illegal) |
 | 0x3E–0x3F | reserved | — | illegal |
-| 0x40 | SYSTEM (ECALL/EBREAK/WFI/ERET/fences) | I | partly implemented* |
-| 0x41–0x46 | CSRRW/CSRRS/CSRRC + immediate forms | I | implemented (stub CSR file) |
+| 0x40 | SYSTEM (ECALL/EBREAK/WFI/ERET/fences) | I | **implemented*** |
+| 0x41–0x46 | CSRRW/CSRRS/CSRRC + immediate forms | I | **implemented** |
 | 0x47 | CACHE (clean/invalidate by address) | I | implemented as NOP |
-| 0x48 / 0x49 / 0x4A | LR / SC / AMO | R | specified, model stub |
-| 0x50 | XCRYPTO (optional extension) | R | specified, model stub |
+| 0x48 / 0x49 / 0x4A | LR / SC / AMO | R | specified, Stage 4+ (traps illegal) |
+| 0x50 | XCRYPTO (optional extension) | R | specified, Stage 4+ (traps illegal) |
 | all else | reserved | — | illegal |
 
-\* ECALL/EBREAK trap precisely; WFI/FENCE/FENCE.I/SFENCE.VMA are
-model NOPs; ERET traps as illegal until privilege switching lands.
+\* ECALL/EBREAK trap precisely and, in the model with
+`dispatch_traps=True`, vector to `stvec`; ERET returns per §9.2 (illegal
+in U); WFI (S only)/FENCE/FENCE.I/SFENCE.VMA are model NOPs.
 
 ## 6. Integer instruction set
 
@@ -266,14 +272,14 @@ faulting address) and the S-mode handler may emulate or kill the app.
 Rationale: unaligned handling in an OOO LSQ is real complexity
 (split accesses, replay), LenaOS's Rust code is naturally aligned
 anyway, and the trap path keeps correctness for the odd packed
-network buffer. *(Open decision 3: revisit if profiling LenaOS on
-the model shows emulation hot spots.)*
+network buffer. *(DECISIONS #3: trap-and-emulate; revisit if profiling
+LenaOS on the model shows emulation hot spots.)*
 
 `PREFETCH offset(rs1)` — hint, type in rd field (0 = read, 1 = write,
 2 = instruction). Never traps, even for bad addresses; may be ignored
 by any implementation. For the browser/inference working sets.
 
-### 6.4 Three-source ALU (opcode 0x11, specified, model stub)
+### 6.4 Three-source ALU (opcode 0x11, implemented)
 
 R3 format, funct[4:0]: `ADDC rd, rs1, rs2, rs3` (rd = rs1 + rs2 +
 rs3[0]), `SUBB` (rd = rs1 − rs2 − rs3[0]), `MADD` (rd = rs1×rs2 +
@@ -281,8 +287,8 @@ rs3, low 64). Carry chains for TLS bignum (RSA/ECDSA field
 arithmetic) without resurrecting a flags register; `MADD` helps
 scalar inference and hashing. Carry-out is materialised with `SLTU`
 as usual. Cheap in hardware (the FMA datapath already has three
-inputs) — but not in the golden model yet, so assembler rejects
-these mnemonics for now.
+inputs). Implemented in the Stage 1 golden model and assembler
+(`addc`/`subb`/`madd rd, rs1, rs2, rs3`).
 
 ### 6.5 Control flow
 
@@ -298,7 +304,7 @@ return-address stack per the proposal. The ISA's contribution is
 that branch targets are word-aligned and the branch offset is
 decodable from fixed bit positions.
 
-## 7. Scalar floating point (specified, model stub)
+## 7. Scalar floating point (specified, Stage 4+; traps illegal in Stage 1)
 
 IEEE 754 binary32 and binary64, in the low half of `v` registers.
 f32 values are NaN-boxed (upper 32 bits all-ones) so a stray f64
@@ -327,12 +333,12 @@ trick, adopted because it works.
   An FPGA implementation that finds subnormal FMA too expensive may
   trap-and-emulate in S mode provided the architectural result is
   identical — determinism is the requirement, not the mechanism.
-  *(Open decision 4.)*
+  *(DECISIONS #4: IEEE semantics, trap-and-emulate allowed, FTZ opt-in.)*
 - FP instructions trap as illegal if `sstatus.FS` = 0, letting
   LenaOS lazy-save FP state per app (or detect FP use in sandboxed
   apps that should not have it). Same for vector with `sstatus.VS`.
 
-## 8. SIMD — 128-bit vectors (specified, model stub)
+## 8. SIMD — 128-bit vectors (specified, Stage 4+; traps illegal in Stage 1)
 
 32 × 128-bit registers (§2), 8 mask registers, `k0` = all-ones.
 128-bit is the FPGA-sweet width: one DSP-friendly datapath, 16 int8
@@ -340,7 +346,7 @@ lanes, and the encoding reserves room to widen to 256-bit later by
 reinterpreting register pairs — **but** that widening is not free
 (rename file, load/store width, mask width all change), so treat
 128-bit as the commitment and 256-bit as a new-ISA-revision question.
-*(Open decision 5.)*
+*(DECISIONS #5.)*
 
 Element types: i8/i16/i32/i64, f32/f64. (bf16/f16 for inference are
 conceivable later via reserved width codes; not specified now.)
@@ -365,7 +371,7 @@ interleave/deinterleave for media.
 `VLD/VST` (0x38/0x39): 128-bit load/store, 16-byte alignment
 required (misaligned traps). Strided/gather loads are **not**
 specified: they are LSQ-expensive and LenaOS's inference/media
-kernels are dense. *(Open decision 6.)*
+kernels are dense. *(DECISIONS #6: none.)*
 `V_BCAST` (0x3C): broadcast GPR low bits / FP scalar / vector element
 to all lanes. `V_I` (0x3D): immediate splat and shift-by-immediate.
 
@@ -408,8 +414,12 @@ libm in software, as everywhere sane.
 
 Two modes: **S** (supervisor — LenaOS kernel, boot firmware) and
 **U** (user — sandboxed apps). Reset enters S with interrupts off,
-paging off, PMP off, all GPRs zero, PC at the boot-ROM base
-(SoC-defined; the golden model starts at 0). There is no machine
+paging off, PMP off, all GPRs zero, **PC = 0, RAM at 0, UART data at `0x10000000`** (store = TX
+byte, load = RX byte consumed, 0 if none) and **UART status at
+`0x10000008`** (bit0 RX-ready, bit1 TX-ready = 1; read-only) — the
+Stage 1 boot map (DECISIONS #10). Aligned accesses only; other MMIO
+addresses access-fault. The board/DDR/interrupt-controller map is
+deferred to the SoC document. There is no machine
 mode: firmware is S-mode code, and the boot ROM is just the first
 S-mode code. This is the f00 supervisor/user split kept deliberately
 simple — LenaOS has exactly two trust levels, so the hardware has
@@ -425,11 +435,19 @@ All traps are precise and go to S mode:
 
 1. `sepc` ← faulting/next instruction PC, `scause` ← cause,
    `stval` ← faulting address or instruction bits,
-   `sstatus.SPP` ← previous mode, `sstatus.SPIE` ← `sstatus.SIE`,
-   `sstatus.SIE` ← 0.
+   `sstatus.SPP` ← 1 iff the previous mode was U (0 for S — note the
+   opposite polarity to RISC-V, fixed by the Stage 1 contract),
+   `sstatus.SPIE` ← `sstatus.SIE`, `sstatus.SIE` ← 0, mode ← S.
 2. PC ← `stvec` base (direct mode) or base + 4×cause (vectored
-   mode, `stvec[1:0]` selects).
-3. `ERET` returns: PC ← `sepc`, mode ← `SPP`, `SIE` ← `SPIE`.
+   mode, `stvec[1:0] = 1`; for interrupts the index is the interrupt
+   number).
+3. `ERET` (S only; illegal in U) returns: PC ← `sepc`, mode ← U iff
+   `SPP` = 1 else S, `SIE` ← `SPIE`, `SPIE` ← 1.
+
+In the golden model dispatch is opt-in (`F64(dispatch_traps=True)`);
+by default traps raise to the caller, preserving the original
+self-tests. With dispatch on and `stvec = 0`, EBREAK still
+halts/raises.
 
 | Cause | Meaning | Cause | Meaning |
 |---|---|---|---|
@@ -456,15 +474,18 @@ pushes are a precise-exception and speculation hazard.
 
 ### 9.3 Interrupts
 
-Three sources, all delivered to S, precise at commit boundary:
-**timer** (`time` counter ≥ `stimecmp` CSR — the LenaOS scheduler
+Three sources, all delivered to S, precise at instruction boundary
+when `sstatus.SIE` and `sie & sip` (model: dispatch must be enabled):
+**timer** (`time` counter ≥ `stimecmp` CSR, which resets to 2⁶⁴−1 so
+it cannot fire before software arms it — the LenaOS scheduler
 tick and the appliance's wake-up), **external** (SoC interrupt
 controller, claim/complete via MMIO; UART/Ethernet/SD/GPIO — the
 controller's register map is an SoC document, not ISA), **software**
 (IPI, reserved for future SMP; single-core it is a self-interrupt
 mechanism). Enables in `sie`, pending in `sip`, global gate
 `sstatus.SIE`. Priority when several are pending: external > timer >
-software. `WFI` (S only) idles the core until an enabled interrupt
+software. In `sip` only the SS bit is software-writable; hardware
+pending is ORed in on read. `WFI` (S only) idles the core until an enabled interrupt
 is pending — the appliance spends most of its life here, so WFI
 must genuinely clock-gate on FPGA, not spin.
 
@@ -479,10 +500,14 @@ Two mechanisms, staged as the proposal recommends — PMP first so
 first boot is not blocked on an MMU, page tables when sandboxing
 granularity demands it:
 
-**PMP (stage 1).** 8 regions. `pmpaddr0–7` hold `addr >> 2`;
-`pmpcfg` bytes hold R/W/X, mode (OFF/TOR/NAPOT), and a lock bit
-(locked regions apply to S mode too). PMP checks apply to U-mode
-accesses always, S-mode only where locked. Eight regions is enough
+**PMP (stage 1, implemented in the model).** 8 regions.
+`pmpaddr0–7` hold `addr >> 2`; `pmpcfg0` bytes hold R/W/X,
+mode[4:3] (0 OFF, 1 TOR, 3 NAPOT; 2 reserved, no match), and a lock
+bit. First matching region decides: U-mode accesses are always
+checked, in S mode only a locked region can deny; no match faults in
+U and is allowed in S. Fetch needs X, load R, store W; fault causes
+1/5/7; checks apply to RAM and MMIO; locked cfg/addr writes are
+ignored. Eight regions is enough
 to fence a sandboxed app into its folder's memory, the framebuffer,
 and nothing else — the LenaOS app model in hardware.
 
@@ -505,9 +530,9 @@ expected implementation, refill is the bring-up shortcut.
 LenaOS flushes rarely) orders translation changes. `sstatus.SUM`
 lets S access U pages (copying app buffers); `sstatus.MXR` makes
 readable pages executable-readable for the loader. A/D bits are
-hardware-updated *(open decision 7: hardware update vs fault-to-OS;
-hardware is specified, faulting is simpler in FPGA and LenaOS may
-not care)*.
+**not** hardware-updated: an access through a PTE with A (or D, for a
+store) clear faults to the OS, which sets the bit and retries
+*(DECISIONS #7: fault-to-OS, flipped from the earlier draft)*.
 
 Execute permission is enforced on fetch; W^X is a LenaOS policy the
 hardware can express but does not mandate. Instruction/data cache
@@ -529,7 +554,7 @@ numbering echoes RISC-V supervisor space deliberately.
 | CSR | No. | Purpose |
 |---|---|---|
 | `fcsr` | 0x003 | FP flags/rounding/FTZ (§7); U-accessible |
-| `sstatus` | 0x100 | SIE, SPIE, SPP, SUM, MXR, FS, VS |
+| `sstatus` | 0x100 | SIE[0], SPIE[1], SPP[2] (1 = previous U), SUM[3], MXR[4], FS[6:5], VS[8:7], CFREEZE[9] |
 | `sie` / `sip` | 0x104 / 0x144 | interrupt enable / pending (SS/ST/SE bits) |
 | `stvec` | 0x105 | trap vector base + direct/vectored mode |
 | `sscratch` | 0x140 | handler stack swap (§9.2) |
@@ -540,21 +565,25 @@ numbering echoes RISC-V supervisor space deliberately.
 | `pmpaddr0–7` | 0x3B0–0x3B7 | PMP region addresses |
 | `cycle` / `time` / `instret` | 0xC00–0xC02 | counters, read-only, U-readable |
 | `hartid` | 0xF14 | core id (0 until SMP) |
-| `sarch` | 0xF15 | feature discovery: FP/SIMD/atomics/crypto present, VLEN |
+| `sarch` | 0xF15 | feature discovery, read-only: FP/SIMD/atomics/crypto present, VLEN (Stage 1 value 0) |
 
 System instructions (opcode 0x40, funct in imm15): `ECALL` (0),
 `EBREAK` (1), `WFI` (2), `ERET` (3), `FENCE` (4), `FENCE.I` (5),
 `SFENCE.VMA` (6). `CACHE` (0x47): imm15 selects clean (0) /
 invalidate (1) / clean+invalidate (2) by address in rs1.
 
-The golden model implements a stub CSR file (storage + counters +
-read-only/unknown traps) and precise ECALL/EBREAK traps; mode
-switching, ERET, interrupt delivery and PMP/paging are specified
-here and stubbed there.
+The Stage 1 golden model implements this CSR file (including
+`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0),
+read-only/unknown-CSR traps, U-mode CSR rules (`s*`/privileged CSRs
+trap illegal in U; `fcsr`/`cycle`/`time`/`instret`/`hartid`/`sarch`
+are U-readable), mode switching, ERET, interrupt delivery and PMP.
+Paging/TLB remain specified here for a later stage. `sstatus.CFREEZE`
+(bit 9) freezes `cycle`/`time` for deterministic runs (DECISIONS #9);
+`instret` still counts.
 
 ## 12. Atomics and memory model
 
-**Atomics (specified, model stub).** `LR.W/LR.D rd, (rs1)`,
+**Atomics (specified, later stage; trap illegal in Stage 1).** `LR.W/LR.D rd, (rs1)`,
 `SC.W/SC.D rd, rs2, (rs1)` (rd = 0 on success), and
 `AMO{ADD,SWAP,XOR,AND,OR,MIN,MAX,MINU,MAXU}.{W,D} rd, rs2, (rs1)`.
 R format, funct[9:7] = size, funct[6] = acquire, funct[5] = release,
@@ -589,7 +618,9 @@ the browser, and table-based crypto on a speculative OOO core is a
 side-channel invitation; these instructions are specified
 **constant-time** (data-independent latency) as an architectural
 requirement, not an implementation hope. Whether the FPGA build
-includes them is a LUT-budget decision *(open decision 8)*.
+includes them is a LUT-budget call *(DECISIONS #8: CRC32C + CLMUL
+first when LUTs allow, AES/SHA after; none in Stage 1 — crypto traps
+illegal and the assembler rejects the mnemonics)*.
 
 Similarly JS-shaped, already in the core: W-ops (§6.1), saturating
 FP→int conversion (§7), `CLZ` for `Math.clz32`, FMA for `Math.fma`-
@@ -601,40 +632,39 @@ encoding around its current internals.
 
 | Piece | This doc | Golden model | Assembler |
 |---|---|---|---|
-| Integer ALU/imm/load/store/branch/jump | specified | **implemented, 73 checks** | **implemented, 39 checks** |
-| ECALL/EBREAK traps, CSR stub file | specified | implemented (stub file) | implemented |
-| ALU_R3, FP, SIMD, atomics, crypto | specified | trap illegal (stub) | reject mnemonic |
-| Privilege switch, ERET, interrupts | specified | stub (S only) | ERET assembles, model traps |
-| PMP, paging, TLB | specified | absent (flat memory) | n/a |
+| Integer ALU/imm/load/store/branch/jump | specified | **implemented** | **implemented** |
+| ALU_R3 (ADDC/SUBB/MADD) | specified | **implemented** | **implemented** |
+| ECALL/EBREAK/ERET, S/U modes, trap + interrupt dispatch | specified | **implemented** (dispatch opt-in) | implemented |
+| CSR file (incl. stimecmp, PMP CSRs, sarch=0) | specified | **implemented** | implemented |
+| PMP (8 regions, TOR/NAPOT, lock) | specified | **implemented** | n/a (CSR writes) |
+| UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | n/a (loads/stores) |
+| FP, SIMD, atomics, crypto | specified | trap illegal (Stage 4+) | reject mnemonic |
+| Paging, TLB | specified | absent (flat memory + PMP) | n/a |
 | Memory model | TSO specified | single-threaded, trivially TSO | n/a |
 
-## 15. Open decisions for Jeff
+Check counts are printed by the test suite (`tests/run-tests.sh`):
+model and assembler self-tests, the per-instruction suite
+(`tests/instruction_suite.py`, with implemented/defined coverage) and
+the UART programs (`programs/run_programs.py`). RTL status is tracked
+with the RTL workstream, not claimed here.
 
-1. **Vector ABI** (§3): provisional split of v0–v31 into
-   temporary/argument/saved. Confirm when the Cranelift backend
-   starts; nothing depends on it yet.
-2. **Compressed instructions** (§4): fixed 32-bit forever, or reserve
-   the escape for a future 16-bit subset? Recommendation: reserve
-   the space, build none of it.
-3. **Misaligned accesses** (§6.3): trap-and-emulate (specified) vs
-   LSQ handling later. Recommendation: trap; revisit on profile data.
-4. **FP subnormals** (§7): full IEEE in hardware vs trap-and-emulate
-   vs FTZ default. Recommendation: IEEE semantics, mechanism free.
-5. **Vector width** (§8): 128-bit committed; is 256-bit ever wanted
-   enough to design register-pair encoding now? Recommendation: no.
-6. **Vector gather/strided** (§8.1): excluded. Recommendation: keep
-   excluded until a LenaOS kernel proves it needs them.
-7. **A/D bits** (§10): hardware update vs fault-to-OS.
-   Recommendation: fault-to-OS is simpler FPGA logic; LenaOS barely
-   uses A/D. (Doc currently says hardware — flip on Jeff's word.)
-8. **Crypto extension in FPGA build** (§13): LUTs vs TLS speed.
-   Recommendation: CRC32C + CLMUL first, AES/SHA if LUTs allow.
-9. **Deterministic mode**: freeze cycle/time counters under firmware
-   control for reproducible runs? Recommendation: yes, one CSR bit,
-   cheap, and very LenaOS.
-10. **Boot PC and SoC memory map**: ROM base, MMIO layout, interrupt
-    controller registers — next document (SoC), not ISA. Needs the
-    board decision (ULX3S vs Arty) to firm up.
-11. **Name**: "f64" collides with the Rust type in every conversation
-    about porting LenaOS. f00/64 in prose, f64 in filenames — or
-    pick a name with no collision? Jeff's call, entirely.
+## 15. Decisions (formerly open questions)
+
+All 11 former open questions are resolved or explicitly deferred in
+`docs/DECISIONS.md`, each with the smallest sensible reversible option
+and flagged for Jeff. Summary:
+
+1. **Vector ABI** — provisional split kept; confirm at Cranelift time.
+2. **Compressed instructions** — reserve the escape, build none.
+3. **Misaligned accesses** — trap-and-emulate (implemented).
+4. **FP semantics** — IEEE incl. subnormals; trap-and-emulate allowed;
+   FTZ opt-in only.
+5. **Vector width** — 128-bit committed; 256-bit = new ISA revision.
+6. **Vector gather/strided** — none.
+7. **A/D bits** — fault-to-OS (this doc flipped, §10).
+8. **Crypto** — CRC32C + CLMUL first when LUTs allow; none in Stage 1.
+9. **Deterministic freeze** — `sstatus.CFREEZE` implemented in the
+   model (and the shared RTL contract).
+10. **Boot map (Stage 1)** — reset PC 0, RAM at 0, UART at
+    `0x10000000`/`0x10000008`; board/DDR map deferred.
+11. **Name** — repo `f64`, prose f00/64, keep.

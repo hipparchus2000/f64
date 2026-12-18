@@ -1,0 +1,160 @@
+# f00/64 — ISA decisions (Stage 1)
+
+*18 December 2026. This resolves or explicitly defers the 11 open
+questions that were in `F64-ISA.md` §15. Each entry takes the smallest
+sensible reversible option and is **flagged for Jeff** — none of these
+is presented as Jeff's own call until he confirms it. Where a decision
+is implemented in Stage 1, that is stated; where it is only a
+direction for a later stage, that is stated too.*
+
+## 1. Vector ABI — provisional, kept
+
+**Decision:** keep the provisional split (`v0`–`v7` caller-saved
+temporaries, `v8`–`v15` argument/return, `v16`–`v23` callee-saved,
+`v24`–`v31` caller-saved; scalar FP args in `v8`–`v15` low halves;
+masks caller-saved). Confirm at Cranelift backend time, when it stops
+being free to change. Nothing in Stage 1 depends on it.
+*Flagged for Jeff: confirm or reshuffle before the backend freezes it.*
+
+## 2. Compressed instructions — reserve the escape, build none
+
+**Decision:** fixed 32-bit instructions only. The reserved major-opcode
+space stays reserved so a future 16-bit parcel escape remains possible
+without breaking existing encodings, but no compressed subset is
+designed or built. Code size is not the constraint on the target
+boards; decode simplicity is worth more.
+*Flagged for Jeff: reversible until/unless a small-SRAM target appears.*
+
+## 3. Misaligned accesses — trap and emulate
+
+**Decision:** natural alignment required; misaligned load/store/fetch
+traps precisely (causes 4/6/0, `stval` = faulting address) and the
+S-mode handler emulates or kills the app. No unaligned handling in the
+LSQ. Revisit only if profiling LenaOS on the model shows emulation
+hot spots. **Implemented in the Stage 1 golden model.**
+*Flagged for Jeff.*
+
+## 4. FP semantics — IEEE, trap-and-emulate allowed, FTZ opt-in
+
+**Decision:** full IEEE 754 binary32/binary64 semantics including
+subnormals are the architectural requirement. An implementation that
+finds subnormal (or any FP) hardware too expensive may trap-and-emulate
+in S mode provided the architectural result is identical —
+determinism is the requirement, not the mechanism. Flush-to-zero is
+available only as the explicit `fcsr.FTZ` opt-in, default off.
+FP itself is Stage 4+; in Stage 1 FP instructions trap illegal and
+`sarch` reports no FP.
+*Flagged for Jeff.*
+
+## 5. Vector width — 128-bit committed, 256-bit is a new revision
+
+**Decision:** 128-bit vectors (32 × 128-bit registers, 8 × 16-bit
+masks) are the commitment. Widening to 256-bit is **not** designed in
+via register pairs; if it is ever wanted it is a new ISA revision,
+with the rename-file / load-store-width / mask-width consequences
+faced then. SIMD is Stage 4+; Stage 1 traps it illegal, `sarch`
+VLEN field = 0.
+*Flagged for Jeff.*
+
+## 6. Vector gather/strided — none
+
+**Decision:** no gather and no strided vector loads/stores. They are
+LSQ-expensive and LenaOS's inference/media kernels are dense.
+Revisit only if a LenaOS kernel proves it needs them.
+*Flagged for Jeff.*
+
+## 7. A/D bits — fault to OS (doc flipped)
+
+**Decision:** page-table accessed/dirty bits are **not** hardware
+updated. A load/store through a PTE with A (or D, for a store) clear
+faults to the OS, which sets the bit and retries. Simpler FPGA logic;
+LenaOS barely uses A/D. `F64-ISA.md` §10 has been flipped from
+"hardware-updated" to this. Paging itself is a later stage; Stage 1
+has PMP only.
+*Flagged for Jeff.*
+
+## 8. Crypto extension — CRC32C + CLMUL first, none in Stage 1
+
+**Decision:** the optional XCRYPTO group stays optional and
+`sarch`-advertised. When LUTs allow, implement **CRC32C and
+CLMUL/CLMULH first** (checksums + GHASH), AES/SHA helpers only if the
+budget still allows. Constant-time behaviour remains an architectural
+requirement for anything implemented. **None of it is in Stage 1**:
+crypto instructions trap illegal, the assembler rejects the mnemonics,
+`sarch` reports absent.
+*Flagged for Jeff: order is a LUT-budget call at FPGA build time.*
+
+## 9. Deterministic counter freeze — `sstatus.CFREEZE`
+
+**Decision:** yes. `sstatus` bit 9, `CFREEZE`, freezes the `cycle`
+and `time` counters (sampled at commit in the model) for reproducible
+runs; `instret` still counts retired instructions, since that is
+architectural progress rather than wall time. **Implemented in the
+Stage 1 golden model** and in the shared model/RTL contract for the
+RTL worker; verified here in the model only.
+*Flagged for Jeff.*
+
+## 10. Boot map, Stage 1 — reset PC 0, RAM at 0, UART at 0x10000000
+
+**Decision (Stage 1 only):**
+
+| Address | Meaning |
+|---|---|
+| `0x00000000` | reset PC; RAM base (code and data) |
+| `0x10000000` | UART data: store = TX byte (low byte), load = RX byte (consumed; 0 if none) |
+| `0x10000008` | UART status (read-only): bit0 RX-ready, bit1 TX-ready (= 1) |
+
+Aligned accesses only; every other MMIO address access-faults. The
+real board/DDR/interrupt-controller map is **deferred** to the SoC
+document once the board decision (ULX3S vs Arty class) firms up.
+**Implemented in the Stage 1 golden model** (captured `uart_out`,
+queued `uart_in`).
+*Flagged for Jeff: this is a bring-up map, not the SoC map.*
+
+## 11. Name — repo `f64`, prose f00/64, keep
+
+**Decision:** keep both. The repository and filenames say `f64`; prose
+says f00/64. The collision with Rust's `f64` type is accepted and
+managed by context rather than by renaming the project.
+*Flagged for Jeff: entirely his call if it starts to grate.*
+
+---
+
+## Stage 1 contract notes (model/RTL shared, for the record)
+
+These were fixed as the shared Stage 1 contract so the golden model
+and the RTL agree; they are recorded here because two of them are
+easy to get wrong by RISC-V habit:
+
+- **SPP polarity:** `sstatus.SPP` = 1 means the previous mode was
+  **U**, 0 means S — the opposite polarity to RISC-V. Trap/interrupt
+  dispatch sets it that way; `ERET` returns to U iff SPP = 1, sets
+  `SIE ← SPIE`, `SPIE ← 1`. `ERET` in U traps illegal.
+- **Trap dispatch is opt-in in the model** (`F64(dispatch_traps=True)`)
+  so the original self-tests keep their raise-to-caller behaviour.
+  Dispatch sets `sepc`/`scause`/`stval`/`SPP`/`SPIE`, clears `SIE`,
+  enters S, and vectors to `stvec` (direct, or base + 4×cause when
+  `stvec[1:0] = 1`; interrupt vector index is the interrupt number).
+  With `stvec = 0`, EBREAK still halts/raises.
+- **PMP:** 8 regions, `pmpcfg0` (0x3A0) byte per region
+  (R/W/X, mode[4:3]: 0 OFF, 1 TOR, 3 NAPOT, lock bit 7),
+  `pmpaddr0–7` (0x3B0–0x3B7) hold `addr >> 2`. First matching region
+  decides; U mode is always checked, in S mode only a locked region
+  can deny; no match faults in U and is allowed in S. Fault causes:
+  fetch 1, load 5, store 7. Applies to RAM and MMIO. Locked cfg/addr
+  writes are ignored.
+- **Interrupts:** `sie`/`sip` bits SS=1, ST=5, SE=9; taken at an
+  instruction boundary when `sstatus.SIE` and `sie & sip`, priority
+  SE > ST > SS, `scause = (1<<63) | n`, `sepc` = next PC. Timer pends
+  when `time >= stimecmp` (CSR 0x14D, resets to 2⁶⁴−1 so it cannot
+  fire spuriously). In `sip` only SS is software-writable; hardware
+  pending is ORed in on read.
+- **CSRs added:** `stimecmp` 0x14D, `pmpcfg0`, `pmpaddr0–7`, and
+  read-only `sarch` 0xF15 = 0 (no FP/SIMD/atomics/crypto in Stage 1,
+  VLEN 0). U mode: `s*`/privileged CSRs trap illegal;
+  `fcsr`/`cycle`/`time`/`instret`/`hartid`/`sarch` are U-readable.
+- **Three-source ALU:** opcode 0x11, funct[4:0]: `ADDC` (0)
+  `rd = rs1 + rs2 + rs3[0]`, `SUBB` (1) `rd = rs1 − rs2 − rs3[0]`,
+  `MADD` (2) `rd = rs1×rs2 + rs3` (low 64).
+- **Still illegal in Stage 1:** FP, SIMD, atomics and crypto trap
+  illegal in the model and are rejected by the assembler (Stage 4+).

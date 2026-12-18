@@ -10,15 +10,22 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**ISA definition stage. No RTL yet.** This repo currently holds the
-proposal, the ISA definition draft, a Python golden model of the core
-integer subset, and an assembler skeleton. Nothing here executes on
-hardware, and no performance claim is made.
+**Stage 1 in-order core implemented and verified in simulation
+(18 Dec 2026).** A 5-stage in-order VHDL pipeline (integer ISA,
+supervisor/user, PMP, traps/interrupts, UART MMIO) diffed against the
+Python golden model: instruction suite 94/94 implemented mnemonics,
+11 directed GHDL programs, 24 randomised programs x 200 instructions
+register-exact, hello/fib/hangman transcripts identical in model and
+RTL. No caches, no paging/TLB, FP/SIMD/atomics/crypto trap illegal
+(Stage 4), multiply/divide combinational in EX. Nothing here has run
+on FPGA hardware yet, and no performance claim is made. ISA open
+questions are resolved/deferred in docs/DECISIONS.md, flagged for
+Jeff's review.
 
 ## Staged plan (summary; full proposal in docs/PROPOSAL.md)
 
 0. Verify f00 + golden model — done for control unit, 18 Dec 2026.
-1. f64 ISA + 5-stage in-order core, caches.
+1. f64 ISA + 5-stage in-order core — done in simulation; caches next.
 2. 2-wide superscalar.
 3. Out-of-order: rename, ROB, speculative load, branch prediction,
    precise in-order commit.
@@ -36,7 +43,9 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/PROPOSAL.md` — f00/64 proposal (architecture, costing, ladder)
 - `docs/F64-ISA.md` — ISA definition draft
 - `golden/` — Python golden model + assembler skeleton, self-tested
-- `rtl/` — RTL, when it exists (empty for now, deliberately)
+- `rtl/` — Stage 1 VHDL core + GHDL testbench (see rtl/README.md)
+- `programs/` — hello/fib/hangman assembly + .hex images
+- `tools/` — GHDL harness (directed + randomised vs golden model)
 - `tests/` — test harness pattern inherited from polished f00
 
 ## Licence

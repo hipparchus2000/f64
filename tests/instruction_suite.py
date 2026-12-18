@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""f64 Stage 1 per-instruction directed test suite (vs golden model).
+
+Every implemented mnemonic gets at least one directed case with an
+independently computed expected result, assembled with f64_asm and run
+in f64_model.  Trap cases cover illegal / misaligned / access / PMP /
+ECALL-ERET round trip / interrupts / UART.
+
+Coverage denominator: base mnemonics defined in docs/F64-ISA.md.
+Implemented = Stage 1 (integer + R3 + system/CSR + hints).
+Defined-not-implemented = FP / SIMD / atomics / crypto base mnemonics
+(Stage 4+; width/format/size variants such as fadd.s, vadd.i8, amoadd.w
+count once, under their base mnemonic).  Pseudo-instructions (li, mv,
+ret, csrr, ...) are not counted either way.
+
+Exits non-zero on any failure.
+"""
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "golden"))
+from f64_asm import assemble, AsmError          # noqa: E402
+from f64_model import F64, Trap, CAUSE, MASK64  # noqa: E402
+
+M32 = (1 << 32) - 1
+
+
+def s64(v):
+    v &= MASK64
+    return v - (1 << 64) if v >> 63 else v
+
+
+def s32(v):
+    v &= M32
+    return v - (1 << 32) if v >> 31 else v
+
+
+# --------------------------------------------------------------------------
+# Coverage bookkeeping
+# --------------------------------------------------------------------------
+
+IMPLEMENTED = (
+    # ALU_R, 41 functs
+    "ADD SUB AND OR XOR SLL SRL SRA SLT SLTU MUL MULH MULHSU MULHU "
+    "DIV DIVU REM REMU ROL ROR CLZ CTZ POPCNT MIN MAX MINU MAXU REV8 "
+    "ADDW SUBW SLLW SRLW SRAW MULW DIVW DIVUW REMW REMUW "
+    "SEXT_B SEXT_H SEXT_W "
+    # immediate / U-type
+    "ADDI ANDI ORI XORI SLTI SLTIU SLLI SRLI SRAI LUI AUIPC LI20 "
+    "ADDIW SLLIW SRLIW SRAIW "
+    # loads / stores / hint
+    "LB LH LW LD LBU LHU LWU SB SH SW SD PREFETCH "
+    # control flow
+    "BEQ BNE BLT BGE BLTU BGEU JAL JALR "
+    # system / CSR / cache
+    "ECALL EBREAK WFI ERET FENCE FENCE.I SFENCE.VMA "
+    "CSRRW CSRRS CSRRC CSRRWI CSRRSI CSRRCI CACHE "
+    # three-source
+    "ADDC SUBB MADD"
+).split()
+
+NOT_IMPLEMENTED = (
+    # FP: loads/stores, FP_R, FP_R3, FP_MV (base mnemonics)
+    "FLW FLD FSW FSD FADD FSUB FMUL FDIV FSQRT FMIN FMAX FEQ FLT FLE "
+    "FSGNJ FSGNJN FSGNJX FMADD FMSUB FNMADD FNMSUB FCVT FMV.X.D FMV.D.X "
+    "FMV.X.W FMV.W.X FCLASS "
+    # SIMD: VLD/VST, V_R, V_R2, broadcast/immediate, mask logic
+    "VLD VST VADD VSUB VMUL VMIN VMAX VAND VOR VXOR VSLL VSRL VSRA "
+    "VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA VADD_SAT VSUB_SAT VMUL_WIDE "
+    "VQMOVN VDOT_U8S8 VABS VNOT VINTERLEAVE VDEINTERLEAVE V_BCAST V_I "
+    "KAND KOR KXOR KNOT "
+    # Atomics
+    "LR SC AMOADD AMOSWAP AMOXOR AMOAND AMOOR AMOMIN AMOMAX AMOMINU "
+    "AMOMAXU "
+    # Crypto
+    "CRC32C CLMUL CLMULH AESENC AESDEC AESKEY SHA256MSG SHA256SUM"
+).split()
+
+checks = 0
+failures = []
+covered = set()
+
+
+def check(cond, label):
+    global checks
+    checks += 1
+    if not cond:
+        failures.append(label)
+        print(f"FAIL: {label}")
+
+
+def run_src(source, mnemonic=None, dispatch=False, uart_in=b"",
+            max_steps=100000):
+    """Assemble + run to EBREAK.  Returns cpu, or None (failure recorded
+    by caller via check on the label if needed)."""
+    if mnemonic:
+        covered.add(mnemonic)
+    words, _ = assemble(source)
+    cpu = F64(mem_size=1 << 20, dispatch_traps=dispatch, uart_in=uart_in)
+    cpu.load_program(words)
+    result = cpu.run(max_steps=max_steps)
+    return cpu, result
+
+
+def expect_reg(mnemonic, source, reg, expected, label=None):
+    try:
+        cpu, result = run_src(source, mnemonic)
+    except Exception as e:                       # noqa: BLE001
+        check(False, f"{mnemonic}: raised {e!r}")
+        return None
+    check(result == "ebreak", f"{mnemonic}: halts ({result})")
+    check(cpu.regs[reg] == expected & MASK64,
+          label or f"{mnemonic}: r{reg}={cpu.regs[reg]:#x} "
+                   f"want {expected & MASK64:#x}")
+    return cpu
+
+
+# --------------------------------------------------------------------------
+# ALU_R: one directed case per funct, expected computed independently
+# --------------------------------------------------------------------------
+
+def alu_r_cases():
+    a, b = -100, 7
+    ua, ub = a & MASK64, b
+    cases = [
+        ("ADD", a + b), ("SUB", a - b), ("AND", ua & ub),
+        ("OR", ua | ub), ("XOR", ua ^ ub),
+        ("SLL", ua << 7), ("SRL", ua >> 7), ("SRA", a >> 7),
+        ("SLT", 1), ("SLTU", 0),
+        ("MUL", a * b), ("MULH", (a * b) >> 64),
+        ("MULHSU", (a * ub) >> 64), ("MULHU", (ua * ub) >> 64),
+        ("DIV", -14), ("DIVU", ua // ub), ("REM", -2), ("REMU", ua % ub),
+        ("ROL", ((ua << 7) | (ua >> 57)) & MASK64),
+        ("ROR", ((ua >> 7) | (ua << 57)) & MASK64),
+        ("MIN", a), ("MAX", b), ("MINU", b), ("MAXU", ua),
+        ("ADDW", s32(a + b)), ("SUBW", s32(a - b)),
+        ("SLLW", s32((ua & M32) << 7)), ("SRLW", s32((ua & M32) >> 7)),
+        ("SRAW", s32(s32(a) >> 7)), ("MULW", s32(a * b)),
+        ("DIVW", -14), ("DIVUW", s32((ua & M32) // ub)),
+        ("REMW", -2), ("REMUW", s32((ua & M32) % ub)),
+    ]
+    for name, expected in cases:
+        expect_reg(name, f"li a0, {a}\nli a1, {b}\n{name.lower()} a2, a0, a1\n"
+                         f"ebreak\n", 12, expected)
+    # Unary ops
+    expect_reg("CLZ", "li a0, 0x1000\nclz a2, a0\nebreak\n", 12, 51)
+    expect_reg("CTZ", "li a0, 0x1000\nctz a2, a0\nebreak\n", 12, 12)
+    expect_reg("POPCNT", "li a0, 0xF0F0\npopcnt a2, a0\nebreak\n", 12, 8)
+    expect_reg("REV8", "li a0, 0x0102030405060708\nrev8 a2, a0\nebreak\n",
+               12, 0x0807060504030201)
+    expect_reg("SEXT_B", "li a0, 0x80\nsext_b a2, a0\nebreak\n", 12, -128)
+    expect_reg("SEXT_H", "li a0, 0x8001\nsext_h a2, a0\nebreak\n",
+               12, -32767)
+    expect_reg("SEXT_W", "li a0, 0x80000001\nsext_w a2, a0\nebreak\n",
+               12, s32(0x80000001))
+    # Divide corners: by zero and INT_MIN/-1 (deterministic, no trap)
+    cpu, _ = run_src("li a0, -5\ndiv a2, a0, zero\nrem a3, a0, zero\n"
+                     "divu a4, a0, zero\nremu a5, a0, zero\nebreak\n", "DIV")
+    check(cpu.regs[12] == MASK64 and cpu.regs[13] == (-5) & MASK64,
+          "DIV/REM by zero")
+    check(cpu.regs[14] == MASK64 and cpu.regs[15] == (-5) & MASK64,
+          "DIVU/REMU by zero")
+    # Shift amount masking (rs2[5:0])
+    expect_reg("SLL", "li a0, 1\nli a1, 65\nsll a2, a0, a1\nebreak\n",
+               12, 2, "SLL shift masked to 6 bits")
+
+
+def imm_cases():
+    expect_reg("ADDI", "addi a2, zero, -1234\nebreak\n", 12, -1234)
+    expect_reg("ANDI", "li a0, 0xFF\nandi a2, a0, 0x3C\nebreak\n", 12, 0x3C)
+    expect_reg("ORI", "li a0, 0xF0\nori a2, a0, 0x0F\nebreak\n", 12, 0xFF)
+    expect_reg("XORI", "li a0, 0xFF\nxori a2, a0, -1\nebreak\n", 12, -256)
+    expect_reg("SLTI", "addi a0, zero, -1\nslti a2, a0, 0\nebreak\n", 12, 1)
+    expect_reg("SLTIU", "addi a0, zero, -1\nsltiu a2, a0, 0\nebreak\n", 12, 0)
+    expect_reg("SLLI", "addi a0, zero, 3\nslli a2, a0, 40\nebreak\n",
+               12, 3 << 40)
+    expect_reg("SRLI", "addi a0, zero, -1\nsrli a2, a0, 60\nebreak\n", 12, 0xF)
+    expect_reg("SRAI", "addi a0, zero, -16\nsrai a2, a0, 2\nebreak\n", 12, -4)
+    expect_reg("LUI", "lui a2, 0x12345\nebreak\n", 12, 0x12345000)
+    expect_reg("AUIPC", "nop\nauipc a2, 0\nebreak\n", 12, 4)
+    expect_reg("LI20", "li20 a2, -123456\nebreak\n", 12, -123456)
+    expect_reg("ADDIW", "li a0, 0x7FFFFFFF\naddiw a2, a0, 1\nebreak\n",
+               12, s32(0x80000000))
+    expect_reg("SLLIW", "addi a0, zero, 1\nslliw a2, a0, 31\nebreak\n",
+               12, s32(0x80000000))
+    expect_reg("SRLIW", "li a0, -1\nsrliw a2, a0, 28\nebreak\n", 12, 0xF)
+    expect_reg("SRAIW", "li a0, -16\nsraiw a2, a0, 2\nebreak\n", 12, -4)
+
+
+def load_store_cases():
+    # One data quadword, every load width/extension; every store width.
+    src = """
+        la   a0, data
+        lb   a2, 0(a0)
+        lbu  a3, 0(a0)
+        lh   a4, 0(a0)
+        lhu  a5, 0(a0)
+        lw   a6, 0(a0)
+        lwu  a7, 0(a0)
+        ld   s2, 0(a0)
+        ebreak
+        .align 8
+data:   .quad 0x1122334455669988
+    """
+    cpu, result = run_src(src)
+    for m in ("LB", "LBU", "LH", "LHU", "LW", "LWU", "LD"):
+        covered.add(m)
+    v = 0x1122334455669988
+    check(result == "ebreak", "loads halt")
+    check(cpu.regs[12] == 0xFFFFFFFFFFFFFF88, "LB sign-extends")
+    check(cpu.regs[13] == 0x88, "LBU zero-extends")
+    check(cpu.regs[14] == (-0x6678) & MASK64, "LH sign-extends")
+    check(cpu.regs[15] == 0x9988, "LHU zero-extends")
+    check(cpu.regs[16] == s32(v) & MASK64, "LW sign-extends")
+    check(cpu.regs[17] == v & M32, "LWU zero-extends")
+    check(cpu.regs[18] == v, "LD full quadword")
+
+    src = """
+        li   a0, 0x4000
+        li   a1, 0x1122334455667788
+        sd   a1, 0(a0)
+        li   a1, 0xAA
+        sb   a1, 1(a0)
+        li   a1, 0xBBCC
+        sh   a1, 2(a0)
+        li   a1, 0xDDEEFF00
+        sw   a1, 4(a0)
+        ld   a2, 0(a0)
+        ebreak
+    """
+    cpu, _ = run_src(src)
+    for m in ("SB", "SH", "SW", "SD"):
+        covered.add(m)
+    check(cpu.regs[12] == 0xDDEEFF00BBCCAA88, "SB/SH/SW/SD compose")
+
+    expect_reg("PREFETCH",
+               "li a0, 0x4000\nprefetch 0(a0)\nprefetch 64(a0)\n"
+               "addi a2, zero, 5\nebreak\n", 12, 5)
+
+
+def branch_jump_cases():
+    for name, x, y, taken in [
+            ("BEQ", 5, 5, True), ("BEQ", 5, 6, False),
+            ("BNE", 5, 6, True), ("BNE", 5, 5, False),
+            ("BLT", -1, 1, True), ("BLT", 1, -1, False),
+            ("BGE", 1, -1, True), ("BGE", -1, 1, False),
+            ("BLTU", 1, -1, True), ("BLTU", -1, 1, False),
+            ("BGEU", -1, 1, True), ("BGEU", 1, -1, False)]:
+        src = (f"li a0, {x}\nli a1, {y}\n{name.lower()} a0, a1, skip\n"
+               f"addi a2, zero, 1\nskip: addi a3, zero, 2\nebreak\n")
+        cpu, _ = run_src(src, name)
+        check((cpu.regs[12] == 0) == taken and cpu.regs[13] == 2,
+              f"{name} {x},{y} taken={taken}")
+    # JAL link + skip; JALR return through ra.
+    cpu, _ = run_src("jal ra, there\naddi a2, zero, 1\n"
+                     "there: addi a3, zero, 2\nebreak\n", "JAL")
+    check(cpu.regs[12] == 0 and cpu.regs[13] == 2 and cpu.regs[1] == 4,
+          "JAL link and skip")
+    cpu, _ = run_src("la a0, there\njalr ra, 0(a0)\naddi a2, zero, 1\n"
+                     "ebreak\nthere: addi a2, zero, 9\n"
+                     "jalr zero, 0(ra)\n", "JALR")
+    # jalr there returns to addi a2,1 which overwrites 9 -- order check:
+    check(cpu.regs[12] == 1, "JALR call/return resumes after call site")
+
+
+def system_csr_cases():
+    # EBREAK halts (dispatch off); WFI/FENCE/FENCE.I/SFENCE.VMA are NOPs
+    # in S; CACHE is a NOP; each still counted as covered.
+    cpu, result = run_src(
+        "wfi\nfence\nfence.i\nsfence.vma\nli a0, 0x4000\n"
+        "cache clean, 0(a0)\ncache invalidate, (a0)\ncache flush, (a0)\n"
+        "addi a2, zero, 3\nebreak\n")
+    for m in ("EBREAK", "WFI", "FENCE", "FENCE.I", "SFENCE.VMA", "CACHE"):
+        covered.add(m)
+    check(result == "ebreak" and cpu.regs[12] == 3,
+          "WFI/FENCE/FENCE.I/SFENCE.VMA/CACHE are model NOPs, EBREAK halts")
+
+    # All six CSR forms on sscratch.
+    cpu, _ = run_src("""
+        li     a0, 0xF0
+        csrrw  a2, sscratch, a0
+        csrrs  a3, sscratch, zero
+        li     a1, 0x0F
+        csrrs  a4, sscratch, a1
+        csrrc  a5, sscratch, a0
+        csrrwi a6, sscratch, 5
+        csrrsi a7, sscratch, 2
+        csrrci s2, sscratch, 1
+        csrr   s3, sscratch
+        ebreak
+    """)
+    for m in ("CSRRW", "CSRRS", "CSRRC", "CSRRWI", "CSRRSI", "CSRRCI"):
+        covered.add(m)
+    check(cpu.regs[12] == 0 and cpu.regs[13] == 0xF0, "CSRRW/CSRRS old")
+    check(cpu.regs[14] == 0xF0 and cpu.regs[15] == 0xFF, "CSRRS/CSRRC old")
+    check(cpu.regs[16] == 0x0F and cpu.regs[17] == 5, "CSRRWI/CSRRSI old")
+    check(cpu.regs[18] == 7 and cpu.regs[19] == 6, "CSRRCI old/final")
+
+    # R3
+    cpu, _ = run_src("li a0, 1000\nli a1, 23\nli a2, 1\n"
+                     "addc a3, a0, a1, a2\nsubb a4, a0, a1, a2\n"
+                     "madd a5, a0, a1, a2\nebreak\n")
+    for m in ("ADDC", "SUBB", "MADD"):
+        covered.add(m)
+    check(cpu.regs[13] == 1024, "ADDC")
+    check(cpu.regs[14] == 976, "SUBB")
+    check(cpu.regs[15] == 23001, "MADD")
+
+
+def trap_cases():
+    def expect_trap(source, cause, label, dispatch=False, setup=None):
+        try:
+            words, _ = assemble(source)
+            cpu = F64(mem_size=1 << 20, dispatch_traps=dispatch)
+            cpu.load_program(words)
+            if setup:
+                setup(cpu)
+            cpu.run(max_steps=1000)
+            check(False, f"{label}: no trap")
+            return None
+        except Trap as t:
+            check(t.cause == cause, f"{label}: cause {t.cause} want {cause}")
+            return t
+
+    expect_trap("ecall\n", CAUSE["ECALL_S"], "ECALL from S")
+    covered.add("ECALL")
+    expect_trap("li a0, 0x4001\nld a2, 0(a0)\n",
+                CAUSE["MISALIGNED_LOAD"], "misaligned LD")
+    expect_trap("li a0, 0x4002\nsw a2, 0(a0)\n",
+                CAUSE["MISALIGNED_STORE"], "misaligned SW")
+    expect_trap("li a0, 6\njalr zero, 0(a0)\n",
+                CAUSE["MISALIGNED_FETCH"], "misaligned fetch")
+    expect_trap("li a0, 0x7FFFFFF8\nld a2, 0(a0)\n",
+                CAUSE["LOAD_ACCESS"], "out-of-range LD")
+    expect_trap("li a0, 0x10000004\nlbu a2, 0(a0)\n",
+                CAUSE["LOAD_ACCESS"], "unknown MMIO load")
+    # Illegal: zero word and FP opcode word (assembler rejects FP, so
+    # hand-encode) both trap illegal in the model.
+    for word, label in [(0, "zero word"), (0x34 << 25, "FP_R opcode"),
+                        (0x3A << 25, "V_R opcode"), (0x4A << 25, "AMO opcode"),
+                        (0x50 << 25, "XCRYPTO opcode")]:
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program([word])
+        try:
+            cpu.step()
+            check(False, f"illegal {label}: no trap")
+        except Trap as t:
+            check(t.cause == CAUSE["ILLEGAL"], f"illegal {label}")
+    # Assembler rejects later-stage mnemonics.
+    for src in ("fadd a0, a1, a2", "vadd v1, v2, v3",
+                "amoadd.d a0, a1, (a2)", "crc32c a0, a1, a2"):
+        try:
+            assemble(src)
+            check(False, f"assembler should reject {src!r}")
+        except AsmError:
+            check(True, f"assembler rejects {src!r}")
+
+    # ECALL/ERET round trip: S sets PMP (NAPOT RWX 0..16MiB), drops to
+    # U via ERET (SPP=1), U does work + ECALL, handler skips the ECALL
+    # and ERETs back; U then EBREAKs into the handler, which clears
+    # stvec and EBREAKs for real.  Covers ECALL + ERET.
+    src = """
+        li    a0, 0x1FFFFF
+        csrw  pmpaddr0, a0
+        li    a0, 0x1F
+        csrw  pmpcfg0, a0
+        la    a0, handler
+        csrw  stvec, a0
+        la    a0, user
+        csrw  sepc, a0
+        li    a0, 4
+        csrw  sstatus, a0
+        eret
+user:   addi  a2, a2, 7
+        ecall
+        addi  a2, a2, 1
+        ebreak
+handler:
+        csrr  s2, scause
+        li    a0, 3
+        beq   s2, a0, brk
+        csrr  a0, sepc
+        addi  a0, a0, 4
+        csrw  sepc, a0
+        eret
+brk:    csrw  stvec, zero
+        ebreak
+    """
+    cpu, result = run_src(src, dispatch=True)
+    covered.update({"ECALL", "ERET"})
+    check(result == "ebreak", "ECALL/ERET round trip halts")
+    check(cpu.regs[12] == 8, "U-mode work either side of ECALL")
+    check(cpu.regs[18] == CAUSE["BREAKPOINT"], "final scause = breakpoint")
+
+    # PMP: U-mode load outside the region faults (cause 5) into handler;
+    # locked region denies an S-mode store.
+    src = """
+        li    a0, 0x1FFFFF
+        csrw  pmpaddr0, a0
+        li    a0, 0x1D
+        csrw  pmpcfg0, a0
+        la    a0, handler
+        csrw  stvec, a0
+        la    a0, user
+        csrw  sepc, a0
+        li    a0, 4
+        csrw  sstatus, a0
+        eret
+user:   li    a1, 0x10000000
+        lbu   a2, 0(a1)
+        ebreak
+handler:
+        csrr  s2, scause
+        csrw  stvec, zero
+        ebreak
+    """
+    # Region is R+X (0x1D = NAPOT|R|X, no W) over RAM only; UART load
+    # has no matching region in U -> load access fault.
+    cpu, result = run_src(src, dispatch=True)
+    check(cpu.regs[18] == CAUSE["LOAD_ACCESS"],
+          "PMP: U load with no matching region faults (cause 5)")
+
+    cpu = F64(mem_size=1 << 20)
+    words, _ = assemble("""
+        li    a0, 0x1FFFFF
+        csrw  pmpaddr0, a0
+        li    a0, 0x9D
+        csrw  pmpcfg0, a0
+        li    a1, 0x4000
+        sd    zero, 0(a1)
+    """)
+    cpu.load_program(words)
+    try:
+        cpu.run(max_steps=100)
+        check(False, "PMP locked region should deny S store")
+    except Trap as t:
+        check(t.cause == CAUSE["STORE_ACCESS"],
+              "PMP: locked R+X region denies S store (cause 7)")
+
+    # Interrupts: external injected + priority, timer via stimecmp.
+    src = """
+        la    a0, handler
+        csrw  stvec, a0
+        li    a0, 0x222
+        csrw  sie, a0
+        li    a0, 1
+        csrw  sstatus, a0
+        addi  a2, zero, 1
+        ebreak
+handler:
+        csrr  s2, scause
+        csrw  stvec, zero
+        ebreak
+    """
+    words, _ = assemble(src)
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program(words)
+    cpu.pending_interrupts = {"SS", "external"}
+    result = cpu.run(max_steps=1000)
+    check(result == "ebreak" and cpu.regs[18] == (1 << 63) | 9,
+          "interrupt: SE taken before SS (priority)")
+
+    src = """
+        la    a0, handler
+        csrw  stvec, a0
+        li    a0, 2
+        csrw  stimecmp, a0
+        li    a0, 32
+        csrw  sie, a0
+        li    a0, 1
+        csrw  sstatus, a0
+        nop
+        nop
+        nop
+        ebreak
+handler:
+        csrr  s2, scause
+        li    a0, 0x7FFFF
+        csrw  stimecmp, a0
+        csrw  stvec, zero
+        ebreak
+    """
+    cpu, result = run_src(src, dispatch=True)
+    check(cpu.regs[18] == (1 << 63) | 5, "interrupt: timer cause (1<<63)|5")
+
+    # UART: polled TX/RX through MMIO.
+    src = """
+        li    a0, 0x10000000
+wait:   lbu   a1, 8(a0)
+        andi  a1, a1, 2
+        beqz  a1, wait
+        li    a1, 'X'
+        sb    a1, 0(a0)
+rx:     lbu   a1, 8(a0)
+        andi  a1, a1, 1
+        beqz  a1, rx
+        lbu   a2, 0(a0)
+        ebreak
+    """
+    cpu, result = run_src(src, uart_in=b"Q")
+    check(bytes(cpu.uart_out) == b"X", "UART TX via MMIO")
+    check(cpu.regs[12] == ord("Q"), "UART RX via MMIO")
+
+
+def main():
+    alu_r_cases()
+    imm_cases()
+    load_store_cases()
+    branch_jump_cases()
+    system_csr_cases()
+    trap_cases()
+
+    missing = [m for m in IMPLEMENTED if m not in covered]
+    check(not missing, f"all implemented mnemonics covered (missing {missing})")
+    total = len(IMPLEMENTED) + len(NOT_IMPLEMENTED)
+    print(f"coverage: {len(IMPLEMENTED)}/{total} base mnemonics defined "
+          f"in F64-ISA.md implemented in Stage 1 "
+          f"({100.0 * len(IMPLEMENTED) / total:.1f}%); "
+          f"{len(NOT_IMPLEMENTED)} defined-not-implemented "
+          f"(FP/SIMD/atomics/crypto, Stage 4+)")
+    print(f"implemented mnemonics directed-tested: "
+          f"{len(covered & set(IMPLEMENTED))}/{len(IMPLEMENTED)}")
+    if failures:
+        print(f"FAIL {len(failures)} of {checks} checks "
+              f"(instruction suite)")
+        return 1
+    print(f"PASS {checks} checks (instruction suite)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

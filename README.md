@@ -90,6 +90,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 
 - `docs/PROPOSAL.md` — f00/64 proposal (architecture, costing, ladder)
 - `docs/F64-ISA.md` — ISA definition draft
+- `docs/ARCHITECTURE.md` — architecture diagram (Stage 5)
 - `golden/` — Python golden model + assembler, self-tested
 - `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + GHDL testbench (see rtl/README.md)
 - `programs/` — hello/fib/hangman assembly + .hex images

@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1060" viewBox="0 0 1680 1060" font-family="DejaVu Sans, Noto Sans, sans-serif">
+<defs><marker id="ah" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 z" fill="#33506e"/></marker></defs>
+<rect width="1680" height="1060" fill="#fbfcfe"/>
+<text x="840.0" y="42" text-anchor="middle" font-size="30" font-weight="bold" fill="#122539">f64 — single-core out-of-order processor</text>
+<text x="840.0" y="70" text-anchor="middle" font-size="16" fill="#48617c">Stage 5 (paging/TLB) as pushed c49ecbf · 18 Dec 2026 · simulation-verified vs Python golden model · no synthesis / timing / FPGA yet</text>
+<rect x="30" y="92" width="1620" height="760" rx="16" fill="none" stroke="#8aa3bb" stroke-width="2"/>
+<text x="52" y="120" font-size="15" font-weight="bold" fill="#48617c">CORE (VHDL-2008, rtl/f64_core.vhd)</text>
+<rect x="60" y="140" width="270" height="118" rx="10" fill="#e8f0e9" stroke="#3c6444" stroke-width="1.8"/>
+<text x="195.0" y="164" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">FETCH  2 / cycle</text>
+<text x="195.0" y="186" text-anchor="middle" font-size="13.5" fill="#2c4258">BTB 64 entries · gshare 512</text>
+<text x="195.0" y="204" text-anchor="middle" font-size="13.5" fill="#2c4258">9-bit global history, 2-bit ctrs</text>
+<text x="195.0" y="222" text-anchor="middle" font-size="13.5" fill="#2c4258">JAL at fetch · JALR via BTB</text>
+<text x="195.0" y="240" text-anchor="middle" font-size="13.5" fill="#2c4258">fetch queue 8 entries</text>
+<rect x="400" y="140" width="300" height="118" rx="10" fill="#e8f0e9" stroke="#3c6444" stroke-width="1.8"/>
+<text x="550.0" y="164" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">DECODE + RENAME  2-wide</text>
+<text x="550.0" y="186" text-anchor="middle" font-size="13.5" fill="#2c4258">3 RATs: GPR · v (FP/SIMD) · mask k</text>
+<text x="550.0" y="204" text-anchor="middle" font-size="13.5" fill="#2c4258">ROB-as-rename, no phys. reg file</text>
+<text x="550.0" y="222" text-anchor="middle" font-size="13.5" fill="#2c4258">operand capture at dispatch</text>
+<text x="550.0" y="240" text-anchor="middle" font-size="13.5" fill="#2c4258">WAW / WAR eliminated</text>
+<rect x="770" y="140" width="330" height="118" rx="10" fill="#fdf3e0" stroke="#8a6a2f" stroke-width="1.8"/>
+<text x="935.0" y="164" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">REORDER BUFFER  96 entries</text>
+<text x="935.0" y="186" text-anchor="middle" font-size="13.5" fill="#2c4258">values live in ROB entries</text>
+<text x="935.0" y="204" text-anchor="middle" font-size="13.5" fill="#2c4258">128-bit datapath (GPR in low half)</text>
+<text x="935.0" y="222" text-anchor="middle" font-size="13.5" fill="#2c4258">mispredict: flush younger,</text>
+<text x="935.0" y="240" text-anchor="middle" font-size="13.5" fill="#2c4258">rebuild RAT from surviving ROB</text>
+<rect x="1170" y="140" width="300" height="118" rx="10" fill="#fdf3e0" stroke="#8a6a2f" stroke-width="1.8"/>
+<text x="1320.0" y="164" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">COMMIT  2 / cycle, in order</text>
+<text x="1320.0" y="186" text-anchor="middle" font-size="13.5" fill="#2c4258">precise traps at commit head</text>
+<text x="1320.0" y="204" text-anchor="middle" font-size="13.5" fill="#2c4258">interrupts at commit boundary</text>
+<text x="1320.0" y="222" text-anchor="middle" font-size="13.5" fill="#2c4258">arch. reg file written here only</text>
+<text x="1320.0" y="240" text-anchor="middle" font-size="13.5" fill="#2c4258">fcsr / FS / VS-Dirty update here</text>
+<rect x="1520" y="140" width="110" height="118" rx="10" fill="#fbeaea" stroke="#8a3c3c" stroke-width="1.8"/>
+<text x="1575.0" y="164" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">TRAPS</text>
+<text x="1575.0" y="186" text-anchor="middle" font-size="12.5" fill="#2c4258">S / U modes</text>
+<text x="1575.0" y="204" text-anchor="middle" font-size="12.5" fill="#2c4258">PMP + page</text>
+<text x="1575.0" y="222" text-anchor="middle" font-size="12.5" fill="#2c4258">faults</text>
+<text x="1575.0" y="240" text-anchor="middle" font-size="12.5" fill="#2c4258">WFI · ERET</text>
+<line x1="330" y1="199" x2="400" y2="199" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="700" y1="199" x2="770" y2="199" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="1100" y1="199" x2="1170" y2="199" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<line x1="1470" y1="199" x2="1520" y2="199" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="400" y="300" width="300" height="118" rx="10" fill="#eef3f8" stroke="#33506e" stroke-width="1.8"/>
+<text x="550.0" y="324" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">ISSUE QUEUE  32 entries</text>
+<text x="550.0" y="346" text-anchor="middle" font-size="13.5" fill="#2c4258">unified, oldest-ready select</text>
+<text x="550.0" y="364" text-anchor="middle" font-size="13.5" fill="#2c4258">wakeup by result broadcast</text>
+<text x="550.0" y="382" text-anchor="middle" font-size="13.5" fill="#2c4258">issuable cycle after broadcast</text>
+<text x="550.0" y="400" text-anchor="middle" font-size="13.5" fill="#2c4258">no pairing restrictions</text>
+<rect x="60" y="300" width="270" height="118" rx="10" fill="#eef3f8" stroke="#33506e" stroke-width="1.8"/>
+<text x="195.0" y="324" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">REGISTER FILES</text>
+<text x="195.0" y="346" text-anchor="middle" font-size="13.5" fill="#2c4258">32 × 64-bit GPR  (r0 = 0)</text>
+<text x="195.0" y="364" text-anchor="middle" font-size="13.5" fill="#2c4258">32 × 128-bit v  (FP low half)</text>
+<text x="195.0" y="382" text-anchor="middle" font-size="13.5" fill="#2c4258">k0–k7 masks, k0 = all-ones</text>
+<text x="195.0" y="400" text-anchor="middle" font-size="13.5" fill="#2c4258">CSRs: sstatus, ptbr, PMP, fcsr…</text>
+<line x1="550" y1="258" x2="550" y2="300" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<text x="550.0" y="273.0" text-anchor="middle" font-size="12" fill="#33506e">dispatch</text>
+<polyline points="330,359 400,359" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="770" y="300" width="330" height="150" rx="10" fill="#e9e6f5" stroke="#554a8a" stroke-width="1.8"/>
+<text x="935.0" y="324" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">LANE A — full datapath</text>
+<text x="935.0" y="346" text-anchor="middle" font-size="13.5" fill="#2c4258">integer ALU · mul / div</text>
+<text x="935.0" y="364" text-anchor="middle" font-size="13.5" fill="#2c4258">branch / jump resolve</text>
+<text x="935.0" y="382" text-anchor="middle" font-size="13.5" fill="#2c4258">scalar FP f32+f64, FMA, sqrt</text>
+<text x="935.0" y="400" text-anchor="middle" font-size="13.5" fill="#2c4258">SIMD 128-bit lanes i8…i64, f32/f64</text>
+<text x="935.0" y="418" text-anchor="middle" font-size="13.5" fill="#2c4258">VFMA · VDOT int8 dot → i32</text>
+<text x="935.0" y="436" text-anchor="middle" font-size="13.5" fill="#2c4258">masked ops, shuffle, saturate</text>
+<rect x="1170" y="300" width="300" height="150" rx="10" fill="#e9e6f5" stroke="#554a8a" stroke-width="1.8"/>
+<text x="1320.0" y="324" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">LANE B — simple ALU</text>
+<text x="1320.0" y="346" text-anchor="middle" font-size="13.5" fill="#2c4258">ALU reg / immediate / shifts</text>
+<text x="1320.0" y="364" text-anchor="middle" font-size="13.5" fill="#2c4258">LUI / AUIPC / LI20</text>
+<text x="1320.0" y="382" text-anchor="middle" font-size="13.5" fill="#2c4258">ADDIW · ALU_R3</text>
+<text x="1320.0" y="400" text-anchor="middle" font-size="13.5" fill="#2c4258">(no FP, SIMD or memory)</text>
+<line x1="700" y1="359" x2="770" y2="359" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<text x="735.0" y="353.0" text-anchor="middle" font-size="12" fill="#33506e">issue</text>
+<polyline points="700,410 740,410 740,472 1320,472 1320,450" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<polyline points="935,300 935,258" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<text x="935" y="292" text-anchor="middle" font-size="12" fill="#33506e">result broadcast → ROB + wakeup</text>
+<polyline points="1320,300 1320,275 1010,275 1010,258" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<text x="935" y="468" text-anchor="middle" font-size="12" fill="#554a8a">mul/div, FP and SIMD combinational in execute (simulation-grade; pipelining is FPGA-stage work)</text>
+<rect x="400" y="500" width="300" height="128" rx="10" fill="#fdf3e0" stroke="#8a6a2f" stroke-width="1.8"/>
+<text x="550.0" y="524" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">LOAD / STORE QUEUE  32</text>
+<text x="550.0" y="546" text-anchor="middle" font-size="13.5" fill="#2c4258">loads bypass older stores</text>
+<text x="550.0" y="564" text-anchor="middle" font-size="13.5" fill="#2c4258">store-to-load forwarding</text>
+<text x="550.0" y="582" text-anchor="middle" font-size="13.5" fill="#2c4258">stores write only at commit</text>
+<text x="550.0" y="600" text-anchor="middle" font-size="13.5" fill="#2c4258">MMIO side effects serialised</text>
+<text x="550.0" y="618" text-anchor="middle" font-size="13.5" fill="#2c4258">at commit — never speculative</text>
+<polyline points="850,450 850,482 640,482 640,500" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="770" y="500" width="330" height="128" rx="10" fill="#fbeaea" stroke="#8a3c3c" stroke-width="1.8"/>
+<text x="935.0" y="524" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">TRANSLATION + PROTECTION</text>
+<text x="935.0" y="546" text-anchor="middle" font-size="13.5" fill="#2c4258">Sv39-style: 39-bit VA, 3-level PT</text>
+<text x="935.0" y="564" text-anchor="middle" font-size="13.5" fill="#2c4258">4 KiB / 2 MiB / 1 GiB pages</text>
+<text x="935.0" y="582" text-anchor="middle" font-size="13.5" fill="#2c4258">split I/D TLBs, 16 entries each</text>
+<text x="935.0" y="600" text-anchor="middle" font-size="13.5" fill="#2c4258">ASID/G tagged · SFENCE.VMA flush</text>
+<text x="935.0" y="618" text-anchor="middle" font-size="13.5" fill="#2c4258">PMP 8 regions, checked on PA</text>
+<line x1="700" y1="564" x2="770" y2="564" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="60" y="500" width="270" height="128" rx="10" fill="#e8f0e9" stroke="#3c6444" stroke-width="1.8"/>
+<text x="195.0" y="524" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">I-CACHE  8 KiB</text>
+<text x="195.0" y="546" text-anchor="middle" font-size="13.5" fill="#2c4258">128 sets × 2 ways × 32 B, LRU</text>
+<text x="195.0" y="564" text-anchor="middle" font-size="13.5" fill="#2c4258">physically tagged</text>
+<text x="195.0" y="582" text-anchor="middle" font-size="13.5" fill="#2c4258">FENCE.I invalidates all</text>
+<text x="195.0" y="600" text-anchor="middle" font-size="13.5" fill="#2c4258">ITLB + PMP on every fetch</text>
+<polyline points="150,500 150,258" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="1170" y="500" width="300" height="128" rx="10" fill="#e8f0e9" stroke="#3c6444" stroke-width="1.8"/>
+<text x="1320.0" y="524" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">D-CACHE  8 KiB</text>
+<text x="1320.0" y="546" text-anchor="middle" font-size="13.5" fill="#2c4258">128 sets × 2 ways × 32 B, LRU</text>
+<text x="1320.0" y="564" text-anchor="middle" font-size="13.5" fill="#2c4258">write-back, write-allocate</text>
+<text x="1320.0" y="582" text-anchor="middle" font-size="13.5" fill="#2c4258">CACHE clean / invalidate / flush</text>
+<text x="1320.0" y="600" text-anchor="middle" font-size="13.5" fill="#2c4258">one blocking fill/writeback FSM</text>
+<line x1="1100" y1="564" x2="1170" y2="564" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<text x="1320" y="652" text-anchor="middle" font-size="12" fill="#3c6444">no miss-under-miss / MSHRs yet</text>
+<rect x="400" y="680" width="700" height="110" rx="10" fill="#eef3f8" stroke="#33506e" stroke-width="1.8"/>
+<text x="750.0" y="704" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">BACKING MEMORY + MMIO  (testbench SoC today)</text>
+<text x="750.0" y="726" text-anchor="middle" font-size="13.5" fill="#2c4258">256 KiB unified RAM at 0 · UART data 0x10000000 · UART status 0x10000008</text>
+<text x="750.0" y="744" text-anchor="middle" font-size="13.5" fill="#2c4258">anything else access-faults (PMP first) · interrupts: external / timer / software</text>
+<polyline points="1450,628 1450,660 1000,660 1000,680" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<polyline points="195,628 195,735 400,735" fill="none" stroke="#33506e" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="1170" y="680" width="300" height="110" rx="10" fill="#f4f4f4" stroke="#666666" stroke-width="1.8"/>
+<text x="1320.0" y="704" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">MEASURED (sim, 0-latency RAM)</text>
+<text x="1320.0" y="726" text-anchor="middle" font-size="13.5" fill="#2c4258">IPC 1.20–1.37 (hello/fib/hangman)</text>
+<text x="1320.0" y="744" text-anchor="middle" font-size="13.5" fill="#2c4258">51 directed + randomised programs</text>
+<text x="1320.0" y="762" text-anchor="middle" font-size="13.5" fill="#2c4258">11,537 commits trace-exact</text>
+<text x="52" y="892" font-size="15" font-weight="bold" fill="#48617c">PLANNED — masterplan spine, not built (dashed)</text>
+<rect x="60" y="905" width="370" height="105" rx="10" fill="#ffffff" stroke="#7a8a99" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="245.0" y="929" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">P2 · BLITTER / 2D</text>
+<text x="245.0" y="951" text-anchor="middle" font-size="13.5" fill="#2c4258">LenaOS compositor acceleration</text>
+<text x="245.0" y="969" text-anchor="middle" font-size="13.5" fill="#2c4258">bit-exact software fallback</text>
+<rect x="470" y="905" width="370" height="105" rx="10" fill="#ffffff" stroke="#7a8a99" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="655.0" y="929" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">P3 · INFERENCE ACCELERATOR</text>
+<text x="655.0" y="951" text-anchor="middle" font-size="13.5" fill="#2c4258">int8 matmul block, VDOT fallback</text>
+<text x="655.0" y="969" text-anchor="middle" font-size="13.5" fill="#2c4258">tokens/s vs in-core VDOT + Pi 5</text>
+<rect x="880" y="905" width="370" height="105" rx="10" fill="#ffffff" stroke="#7a8a99" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="1065.0" y="929" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">P4 · FOUR CORES, LATER</text>
+<text x="1065.0" y="951" text-anchor="middle" font-size="13.5" fill="#2c4258">shape undecided (1×OOO + littles?)</text>
+<text x="1065.0" y="969" text-anchor="middle" font-size="13.5" fill="#2c4258">MESI coherence, TLB shootdown</text>
+<rect x="1290" y="905" width="340" height="105" rx="10" fill="#ffffff" stroke="#7a8a99" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="1460.0" y="929" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">STAGE 6 · SoC</text>
+<text x="1460.0" y="951" text-anchor="middle" font-size="13.5" fill="#2c4258">DDR · HDMI framebuffer · SD</text>
+<text x="1460.0" y="969" text-anchor="middle" font-size="13.5" fill="#2c4258">Ethernet · boot LenaOS on FPGA</text>
+<text x="840.0" y="1042" text-anchor="middle" font-size="13" fill="#48617c">Atomics/crypto trap illegal · serialising ops (CSR/SYSTEM/CACHE) drain at commit head · no return-address stack · docs: F64-ISA.md, DECISIONS.md, F64-MASTERPLAN.md</text>
+</svg>

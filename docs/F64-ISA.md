@@ -1,0 +1,640 @@
+# f00/64 ("f64") — Instruction Set Architecture, draft v0.1
+
+*Phase 2 design artefact, 18 December 2026. Design only: no RTL yet.
+Companion files: `golden/f64_model.py` (executable golden model, integer
+core implemented, FP/SIMD/privilege stubbed) and `golden/f64_asm.py`
+(assembler skeleton, round-trip tested against the model). Where this
+document and the model disagree, that is a bug in one of them — the model
+is the executable spec for the integer core.*
+
+Jeff's direction (17–18 Dec 2026): bespoke ISA, 64-bit, out-of-order
+speculative, FP + SIMD, supervisor/user, FPGA first, Rust via Cranelift
+first then LLVM, end goal LenaOS ported to f00/64. This document is the
+ISA that direction implies, shaped around LenaOS rather than around a
+general-purpose market.
+
+## 1. Design principles
+
+1. **One machine, one OS, no legacy.** LenaOS is a single-address-space
+   appliance OS: no classic processes, no syscall ABI inherited from
+   Unix, curated sandboxed apps. The ISA therefore spends its complexity
+   budget on what LenaOS actually does — browser/JS, TLS, office,
+   quantised int8 inference, media — and refuses to spend it on
+   compatibility with anything.
+2. **Decode-simple beats code-dense.** Fixed 32-bit instructions
+   (§4). RAM on the target boards is 32–256 MB; instruction-cache
+   footprint is not the constraint, OOO decode/rename bandwidth and
+   verification effort are.
+3. **No condition flags.** f00 had C/Z in its USR. f64 drops them:
+   compare-and-branch plus `SLT/SLTU` instead. Flags are a serialising
+   rename bottleneck in an OOO core and a nuisance for a compiler
+   backend; every modern clean-slate ISA (RISC-V, AArch64's better
+   half, Alpha) reached the same conclusion. Carry for bignum/crypto
+   is explicit: `SLTU` to materialise it, `ADDC` (§6.4) to consume it.
+4. **Precise traps, deterministic semantics.** Every instruction either
+   completes architecturally or traps with `sepc` pointing at it and no
+   partial state change. Divide-by-zero, overflow, shift masking,
+   misaligned access: all defined, none implementation-defined. The
+   only non-deterministic architected state is the cycle/time counters
+   (and they can be frozen by firmware if a deterministic mode is
+   wanted — §13, open decision 9).
+5. **Privilege for sandboxing, not for processes.** Two modes, S and U
+   (§9). S runs LenaOS itself; U runs sandboxed apps confined by PMP
+   regions first and page tables later. No machine mode, no hypervisor
+   mode, no delegation machinery: traps always go to S.
+6. **Extensions are opcode space, not afterthoughts.** FP, SIMD,
+   atomics and an optional crypto group have assigned major opcodes
+   now, so the integer core built first never needs re-encoding.
+
+### 1.1 Heritage from f00
+
+| f00 (16-bit, 1999) | f64 | Why the change |
+|---|---|---|
+| 32 GPRs, R0 ordinary | 32 GPRs, **r0 = zero** | Compiler wants a zero register (compares, moves, discard); costs one register of 32 |
+| Harvard, separate I/D spaces | Unified von Neumann, split I/D caches internally | LenaOS loads code, JIT-free but data-driven; one address space is what an OS expects. Harvard survives as microarchitecture |
+| 16-bit instructions + immediate word | Fixed 32-bit | §4 |
+| C/Z flags, jump-on-flag | Compare-and-branch, `SLT` | Principle 3 |
+| 2-operand destructive ALU (`ADD Ra,Rb` → Rb) | 3-operand | OOO rename and compiler register allocation both want non-destructive forms |
+| Supervisor/user, SR0–SR4, `SUPERSWAP` | S/U, CSR file, `sscratch` swap idiom | Same idea, grown up: named CSRs instead of five supervisor registers |
+| MMU: 512-entry, 256-byte pages, supervisor bypass | PMP regions + optional 4 KiB page tables (§10) | Sandboxing granularity LenaOS wants; supervisor bypass retained as "paging off in S until enabled" |
+| `SYSCALL` | `ECALL` | Same trap-to-supervisor idea, cause-coded |
+| Single-bit shifts only | Barrel shifts, rotates | 64-bit code (hashing, TLS, JS) shifts by more than one |
+| No FP, no SIMD, no atomics | FP64 + 128-bit SIMD + LR/SC/AMO | Inference, browser, media; atomics for locks even single-core (interrupt-safe) and future SMP |
+
+What is deliberately kept: 32 registers, supervisor/user as the whole
+privilege story, little-endian, load/store architecture, and the
+attitude that the programmer's reference should fit in one document.
+
+## 2. Architectural state
+
+- **32 general-purpose registers** `r0`–`r31`, 64-bit. `r0` reads as
+  zero; writes to it are discarded.
+- **PC**, 64-bit, always 4-byte aligned (misaligned fetch traps).
+- **32 vector/FP registers** `v0`–`v31`, 128-bit. Scalar FP lives in
+  the low bits of a vector register (f64 in bits [63:0], f32 in
+  [31:0] NaN-boxed, §7). One register file, one rename table for the
+  FP/SIMD unit — the proposal's "decide at stage 3" decision, taken
+  now: unified.
+- **8 mask registers** `k0`–`k7`, 16 bits (one bit per byte lane).
+  `k0` is hardwired all-ones, so "unmasked" is just mask field = 0.
+- **Privilege mode**: S (supervisor) or U (user). Reset enters S.
+- **CSR file** (§11): trap state, interrupt enables, page-table base,
+  PMP, FP control/status, counters, feature discovery.
+- **Memory**: byte-addressed, little-endian. 64-bit virtual addresses
+  with 39-bit canonical form when paging is on (§10); 40-bit physical
+  address space (1 TiB) — far beyond any board we will build, wide
+  enough never to revisit.
+
+No condition flags, no segment registers, no stack-pointer hardware
+behaviour: `sp` is a convention (§3), interrupts do not push anything
+(§9.3).
+
+## 3. Register ABI (convention, for the Cranelift/LLVM backend)
+
+| Reg | Name | Role | Saved by |
+|---|---|---|---|
+| r0 | `zero` | hardwired 0 | — |
+| r1 | `ra` | return address | caller |
+| r2 | `sp` | stack pointer, 16-byte aligned at call boundaries | callee |
+| r3 | `gp` | global pointer (LenaOS static data) | — (never changed after boot) |
+| r4 | `tp` | thread/app context pointer | — |
+| r5–r7 | `t0`–`t2` | temporaries | caller |
+| r8 | `fp`/`s0` | frame pointer | callee |
+| r9 | `s1` | saved | callee |
+| r10–r17 | `a0`–`a7` | arguments / return values (a0, a1) | caller |
+| r18–r27 | `s2`–`s11` | saved | callee |
+| r28–r31 | `t3`–`t6` | temporaries | caller |
+
+The assembler implements exactly this table. Temporaries are split
+(r5–r7 and r28–r31) in the RISC-V-flavoured arrangement, on the
+grounds that whoever writes the Cranelift backend will find familiar
+landmarks cheaper than contiguous numbering.
+
+Vector ABI (provisional): `v0`–`v7` caller-saved temporaries,
+`v8`–`v15` argument/return, `v16`–`v23` callee-saved, `v24`–`v31`
+caller-saved. Scalar FP arguments pass in `v8`–`v15` low halves.
+Mask registers are all caller-saved. This is a backend decision, not
+an ISA one; recorded here so it is made once.
+
+## 4. Instruction encoding
+
+**Fixed 32-bit parcels.** Every instruction is one 32-bit word,
+4-byte aligned, fetched little-endian. No 16-bit compressed subset.
+
+Justification, honestly weighed:
+
+- *For fixed 32-bit:* fetch is trivially "N words per cycle" for a
+  2-wide OOO front end; branch targets are word-aligned; decode is a
+  flat opcode tree; the golden model, assembler, Cranelift backend and
+  VHDL decoder all stay simple; no instruction ever straddles a cache
+  line in a way that needs parcel reassembly.
+- *Against:* code size. A compressed subset (RISC-V RVC style) saves
+  roughly 25–30% of text size. On a 256 MB Arty board running LenaOS,
+  text size is not a constraint; on a hypothetical small-SRAM ASIC it
+  might be. If that day comes, opcode space is reserved: major
+  opcodes with the top bit pattern reserved in §5 can become a
+  16-bit parcel escape without breaking existing encodings — but
+  that is a deliberate future decision, not a day-one feature.
+  *(Open decision 2.)*
+- f00's variable length (16-bit + optional immediate word) was right
+  for 64 KB Harvard spaces. It would be wrong here: the immediate
+  word is exactly what fixed 32-bit encoding absorbs.
+
+### 4.1 Formats
+
+Register specifiers sit in the **same bit positions in every format
+that has them** — `rd` [24:20], `rs1` [19:15], `rs2` [14:10] — so an
+OOO rename stage can read sources before full decode, and the VHDL
+decoder is a shallow tree. Immediates overlap the fields they displace,
+as in RISC-V; that overlap is the standard price and worth paying.
+
+```
+R:  op[31:25] rd[24:20]  rs1[19:15] rs2[14:10] funct[9:0]
+I:  op[31:25] rd[24:20]  rs1[19:15] imm15[14:0]            (signed)
+S:  op[31:25] rs2[24:20] rs1[19:15] imm15[14:0]            (store data in rd slot)
+B:  op[31:25] imm[14:10] rs1[19:15] rs2[14:10] imm[9:0]    offset = sext(imm15)<<2
+U:  op[31:25] rd[24:20]  imm20[19:0]
+J:  op[31:25] rd[24:20]  imm20[19:0]                       offset = sext(imm20)<<2
+R3: op[31:25] rd[24:20]  rs1[19:15] rs2[14:10] rs3[9:5] funct[4:0]
+V:  op[31:25] vd[24:20]  vs1[19:15] vs2[14:10] funct[9:3] mask[2:0]
+```
+
+- **imm15** (I/S): signed, −16384…16383. Load/store offsets and ALU
+  immediates share it — one sign-extension path in hardware. Wider
+  than RISC-V's imm12 because we have the bits: struct offsets and
+  stack frames in LenaOS rarely need a second instruction to reach.
+- **Branch offset**: imm15 << 2 → ±64 KiB. Enough for any function;
+  longer conditional branches invert the condition over a `JAL`.
+- **JAL offset**: imm20 << 2 → ±2 MiB. Far calls go through
+  `AUIPC`+`JALR` (assembler `call` pseudo-instruction).
+- **LUI**: `rd = sext32(imm20 << 12)`. **AUIPC**:
+  `rd = pc + sext32(imm20 << 12)`. **LI20**: `rd = sext(imm20)` — a
+  f64 extra with no RISC-V equivalent, because 20-bit signed constants
+  (masks, sizes, small addresses on FPGA boards) are common and
+  otherwise cost two instructions.
+- Reserved fields must be zero; non-zero reserved bits trap as
+  illegal. This keeps future extensions honest: old code never
+  accidentally depends on ignored bits. (The golden model enforces
+  this for unary ALU ops and shift-immediates.)
+- The **all-zero word is illegal**, not a NOP. Fetching uninitialised
+  memory traps immediately instead of sliding through zeros. `NOP` is
+  `ADDI r0, r0, 0` = `0x02000000`.
+
+## 5. Major opcode map
+
+7-bit major opcode [31:25]. Grouped so the top bits decode the class.
+
+| Opcode | Mnemonic group | Format | Status |
+|---|---|---|---|
+| 0x00 | ALU_R (funct-selected, §6.1) | R | **implemented** |
+| 0x01–0x10 | ALU immediate, LUI/AUIPC/LI20, W-shifts | I/U | **implemented** |
+| 0x11 | ALU_R3 (ADDC/SUBB/MADD) | R3 | specified, model stub |
+| 0x12–0x17 | reserved (ALU extension) | — | illegal |
+| 0x18–0x1E | loads LB…LWU | I | **implemented** |
+| 0x1F | PREFETCH (hint) | I | implemented as NOP |
+| 0x20–0x23 | stores SB…SD | S | **implemented** |
+| 0x24–0x27 | reserved (paired/vector-adjacent LS) | — | illegal |
+| 0x28–0x2D | branches BEQ…BGEU | B | **implemented** |
+| 0x2E / 0x2F | JAL / JALR | J / I | **implemented** |
+| 0x30–0x33 | FLW/FLD/FSW/FSD | I/S | specified, model stub |
+| 0x34 / 0x35 / 0x36 | FP_R / FP_R3 (FMA) / FP_MV (convert/move) | R/R3/R | specified, model stub |
+| 0x37 | reserved | — | illegal |
+| 0x38 / 0x39 | VLD / VST (128-bit) | I/S | specified, model stub |
+| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | specified, model stub |
+| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate) | V/I | specified, model stub |
+| 0x3E–0x3F | reserved | — | illegal |
+| 0x40 | SYSTEM (ECALL/EBREAK/WFI/ERET/fences) | I | partly implemented* |
+| 0x41–0x46 | CSRRW/CSRRS/CSRRC + immediate forms | I | implemented (stub CSR file) |
+| 0x47 | CACHE (clean/invalidate by address) | I | implemented as NOP |
+| 0x48 / 0x49 / 0x4A | LR / SC / AMO | R | specified, model stub |
+| 0x50 | XCRYPTO (optional extension) | R | specified, model stub |
+| all else | reserved | — | illegal |
+
+\* ECALL/EBREAK trap precisely; WFI/FENCE/FENCE.I/SFENCE.VMA are
+model NOPs; ERET traps as illegal until privilege switching lands.
+
+## 6. Integer instruction set
+
+### 6.1 Register ALU (opcode 0x00, funct[9:0])
+
+`ADD SUB AND OR XOR SLL SRL SRA SLT SLTU` — the obvious core.
+Shift amount is `rs2[5:0]` (masked, never traps).
+`MUL MULH MULHSU MULHU DIV DIVU REM REMU` — full multiply/divide.
+Division truncates toward zero; **divide-by-zero yields quotient
+all-ones, remainder = dividend; INT_MIN/−1 yields INT_MIN, remainder
+0**. No traps, ever — deterministic and compiler-friendly, exactly as
+RISC-V settled it.
+`ROL ROR` — rotates (TLS, hashing; f00 had 1-bit rotates, these are
+the grown-up version). `CLZ CTZ POPCNT` — bit tricks (allocators, JS,
+crypto). `MIN MAX MINU MAXU` — branchless clamping (media, inference
+requantisation). `REV8` — byte reverse (network order, TLS records).
+Unary ops (`CLZ CTZ POPCNT REV8 SEXT_B SEXT_H SEXT_W`) require
+rs2 field = 0.
+
+**32-bit "W" ops** — `ADDW SUBW SLLW SRLW SRAW MULW DIVW DIVUW REMW
+REMUW`, plus immediate `ADDIW SLLIW SRLIW SRAIW`: operate on the low
+32 bits, sign-extend the result. These exist for LenaOS's JavaScript
+engine (int32 semantics everywhere) and for C/Rust `i32` code that
+would otherwise pay a sign-extension after every operation. This is a
+LenaOS-shaped choice a general-purpose ISA might skip; we keep it.
+
+Funct assignments are in `f64_model.py:FUNCT_ALU` (0–40 used,
+41–1023 reserved) and are frozen once RTL starts.
+
+### 6.2 Immediate ALU (opcodes 0x01–0x10)
+
+`ADDI ANDI ORI XORI SLTI SLTIU` with sign-extended imm15 (note:
+`ANDI/ORI/XORI` sign-extend too — one immediate path; `LI20`+shifts
+build wide masks). `SLLI SRLI SRAI` with 6-bit shift amount in
+imm15[5:0], upper bits zero. `LUI AUIPC LI20` as §4.1. There is no
+`SUBI` (use `ADDI` with negated immediate) and no move instruction
+(`ADDI rd, rs, 0`; assembler `mv`).
+
+Constant building, for the backend author: ≤15-bit signed → `ADDI`;
+≤20-bit signed → `LI20`; 32-bit → `LUI`+`ADDIW` (assembler `li`
+handles the unsigned-bit-31 case with a shift pair); 64-bit →
+chunked `LI20/SLLI/ORI` or a literal pool via `AUIPC`+`LD`. The
+assembler's `li` pseudo-instruction implements all of these and is
+round-trip tested.
+
+### 6.3 Loads and stores
+
+`LB LH LW LD` sign-extending, `LBU LHU LWU` zero-extending;
+`SB SH SW SD`. Address = `rs1 + sext(imm15)`. **Natural alignment is
+required**: misaligned accesses trap precisely (cause 4/6, `stval` =
+faulting address) and the S-mode handler may emulate or kill the app.
+Rationale: unaligned handling in an OOO LSQ is real complexity
+(split accesses, replay), LenaOS's Rust code is naturally aligned
+anyway, and the trap path keeps correctness for the odd packed
+network buffer. *(Open decision 3: revisit if profiling LenaOS on
+the model shows emulation hot spots.)*
+
+`PREFETCH offset(rs1)` — hint, type in rd field (0 = read, 1 = write,
+2 = instruction). Never traps, even for bad addresses; may be ignored
+by any implementation. For the browser/inference working sets.
+
+### 6.4 Three-source ALU (opcode 0x11, specified, model stub)
+
+R3 format, funct[4:0]: `ADDC rd, rs1, rs2, rs3` (rd = rs1 + rs2 +
+rs3[0]), `SUBB` (rd = rs1 − rs2 − rs3[0]), `MADD` (rd = rs1×rs2 +
+rs3, low 64). Carry chains for TLS bignum (RSA/ECDSA field
+arithmetic) without resurrecting a flags register; `MADD` helps
+scalar inference and hashing. Carry-out is materialised with `SLTU`
+as usual. Cheap in hardware (the FMA datapath already has three
+inputs) — but not in the golden model yet, so assembler rejects
+these mnemonics for now.
+
+### 6.5 Control flow
+
+`BEQ BNE BLT BGE BLTU BGEU rs1, rs2, offset` — compare-and-branch,
+no flags. `JAL rd, offset` (±2 MiB), `JALR rd, offset(rs1)` (any
+64-bit target; **no low-bit clearing** — a misaligned target traps on
+fetch, catching bugs instead of silently fixing them). Return is
+`JALR r0, 0(ra)` (assembler `ret`). No branch delay slots, ever:
+speculation + delay slots is a marriage nobody should arrange.
+
+For the OOO core these are the prediction points: BTB + gshare +
+return-address stack per the proposal. The ISA's contribution is
+that branch targets are word-aligned and the branch offset is
+decodable from fixed bit positions.
+
+## 7. Scalar floating point (specified, model stub)
+
+IEEE 754 binary32 and binary64, in the low half of `v` registers.
+f32 values are NaN-boxed (upper 32 bits all-ones) so a stray f64
+read of an f32 register produces a NaN, not garbage — the RISC-V
+trick, adopted because it works.
+
+- Loads/stores: `FLW FLD FSW FSD`, same addressing as integer.
+- `FP_R` (0x34): funct[9:7] = format (0 = f32, 1 = f64),
+  funct[6:4] = rounding mode (7 = dynamic from `fcsr`),
+  funct[3:0] = operation: FADD FSUB FMUL FDIV FSQRT FMIN FMAX
+  FEQ FLT FLE FSGNJ FSGNJN FSGNJX. Comparisons write a GPR (0/1).
+- `FP_R3` (0x35): fused multiply-add family FMADD/FMSUB/FNMADD/
+  FNMSUB, funct[4] = format, funct[3:2] = variant, always dynamic
+  rounding (the encoding has no room for a rounding field, and FMA
+  with static rounding is vanishingly rare in LenaOS code).
+- `FP_MV` (0x36): conversions and moves — FCVT between f32/f64,
+  FCVT to/from i32/u32/i64/u64 (**saturating** on overflow/NaN, the
+  JS `ToInt32`-adjacent behaviour LenaOS wants; exact JS semantics
+  are a library matter, saturation is the right primitive),
+  FMV.X.D / FMV.D.X / FMV.X.W / FMV.W.X bit moves, FCLASS.
+- `fcsr`: exception flags NV/DZ/OF/UF/NX [4:0], rounding mode [7:5]
+  (RNE default; RTZ/RDN/RUP/RMM available), FTZ bit [8].
+- **Subnormals**: full IEEE support is the ISA requirement.
+  Flush-to-zero is available only as the explicit `fcsr.FTZ` opt-in,
+  default off, so results are reproducible across implementations.
+  An FPGA implementation that finds subnormal FMA too expensive may
+  trap-and-emulate in S mode provided the architectural result is
+  identical — determinism is the requirement, not the mechanism.
+  *(Open decision 4.)*
+- FP instructions trap as illegal if `sstatus.FS` = 0, letting
+  LenaOS lazy-save FP state per app (or detect FP use in sandboxed
+  apps that should not have it). Same for vector with `sstatus.VS`.
+
+## 8. SIMD — 128-bit vectors (specified, model stub)
+
+32 × 128-bit registers (§2), 8 mask registers, `k0` = all-ones.
+128-bit is the FPGA-sweet width: one DSP-friendly datapath, 16 int8
+lanes, and the encoding reserves room to widen to 256-bit later by
+reinterpreting register pairs — **but** that widening is not free
+(rename file, load/store width, mask width all change), so treat
+128-bit as the commitment and 256-bit as a new-ISA-revision question.
+*(Open decision 5.)*
+
+Element types: i8/i16/i32/i64, f32/f64. (bf16/f16 for inference are
+conceivable later via reserved width codes; not specified now.)
+
+### 8.1 Encoding
+
+V format: `op vd vs1 vs2 funct[9:3] mask[2:0]`, where
+funct[9:7] = element width code (0=i8, 1=i16, 2=i32, 3=i64, 4=f32,
+5=f64, 6–7 reserved) and funct[6:3] = operation. The mask field
+names the governing `k` register; inactive lanes are
+**undisturbed** (keep old `vd` value) — deterministic, and what a
+compiler expects. (Zeroing variants were considered and dropped:
+one behaviour, no mode bit.)
+
+`V_R` (0x3A) operations: VADD VSUB VMUL VMIN VMAX VAND VOR VXOR
+VSLL VSRL VSRA VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA.
+`V_R2` (0x3B): the inference/media second rank — saturating
+VADD_SAT/VSUB_SAT, widening VMUL_WIDE (i8×i8→i16, i16×i16→i32),
+narrowing saturating VQMOVN (i32→i8 with rounding shift, the
+requantisation primitive), VDOT_U8S8 (below), VABS, VNOT,
+interleave/deinterleave for media.
+`VLD/VST` (0x38/0x39): 128-bit load/store, 16-byte alignment
+required (misaligned traps). Strided/gather loads are **not**
+specified: they are LSQ-expensive and LenaOS's inference/media
+kernels are dense. *(Open decision 6.)*
+`V_BCAST` (0x3C): broadcast GPR low bits / FP scalar / vector element
+to all lanes. `V_I` (0x3D): immediate splat and shift-by-immediate.
+
+Comparisons write a mask register: `VCMP_EQ kd, vs1, vs2` encodes
+`kd` in vd[2:0] (vd[4:3] must be zero), one bit per element lane in
+the low bits of `k`. Mask logic (KAND/KOR/KXOR/KNOT) lives in `V_I`
+funct space. Masked loads/stores use the same mask field; masked-off
+lanes do not fault.
+
+### 8.2 The inference instruction: VDOT
+
+The single most LenaOS-shaped instruction in the ISA:
+
+```
+VDOT.S8   vd, vs1, vs2    ; vd.i32[i] += sum over j in 0..3 of
+                          ;   sext8(vs1.byte[4i+j]) * sext8(vs2.byte[4i+j])
+VDOT.U8S8 vd, vs1, vs2    ; activations unsigned, weights signed
+```
+
+16 int8 multiply-accumulates per instruction into 4 int32 lanes.
+At a modest 50 MHz FPGA clock issuing one per cycle that is
+~800 MMAC/s — a small quantised model demonstrating on Jeff's own
+silicon-in-FPGA, per the proposal's arithmetic. Accumulation is
+exact (int32 cannot overflow from one VDOT; software bounds the
+accumulation length, as every quantised kernel already does).
+Companion primitives: `VQMOVN` for requantise-and-clamp back to
+int8, `VADD_SAT` for activation clamping, `VSHUFFLE` (byte permute
+by index vector) for layout transforms and media.
+
+### 8.3 Media and general SIMD
+
+Saturating adds, shuffles, widening multiplies and compares cover
+the WebM/Opus/image paths. FP SIMD (VFMA f32×4, f64×2) shares the
+scalar FP pipeline per the proposal. No transcendental instructions:
+libm in software, as everywhere sane.
+
+## 9. Privilege, traps and interrupts
+
+### 9.1 Modes
+
+Two modes: **S** (supervisor — LenaOS kernel, boot firmware) and
+**U** (user — sandboxed apps). Reset enters S with interrupts off,
+paging off, PMP off, all GPRs zero, PC at the boot-ROM base
+(SoC-defined; the golden model starts at 0). There is no machine
+mode: firmware is S-mode code, and the boot ROM is just the first
+S-mode code. This is the f00 supervisor/user split kept deliberately
+simple — LenaOS has exactly two trust levels, so the hardware has
+exactly two.
+
+In U mode: CSR access to `s*` CSRs traps illegal; `ECALL` traps to S;
+PMP/page-table permissions apply; WFI traps. In S mode everything is
+accessible. `sstatus.FS/VS` gate FP/vector in both modes (§7).
+
+### 9.2 Traps
+
+All traps are precise and go to S mode:
+
+1. `sepc` ← faulting/next instruction PC, `scause` ← cause,
+   `stval` ← faulting address or instruction bits,
+   `sstatus.SPP` ← previous mode, `sstatus.SPIE` ← `sstatus.SIE`,
+   `sstatus.SIE` ← 0.
+2. PC ← `stvec` base (direct mode) or base + 4×cause (vectored
+   mode, `stvec[1:0]` selects).
+3. `ERET` returns: PC ← `sepc`, mode ← `SPP`, `SIE` ← `SPIE`.
+
+| Cause | Meaning | Cause | Meaning |
+|---|---|---|---|
+| 0 | misaligned fetch | 8 | ECALL from U |
+| 1 | fetch access fault | 9 | ECALL from S |
+| 2 | illegal instruction | 12 | fetch page fault |
+| 3 | breakpoint (EBREAK) | 13 | load page fault |
+| 4 | misaligned load | 15 | store page fault |
+| 5 | load access fault | | |
+| 6 | misaligned store | interrupt 1 | supervisor software |
+| 7 | store access fault | interrupt 5 | supervisor timer |
+| | | interrupt 9 | supervisor external |
+
+(Interrupt causes set `scause[63]`.) Cause numbering echoes RISC-V
+supervisor causes on purpose — familiar landmarks for whoever writes
+the trap handler and backend, without claiming compatibility.
+
+**No hardware stacking.** Unlike f00 (PC pushed to SR1's stack), f64
+saves nothing to memory on trap entry. The handler's first act is
+the `sscratch` swap: `CSRRW sp, sscratch, sp` exchanges the app stack
+pointer for the kernel stack pointer, then software saves what it
+needs. This is the clean, re-entrant, OOO-friendly model; hardware
+pushes are a precise-exception and speculation hazard.
+
+### 9.3 Interrupts
+
+Three sources, all delivered to S, precise at commit boundary:
+**timer** (`time` counter ≥ `stimecmp` CSR — the LenaOS scheduler
+tick and the appliance's wake-up), **external** (SoC interrupt
+controller, claim/complete via MMIO; UART/Ethernet/SD/GPIO — the
+controller's register map is an SoC document, not ISA), **software**
+(IPI, reserved for future SMP; single-core it is a self-interrupt
+mechanism). Enables in `sie`, pending in `sip`, global gate
+`sstatus.SIE`. Priority when several are pending: external > timer >
+software. `WFI` (S only) idles the core until an enabled interrupt
+is pending — the appliance spends most of its life here, so WFI
+must genuinely clock-gate on FPGA, not spin.
+
+MMIO loads are never speculative and never cached (SoC address-map
+attribute); the OOO core must treat the MMIO region as
+non-speculative. This is an ISA-visible guarantee LenaOS drivers
+rely on.
+
+## 10. Memory protection and translation
+
+Two mechanisms, staged as the proposal recommends — PMP first so
+first boot is not blocked on an MMU, page tables when sandboxing
+granularity demands it:
+
+**PMP (stage 1).** 8 regions. `pmpaddr0–7` hold `addr >> 2`;
+`pmpcfg` bytes hold R/W/X, mode (OFF/TOR/NAPOT), and a lock bit
+(locked regions apply to S mode too). PMP checks apply to U-mode
+accesses always, S-mode only where locked. Eight regions is enough
+to fence a sandboxed app into its folder's memory, the framebuffer,
+and nothing else — the LenaOS app model in hardware.
+
+**Paging (stage 2).** Enabled by `ptbr` mode bit. 39-bit virtual
+addresses (canonical: bits [63:39] must equal bit 38, else page
+fault), 40-bit physical. Three-level page tables, 4 KiB pages,
+2 MiB and 1 GiB superpages. 64-bit PTE:
+
+```
+[63:54] RSW (software)   [53:10] PPN   [9:8] reserved-zero
+[7] D  [6] A  [5] G  [4] U  [3] X  [2] W  [1] R  [0] V
+```
+
+`ptbr` = {mode[63], ASID[59:44], root PPN[43:0]}. Split I/D TLBs
+(microarchitecture; 16–32 entries each per proposal), hardware
+page-table walker *or* software refill via page-fault trap — the
+ISA permits either provided results match; the walker is the
+expected implementation, refill is the bring-up shortcut.
+`SFENCE.VMA` (no operands: flush all TLB entries — simple, and
+LenaOS flushes rarely) orders translation changes. `sstatus.SUM`
+lets S access U pages (copying app buffers); `sstatus.MXR` makes
+readable pages executable-readable for the loader. A/D bits are
+hardware-updated *(open decision 7: hardware update vs fault-to-OS;
+hardware is specified, faulting is simpler in FPGA and LenaOS may
+not care)*.
+
+Execute permission is enforced on fetch; W^X is a LenaOS policy the
+hardware can express but does not mandate. Instruction/data cache
+coherence is **not** automatic: after loading code, software issues
+`CACHE clean` over the range then `FENCE.I`. DMA coherence likewise:
+`CACHE clean/invalidate` by address around SD/Ethernet/framebuffer
+transfers. Software-managed, documented in the BSP — the proposal's
+"keep it simple" choice, made architectural so nobody assumes
+otherwise.
+
+## 11. CSRs and system instructions
+
+`CSRRW/CSRRS/CSRRC rd, csr, rs1` and immediate forms
+`CSRRWI/CSRRSI/CSRRCI rd, csr, imm5`. `CSRRS/CSRRC` with rs1 = r0
+(or imm5 = 0) do not write — the read-only idiom. Writing a
+read-only or unknown CSR traps illegal. CSR number in imm15;
+numbering echoes RISC-V supervisor space deliberately.
+
+| CSR | No. | Purpose |
+|---|---|---|
+| `fcsr` | 0x003 | FP flags/rounding/FTZ (§7); U-accessible |
+| `sstatus` | 0x100 | SIE, SPIE, SPP, SUM, MXR, FS, VS |
+| `sie` / `sip` | 0x104 / 0x144 | interrupt enable / pending (SS/ST/SE bits) |
+| `stvec` | 0x105 | trap vector base + direct/vectored mode |
+| `sscratch` | 0x140 | handler stack swap (§9.2) |
+| `sepc` / `scause` / `stval` | 0x141–0x143 | trap state |
+| `stimecmp` | 0x14D | timer compare |
+| `ptbr` | 0x180 | page-table base/ASID/mode (§10) |
+| `pmpcfg0` | 0x3A0 | PMP config bytes |
+| `pmpaddr0–7` | 0x3B0–0x3B7 | PMP region addresses |
+| `cycle` / `time` / `instret` | 0xC00–0xC02 | counters, read-only, U-readable |
+| `hartid` | 0xF14 | core id (0 until SMP) |
+| `sarch` | 0xF15 | feature discovery: FP/SIMD/atomics/crypto present, VLEN |
+
+System instructions (opcode 0x40, funct in imm15): `ECALL` (0),
+`EBREAK` (1), `WFI` (2), `ERET` (3), `FENCE` (4), `FENCE.I` (5),
+`SFENCE.VMA` (6). `CACHE` (0x47): imm15 selects clean (0) /
+invalidate (1) / clean+invalidate (2) by address in rs1.
+
+The golden model implements a stub CSR file (storage + counters +
+read-only/unknown traps) and precise ECALL/EBREAK traps; mode
+switching, ERET, interrupt delivery and PMP/paging are specified
+here and stubbed there.
+
+## 12. Atomics and memory model
+
+**Atomics (specified, model stub).** `LR.W/LR.D rd, (rs1)`,
+`SC.W/SC.D rd, rs2, (rs1)` (rd = 0 on success), and
+`AMO{ADD,SWAP,XOR,AND,OR,MIN,MAX,MINU,MAXU}.{W,D} rd, rs2, (rs1)`.
+R format, funct[9:7] = size, funct[6] = acquire, funct[5] = release,
+funct[4:0] = operation. No offset field — the compiler materialises
+the address, which it was going to do anyway for a lock. Reservation
+granule is the cache line; SC may fail spuriously but must
+eventually succeed in a bounded retry loop (forward-progress
+guarantee, stated because lock code depends on it). Needed even
+single-core: interrupt-safe locks and LenaOS's lock-free queues;
+essential the day a second core appears.
+
+**Memory model: TSO.** Stores are not reordered with stores, loads
+not with loads, loads may pass earlier stores to different addresses
+(store-buffer forwarding), everything else is program order.
+`FENCE` is a full barrier. AMO/LR/SC with acquire/release bits
+order as marked; plain AMOs are sequentially consistent. Why TSO
+rather than a weak model: LenaOS was written against x86_64 (TSO)
+and ARM64; TSO is the model its lock-free code already assumes, it
+is far easier to reason about and to verify in an OOO LSQ, and the
+performance cost versus weak ordering at FPGA scale is noise.
+Deterministic single-core behaviour falls out naturally.
+
+## 13. Optional crypto extension (XCRYPTO, opcode 0x50)
+
+Specified as *optional*: an implementation may omit it, `sarch`
+advertises it, and LenaOS must run without it. Funct-selected R
+format: `CRC32C` (storage/network checksums), `CLMUL/CLMULH`
+(carry-less multiply — AES-GCM GHASH), `AESENC/AESDEC/AESKEY`
+(single-round AES, T-table-free and constant-time), `SHA256MSG/
+SHA256SUM` helpers. Justification: TLS is LenaOS's hot path after
+the browser, and table-based crypto on a speculative OOO core is a
+side-channel invitation; these instructions are specified
+**constant-time** (data-independent latency) as an architectural
+requirement, not an implementation hope. Whether the FPGA build
+includes them is a LUT-budget decision *(open decision 8)*.
+
+Similarly JS-shaped, already in the core: W-ops (§6.1), saturating
+FP→int conversion (§7), `CLZ` for `Math.clz32`, FMA for `Math.fma`-
+adjacent code. No tagged-pointer or GC instructions: LenaOS's JS
+engine does not need hardware help badly enough to freeze an
+encoding around its current internals.
+
+## 14. What is implemented where (honest status)
+
+| Piece | This doc | Golden model | Assembler |
+|---|---|---|---|
+| Integer ALU/imm/load/store/branch/jump | specified | **implemented, 73 checks** | **implemented, 39 checks** |
+| ECALL/EBREAK traps, CSR stub file | specified | implemented (stub file) | implemented |
+| ALU_R3, FP, SIMD, atomics, crypto | specified | trap illegal (stub) | reject mnemonic |
+| Privilege switch, ERET, interrupts | specified | stub (S only) | ERET assembles, model traps |
+| PMP, paging, TLB | specified | absent (flat memory) | n/a |
+| Memory model | TSO specified | single-threaded, trivially TSO | n/a |
+
+## 15. Open decisions for Jeff
+
+1. **Vector ABI** (§3): provisional split of v0–v31 into
+   temporary/argument/saved. Confirm when the Cranelift backend
+   starts; nothing depends on it yet.
+2. **Compressed instructions** (§4): fixed 32-bit forever, or reserve
+   the escape for a future 16-bit subset? Recommendation: reserve
+   the space, build none of it.
+3. **Misaligned accesses** (§6.3): trap-and-emulate (specified) vs
+   LSQ handling later. Recommendation: trap; revisit on profile data.
+4. **FP subnormals** (§7): full IEEE in hardware vs trap-and-emulate
+   vs FTZ default. Recommendation: IEEE semantics, mechanism free.
+5. **Vector width** (§8): 128-bit committed; is 256-bit ever wanted
+   enough to design register-pair encoding now? Recommendation: no.
+6. **Vector gather/strided** (§8.1): excluded. Recommendation: keep
+   excluded until a LenaOS kernel proves it needs them.
+7. **A/D bits** (§10): hardware update vs fault-to-OS.
+   Recommendation: fault-to-OS is simpler FPGA logic; LenaOS barely
+   uses A/D. (Doc currently says hardware — flip on Jeff's word.)
+8. **Crypto extension in FPGA build** (§13): LUTs vs TLS speed.
+   Recommendation: CRC32C + CLMUL first, AES/SHA if LUTs allow.
+9. **Deterministic mode**: freeze cycle/time counters under firmware
+   control for reproducible runs? Recommendation: yes, one CSR bit,
+   cheap, and very LenaOS.
+10. **Boot PC and SoC memory map**: ROM base, MMIO layout, interrupt
+    controller registers — next document (SoC), not ISA. Needs the
+    board decision (ULX3S vs Arty) to firm up.
+11. **Name**: "f64" collides with the Rust type in every conversation
+    about porting LenaOS. f00/64 in prose, f64 in filenames — or
+    pick a name with no collision? Jeff's call, entirely.

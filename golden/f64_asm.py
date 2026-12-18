@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""f00/64 assembler skeleton -- core integer subset, two-pass, labels.
+
+Scope (honest): assembles exactly what f64_model.py executes -- ALU
+register/immediate, LUI/AUIPC/LI20, loads/stores, branches, JAL/JALR,
+ECALL/EBREAK/WFI/FENCE, CSR ops, PREFETCH/CACHE hints -- plus
+pseudo-instructions (nop, mv, li, la, ret, j, call, beqz/bnez, neg, not,
+seqz/snez).  FP/SIMD/atomic/crypto mnemonics are specified in
+../F64-ISA.md but NOT assembled here yet; they raise AsmError rather
+than emitting a guessed encoding.
+
+Syntax:
+    label:  add   r3, r1, r2        ; comment ( ; or # )
+            addi  r3, r1, -5
+            ld    r4, 16(r1)        ; offset(base)
+            sd    r4, -8(sp)
+            beq   r1, r2, label
+            jal   ra, label
+            jalr  r0, 0(ra)
+            lui   r5, 0x12345
+            li    r6, 0x123456789abcdef0   ; pseudo, expands
+            la    r7, label                ; pseudo, AUIPC+ADDI pair
+            csrrw r8, sscratch, r6
+            .org 0x1000
+            .quad 0x1122334455667788
+            .word label
+            .byte 0x41, 0x42
+            .align 4
+
+Registers: r0..r31, or ABI names zero ra sp gp tp fp s0..s11 a0..a7
+t0..t6 (see F64-ISA.md section 3 for the ABI).
+"""
+
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from f64_model import (OP, FUNCT_ALU, UNARY_ALU, SYS_FUNCT, CSR, F64,
+                       enc_r, enc_alu_r, enc_i, enc_s, enc_b, enc_u, enc_j,
+                       NOP)
+
+ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
+       "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
+ABI.update({f"a{i}": 10 + i for i in range(8)})        # a0..a7 = r10..r17
+ABI.update({f"s{i}": 16 + i for i in range(2, 12)})    # s2..s11 = r18..r27
+ABI.update({f"t{i}": 25 + i for i in range(3, 7)})     # t3..t6 = r28..r31
+
+I_ALU = ["ADDI", "ANDI", "ORI", "XORI", "SLTI", "SLTIU", "ADDIW"]
+SHIFT_I = ["SLLI", "SRLI", "SRAI", "SLLIW", "SRLIW", "SRAIW"]
+LOADS = ["LB", "LH", "LW", "LD", "LBU", "LHU", "LWU"]
+STORES = ["SB", "SH", "SW", "SD"]
+BRANCHES = ["BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU"]
+CSR_OPS = ["CSRRW", "CSRRS", "CSRRC"]
+CSR_I_OPS = ["CSRRWI", "CSRRSI", "CSRRCI"]
+SYSTEM_OPS = {"ECALL": "ECALL", "EBREAK": "EBREAK", "WFI": "WFI",
+              "ERET": "ERET", "FENCE": "FENCE", "FENCE.I": "FENCE_I",
+              "SFENCE.VMA": "SFENCE_VMA"}
+# Specified in the ISA doc, deliberately not assembled yet.
+NOT_YET = ("fadd", "fsub", "fmul", "fdiv", "fsqrt", "fmadd", "fld", "fsd",
+           "flw", "fsw", "vadd", "vsub", "vmul", "vdot", "vld", "vst",
+           "lr.d", "sc.d", "amoadd.d", "crc32c", "clmul")
+
+
+class AsmError(Exception):
+    pass
+
+
+def parse_reg(tok, line_no):
+    t = tok.strip().lower()
+    if t in ABI:
+        return ABI[t]
+    m = re.fullmatch(r"r(\d+)", t)
+    if m and 0 <= int(m.group(1)) <= 31:
+        return int(m.group(1))
+    raise AsmError(f"line {line_no}: bad register {tok!r}")
+
+
+def parse_int(tok, labels, line_no, pc=0):
+    """Integer literal, label, or label+/-constant / label-pc forms."""
+    t = tok.strip()
+    m = re.fullmatch(r"([A-Za-z_][\w.]*)\s*([+-])\s*(.+)", t)
+    if m and m.group(1) in labels:
+        base = labels[m.group(1)]
+        delta = parse_int(m.group(3), labels, line_no, pc)
+        return base + delta if m.group(2) == "+" else base - delta
+    if t in labels:
+        return labels[t]
+    try:
+        return int(t, 0)
+    except ValueError:
+        raise AsmError(f"line {line_no}: bad number/label {tok!r}")
+
+
+def _check_range(value, lo, hi, what, line_no):
+    if not lo <= value <= hi:
+        raise AsmError(f"line {line_no}: {what} {value} out of range "
+                       f"[{lo}, {hi}]")
+    return value
+
+
+def li_words(rd, value):
+    """Expand li rd, value (numeric only).  Deterministic length for a
+    given value, so pass-1 sizing is exact.  Not minimal -- a skeleton."""
+    v = value & ((1 << 64) - 1)
+    sv = v - (1 << 64) if v >> 63 else v
+    if -16384 <= sv <= 16383:
+        return [enc_i("ADDI", rd, 0, sv)]
+    if -(1 << 19) <= sv < (1 << 19):
+        return [enc_u("LI20", rd, sv & 0xFFFFF)]
+    if -(1 << 31) <= sv < (1 << 32):
+        # 32-bit constant via LUI+ADDIW (both sign-extend from bit 31,
+        # which is exactly right for negative values and for positive
+        # values below 2^31).
+        hi = ((v & 0xFFFFFFFF) + 0x800) >> 12
+        lo = (v & 0xFFFFFFFF) - (hi << 12)
+        words = [enc_u("LUI", rd, hi & 0xFFFFF)]
+        if lo:
+            words.append(enc_i("ADDIW", rd, rd, lo))
+        if (1 << 31) <= v < (1 << 32):
+            # Unsigned 32-bit with bit 31 set: clear the sign extension.
+            words += [enc_i("SLLI", rd, rd, 32), enc_i("SRLI", rd, rd, 32)]
+        return words
+    # General 64-bit: LI20 of the top 20 bits, then shift/ORI in 14-bit
+    # chunks (ORI sign-extends imm15, so keep chunk bit 14 clear).
+    # Any sign-extension from LI20 is shifted out by the total shift.
+    words = [enc_u("LI20", rd, (v >> 44) & 0xFFFFF)]
+    for s in (30, 16, 2):
+        words.append(enc_i("SLLI", rd, rd, 14))
+        chunk = (v >> s) & 0x3FFF
+        if chunk:
+            words.append(enc_i("ORI", rd, rd, chunk))
+    words.append(enc_i("SLLI", rd, rd, 2))
+    if v & 0x3:
+        words.append(enc_i("ORI", rd, rd, v & 0x3))
+    return words
+
+
+def _la_words(rd, target, pc):
+    """la rd, label -> AUIPC+ADDI (PC-relative, +-2GB reach)."""
+    off = target - pc
+    hi = (off + 0x800) >> 12
+    lo = off - (hi << 12)
+    _check_range(hi, -(1 << 19), (1 << 19) - 1, "la hi20", 0)
+    _check_range(lo, -16384, 16383, "la lo", 0)
+    return [enc_u("AUIPC", rd, hi & 0xFFFFF), enc_i("ADDI", rd, rd, lo)]
+
+
+def assemble(source, origin=0):
+    """Assemble source text -> (words, labels).  Words are 32-bit ints,
+    in address order from origin; .org gaps are zero-filled (which the
+    model traps on if executed -- deliberate)."""
+    items = []      # (addr, kind, payload, line_no)
+    labels = {}
+    addr = origin
+
+    # ---- pass 1: labels + sizing -------------------------------------
+    for line_no, raw in enumerate(source.splitlines(), 1):
+        line = raw.split(";")[0].split("#")[0].strip()
+        if not line:
+            continue
+        while True:
+            m = re.match(r"([A-Za-z_][\w.]*)\s*:\s*(.*)$", line)
+            if not m:
+                break
+            name, line = m.group(1), m.group(2).strip()
+            if name in labels:
+                raise AsmError(f"line {line_no}: duplicate label {name}")
+            labels[name] = addr
+            if not line:
+                break
+        if not line:
+            continue
+        if line.startswith("."):
+            parts = line.split(None, 1)
+            directive = parts[0].lower()
+            arg = parts[1] if len(parts) > 1 else ""
+            if directive == ".org":
+                new = parse_int(arg, labels, line_no)
+                if new < addr:
+                    raise AsmError(f"line {line_no}: .org backwards")
+                addr = new
+                items.append((addr, "org", None, line_no))
+            elif directive == ".align":
+                n = parse_int(arg, labels, line_no)
+                if n <= 0 or n & (n - 1):
+                    raise AsmError(f"line {line_no}: .align needs power of 2")
+                addr = (addr + n - 1) & ~(n - 1)
+                items.append((addr, "org", None, line_no))
+            elif directive in (".byte", ".half", ".word", ".quad"):
+                size = {".byte": 1, ".half": 2, ".word": 4, ".quad": 8}[directive]
+                vals = [v.strip() for v in arg.split(",") if v.strip()]
+                items.append((addr, "data", (size, vals), line_no))
+                addr += size * len(vals)
+            else:
+                raise AsmError(f"line {line_no}: unknown directive {directive}")
+            continue
+        mnemonic = line.split(None, 1)[0].lower()
+        if mnemonic == "li":
+            # numeric only, so length is known in pass 1
+            ops = [o.strip() for o in line.split(None, 1)[1].split(",")]
+            if len(ops) != 2:
+                raise AsmError(f"line {line_no}: li rd, value")
+            try:
+                value = int(ops[1], 0)
+            except ValueError:
+                raise AsmError(f"line {line_no}: li takes a numeric "
+                               f"constant (use la for labels)")
+            words = li_words(parse_reg(ops[0], line_no), value)
+            items.append((addr, "words", words, line_no))
+            addr += 4 * len(words)
+        elif mnemonic in ("la", "call"):
+            items.append((addr, "instr", line, line_no))
+            addr += 8          # fixed 2-instruction expansion
+        else:
+            items.append((addr, "instr", line, line_no))
+            addr += 4
+
+    # ---- pass 2: encode ----------------------------------------------
+    out = {}   # addr -> bytes
+    for addr, kind, payload, line_no in items:
+        if kind == "org":
+            continue
+        if kind == "words":
+            for i, w in enumerate(payload):
+                out[addr + 4 * i] = (w & 0xFFFFFFFF).to_bytes(4, "little")
+        elif kind == "data":
+            size, vals = payload
+            for i, v in enumerate(vals):
+                val = parse_int(v, labels, line_no)
+                out[addr + size * i] = (val & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+        else:
+            words = encode_instr(payload, addr, labels, line_no)
+            for i, w in enumerate(words):
+                out[addr + 4 * i] = (w & 0xFFFFFFFF).to_bytes(4, "little")
+
+    if not out:
+        return [], labels
+    lo, hi = min(out), max(out)
+    blob = bytearray(hi + 4 - lo)
+    for a, b in out.items():
+        blob[a - lo:a - lo + len(b)] = b
+    if len(blob) % 4:
+        blob += b"\x00" * (4 - len(blob) % 4)
+    words = [int.from_bytes(blob[i:i + 4], "little")
+             for i in range(0, len(blob), 4)]
+    return words, labels
+
+
+def encode_instr(line, pc, labels, line_no):
+    parts = line.split(None, 1)
+    mnemonic = parts[0].lower()
+    ops = [o.strip() for o in parts[1].split(",")] if len(parts) > 1 else []
+    M = mnemonic.upper()
+
+    if mnemonic in NOT_YET:
+        raise AsmError(f"line {line_no}: {mnemonic} is specified in "
+                       f"F64-ISA.md but not yet assembled (skeleton)")
+
+    # pseudo-instructions
+    if mnemonic == "nop":
+        return [NOP]
+    if mnemonic == "mv":
+        return [enc_i("ADDI", parse_reg(ops[0], line_no),
+                      parse_reg(ops[1], line_no), 0)]
+    if mnemonic == "ret":
+        return [enc_i("JALR", 0, ABI["ra"], 0)]
+    if mnemonic == "j":
+        return [enc_j(0, parse_int(ops[0], labels, line_no) - pc)]
+    if mnemonic == "call":
+        target = parse_int(ops[0], labels, line_no)
+        # AUIPC ra, hi ; JALR ra, lo(ra) -- fixed 2 words
+        off = target - pc
+        hi = (off + 0x800) >> 12
+        lo = off - (hi << 12)
+        return [enc_u("AUIPC", ABI["ra"], hi & 0xFFFFF),
+                enc_i("JALR", ABI["ra"], ABI["ra"], lo)]
+    if mnemonic == "la":
+        return _la_words(parse_reg(ops[0], line_no),
+                         parse_int(ops[1], labels, line_no), pc)
+    if mnemonic in ("beqz", "bnez"):
+        return [enc_b("BEQ" if mnemonic == "beqz" else "BNE",
+                      parse_reg(ops[0], line_no), 0,
+                      parse_int(ops[1], labels, line_no) - pc)]
+    if mnemonic == "neg":
+        return [enc_alu_r("SUB", parse_reg(ops[0], line_no), 0,
+                          parse_reg(ops[1], line_no))]
+    if mnemonic == "not":
+        return [enc_i("XORI", parse_reg(ops[0], line_no),
+                      parse_reg(ops[1], line_no), -1)]
+    if mnemonic == "seqz":
+        return [enc_i("SLTIU", parse_reg(ops[0], line_no),
+                      parse_reg(ops[1], line_no), 1)]
+    if mnemonic == "snez":
+        return [enc_alu_r("SLTU", parse_reg(ops[0], line_no), 0,
+                          parse_reg(ops[1], line_no))]
+
+    # core instructions
+    if M in FUNCT_ALU:
+        rd = parse_reg(ops[0], line_no)
+        rs1 = parse_reg(ops[1], line_no)
+        if M in UNARY_ALU:
+            if len(ops) != 2:
+                raise AsmError(f"line {line_no}: {mnemonic} rd, rs1")
+            return [enc_alu_r(M, rd, rs1, 0)]
+        return [enc_alu_r(M, rd, rs1, parse_reg(ops[2], line_no))]
+    if M in I_ALU:
+        imm = _check_range(parse_int(ops[2], labels, line_no),
+                           -16384, 16383, "imm15", line_no)
+        return [enc_i(M, parse_reg(ops[0], line_no),
+                      parse_reg(ops[1], line_no), imm)]
+    if M in SHIFT_I:
+        sh = _check_range(parse_int(ops[2], labels, line_no),
+                          0, 63, "shamt", line_no)
+        return [enc_i(M, parse_reg(ops[0], line_no),
+                      parse_reg(ops[1], line_no), sh)]
+    if M in ("LUI", "AUIPC", "LI20"):
+        imm = parse_int(ops[1], labels, line_no)
+        return [enc_u(M, parse_reg(ops[0], line_no), imm & 0xFFFFF)]
+    if M in LOADS or M in STORES:
+        m = re.fullmatch(r"(.*?)\(([^)]+)\)", ops[1])
+        if not m:
+            raise AsmError(f"line {line_no}: expected offset(base)")
+        off = _check_range(
+            parse_int(m.group(1), labels, line_no) if m.group(1).strip() else 0,
+            -16384, 16383, "load/store offset", line_no)
+        reg = parse_reg(ops[0], line_no)
+        base = parse_reg(m.group(2), line_no)
+        if M in LOADS:
+            return [enc_i(M, reg, base, off)]
+        return [enc_s(M, reg, base, off)]
+    if M in BRANCHES:
+        return [enc_b(M, parse_reg(ops[0], line_no),
+                      parse_reg(ops[1], line_no),
+                      parse_int(ops[2], labels, line_no) - pc)]
+    if M == "JAL":
+        if len(ops) == 1:
+            return [enc_j(ABI["ra"], parse_int(ops[0], labels, line_no) - pc)]
+        return [enc_j(parse_reg(ops[0], line_no),
+                      parse_int(ops[1], labels, line_no) - pc)]
+    if M == "JALR":
+        m = re.fullmatch(r"(.*?)\(([^)]+)\)", ops[1])
+        if not m:
+            raise AsmError(f"line {line_no}: jalr rd, offset(rs1)")
+        off = parse_int(m.group(1), labels, line_no) if m.group(1).strip() else 0
+        return [enc_i("JALR", parse_reg(ops[0], line_no),
+                      parse_reg(m.group(2), line_no), off)]
+    if M in SYSTEM_OPS:
+        return [enc_i("SYSTEM", 0, 0, SYS_FUNCT[SYSTEM_OPS[M]])]
+    if M in CSR_OPS:
+        csr = CSR.get(ops[1].lower())
+        if csr is None:
+            csr = parse_int(ops[1], labels, line_no)
+        return [enc_i(M, parse_reg(ops[0], line_no),
+                      parse_reg(ops[2], line_no), csr)]
+    if M in CSR_I_OPS:
+        csr = CSR.get(ops[1].lower())
+        if csr is None:
+            csr = parse_int(ops[1], labels, line_no)
+        imm5 = _check_range(parse_int(ops[2], labels, line_no),
+                            0, 31, "csr imm5", line_no)
+        return [enc_i(M, parse_reg(ops[0], line_no), imm5, csr)]
+    if mnemonic == "csrr":   # pseudo: csrr rd, csr
+        csr = CSR.get(ops[1].lower(), None)
+        if csr is None:
+            csr = parse_int(ops[1], labels, line_no)
+        return [enc_i("CSRRS", parse_reg(ops[0], line_no), 0, csr)]
+    if mnemonic == "csrw":   # pseudo: csrw csr, rs
+        csr = CSR.get(ops[0].lower(), None)
+        if csr is None:
+            csr = parse_int(ops[0], labels, line_no)
+        return [enc_i("CSRRW", 0, parse_reg(ops[1], line_no), csr)]
+    if M == "PREFETCH":
+        m = re.fullmatch(r"(.*?)\(([^)]+)\)", ops[0])
+        if not m:
+            raise AsmError(f"line {line_no}: prefetch offset(base)")
+        off = parse_int(m.group(1), labels, line_no) if m.group(1).strip() else 0
+        return [enc_i("PREFETCH", 0, parse_reg(m.group(2), line_no), off)]
+
+    raise AsmError(f"line {line_no}: unknown mnemonic {mnemonic!r}")
+
+
+# --------------------------------------------------------------------------
+# Self-test: assemble -> run in golden model -> check architectural state.
+# --------------------------------------------------------------------------
+
+def _run(source, mem_size=1 << 20):
+    words, labels = assemble(source)
+    cpu = F64(mem_size=mem_size)
+    cpu.load_program(words)
+    result = cpu.run()
+    return cpu, labels, result
+
+
+def self_test():
+    n = 0
+
+    def check(cond, label):
+        nonlocal n
+        assert cond, f"FAIL: {label}"
+        n += 1
+
+    # Fibonacci: fib(20) = 6765, loop + branches + labels
+    cpu, labels, res = _run("""
+            li   a0, 0          ; fib(n-2)
+            li   a1, 1          ; fib(n-1)
+            li   a2, 20
+    loop:   beqz a2, done
+            add  a3, a0, a1
+            mv   a0, a1
+            mv   a1, a3
+            addi a2, a2, -1
+            j    loop
+    done:   ebreak
+    """)
+    check(res == "ebreak", "fib program halts")
+    check(cpu.regs[10] == 6765, f"fib(20)=6765 (got {cpu.regs[10]})")
+    check(labels["loop"] == 12, "label addresses")
+
+    # Call/ret, stack, load/store round-trip
+    cpu, _, res = _run("""
+            li   sp, 0x8000
+            li   a0, 21
+            call double
+            sd   a0, -8(sp)
+            li   a0, 0
+            ld   a1, -8(sp)
+            ebreak
+    double: add  a0, a0, a0
+            ret
+    """)
+    check(cpu.regs[11] == 42, "call/double/store/load = 42")
+    check(cpu.regs[2] == 0x8000, "sp preserved")
+
+    # li expansion: small, 20-bit, 32-bit, full 64-bit, negative
+    for value in (0, 1, -1, 16383, -16384, 100000, -100000,
+                  0xDEADBEEF, 0x12345678, -123456789,
+                  0x123456789ABCDEF0, 0xFFFFFFFFFFFFFFFF,
+                  0x8000000000000000, 0x0000FFFF0000FFFF):
+        cpu, _, _ = _run(f"li a0, {value:#x}\n ebreak\n"
+                         if value >= 0 else f"li a0, {value}\n ebreak\n")
+        check(cpu.regs[10] == value & ((1 << 64) - 1),
+              f"li {value:#x} round-trip")
+
+    # la + data directives + byte loads
+    cpu, labels, _ = _run("""
+            la   a0, msg
+            lbu  a1, 0(a0)
+            lbu  a2, 1(a0)
+            ld   a3, 8(a0)
+            ebreak
+            .align 8
+    msg:    .byte 0x48, 0x69    ; "Hi"
+            .align 8
+            .quad 0x1122334455667788
+    """)
+    check(cpu.regs[11] == 0x48 and cpu.regs[12] == 0x69, "la + .byte")
+    check(cpu.regs[13] == 0x1122334455667788, ".quad via la")
+
+    # Memory copy loop with pointer arithmetic (LenaOS-ish memcpy)
+    cpu, _, _ = _run("""
+            la   a0, src
+            li   a1, 0x4000
+            li   a2, 8
+    copy:   beqz a2, done
+            ld   a3, 0(a0)
+            sd   a3, 0(a1)
+            addi a0, a0, 8
+            addi a1, a1, 8
+            addi a2, a2, -1
+            j    copy
+    done:   ebreak
+            .align 8
+    src:    .quad 10, 20, 30, 40, 50, 60, 70, 80
+    """)
+    copied = [cpu.read_mem(0x4000 + 8 * i, 8) for i in range(8)]
+    check(copied == [10, 20, 30, 40, 50, 60, 70, 80], "memcpy 8 quadwords")
+
+    # CSR pseudo-ops, shifts, unary ops, ABI register names
+    cpu, _, _ = _run("""
+            li   t0, 0x123
+            csrw sscratch, t0
+            csrr t1, sscratch
+            li   t2, 0x8000
+            clz  t3, t2
+            slli s2, t1, 4
+            seqz s3, zero
+            snez s4, t1
+            neg  s5, t1
+            not  s6, zero
+            ebreak
+    """)
+    check(cpu.regs[6] == 0x123, "csrw/csrr (t1=r6)")
+    check(cpu.regs[28] == 48, "clz via assembler (t3=r28)")
+    check(cpu.regs[18] == 0x1230, "slli")
+    check(cpu.regs[19] == 1 and cpu.regs[20] == 1, "seqz/snez")
+    check(cpu.regs[21] == (-0x123) & ((1 << 64) - 1), "neg")
+    check(cpu.regs[22] == (1 << 64) - 1, "not")
+
+    # Encoding spot-checks against the model's encoders (round-trip)
+    words, _ = assemble("add r3, r1, r2\naddi r3, r1, -5\n"
+                        "ld r4, 16(r1)\nsd r4, -8(r2)\nnop\n")
+    check(words[0] == enc_alu_r("ADD", 3, 1, 2), "encode add")
+    check(words[1] == enc_i("ADDI", 3, 1, -5), "encode addi")
+    check(words[2] == enc_i("LD", 4, 1, 16), "encode ld")
+    check(words[3] == enc_s("SD", 4, 2, -8), "encode sd")
+    check(words[4] == NOP, "encode nop")
+
+    # Errors are loud, not silent
+    for bad, why in [("fadd f1, f2, f3", "FP not yet assembled"),
+                     ("vdot v1, v2, v3", "SIMD not yet assembled"),
+                     ("add r1, r2, r99", "bad register"),
+                     ("addi r1, r2, 99999", "imm15 range"),
+                     ("beq r1, r2, nowhere", "undefined label"),
+                     ("frobnicate r1", "unknown mnemonic")]:
+        try:
+            assemble(bad)
+            check(False, f"should reject: {why}")
+        except AsmError:
+            check(True, f"rejects {why}")
+
+    print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
+    return n
+
+
+if __name__ == "__main__":
+    self_test()

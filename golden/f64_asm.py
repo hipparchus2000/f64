@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""f00/64 assembler skeleton -- core integer subset, two-pass, labels.
+"""f00/64 assembler -- two-pass, labels.
 
-Scope (honest): assembles exactly what f64_model.py executes (Stage 1)
--- ALU register/immediate, three-source addc/subb/madd, LUI/AUIPC/LI20,
+Scope (honest): assembles exactly what f64_model.py executes --
+ALU register/immediate, three-source addc/subb/madd, LUI/AUIPC/LI20,
 loads/stores, branches, JAL/JALR, ECALL/EBREAK/WFI/ERET/FENCE, CSR ops,
-PREFETCH/CACHE hints -- plus pseudo-instructions (nop, mv, li, la, ret,
-j, call, beqz/bnez, neg, not, seqz/snez, csrr/csrw/csrs/csrc).
-FP/SIMD/atomic/crypto mnemonics are specified in ../docs/F64-ISA.md for
+PREFETCH/CACHE hints, and (Stage 4a) scalar FP: flw/fld/fsw/fsd,
+fadd.s/.d .. fsgnjx.s/.d with optional rounding-mode suffix operand
+(rne/rtz/rdn/rup/rmm/dyn, default dyn), fmadd/fmsub/fnmadd/fnmsub
+.s/.d, fcvt.*, fmv.x.w/w.x/x.d/d.x, fclass.s/.d -- plus
+pseudo-instructions (nop, mv, li, la, ret, j, call, beqz/bnez, neg,
+not, seqz/snez, csrr/csrw/csrs/csrc, fmv.s/.d, fabs.s/.d, fneg.s/.d).
+SIMD/atomic/crypto mnemonics are specified in ../docs/F64-ISA.md for
 later stages but NOT assembled here; they raise AsmError rather than
 emitting a guessed encoding.
 
@@ -22,7 +26,11 @@ Syntax:
             li    r6, 0x123456789abcdef0   ; pseudo, expands
             la    r7, label                ; pseudo, AUIPC+ADDI pair
             csrrw r8, sscratch, r6
+            fld   v1, 0(r6)         ; FP regs v0..v31 (f0..f31 alias)
+            fadd.d v3, v1, v2, rne  ; optional rounding mode
+            fcvt.l.d r7, v3
             .org 0x1000
+            .double 3.25            ; .float likewise
             .quad 0x1122334455667788
             .word label
             .byte 0x41, 0x42
@@ -41,8 +49,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
-                       F64, enc_r, enc_alu_r, enc_r3, enc_i, enc_s, enc_b,
-                       enc_u, enc_j, NOP)
+                       FUNCT_FP_R, FUNCT_FP_R3, FUNCT_FP_MV, F64, enc_r,
+                       enc_alu_r, enc_r3, enc_i, enc_s, enc_b, enc_u,
+                       enc_j, enc_fp_r, enc_fp_r3, enc_fp_mv, NOP)
 
 ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
        "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
@@ -60,15 +69,11 @@ CSR_I_OPS = ["CSRRWI", "CSRRSI", "CSRRCI"]
 SYSTEM_OPS = {"ECALL": "ECALL", "EBREAK": "EBREAK", "WFI": "WFI",
               "ERET": "ERET", "FENCE": "FENCE", "FENCE.I": "FENCE_I",
               "SFENCE.VMA": "SFENCE_VMA"}
-# Specified in the ISA doc for later stages, deliberately not assembled
-# (Stage 1): scalar FP, 128-bit SIMD, atomics, crypto.  Base mnemonics;
-# suffixed forms (fadd.s, vadd.i8, amoadd.w, ...) are rejected too --
-# see the prefix check in encode_instr.
+# Specified in the ISA doc for later stages, deliberately not assembled:
+# 128-bit SIMD, atomics, crypto.  Base mnemonics; suffixed forms
+# (vadd.i8, amoadd.w, ...) are rejected too -- see the prefix check in
+# encode_instr.  (Scalar FP was in this list until Stage 4a.)
 NOT_YET = (
-    # FP loads/stores + FP_R + FP_R3 + FP_MV
-    "flw", "fld", "fsw", "fsd", "fadd", "fsub", "fmul", "fdiv", "fsqrt",
-    "fmin", "fmax", "feq", "flt", "fle", "fsgnj", "fsgnjn", "fsgnjx",
-    "fmadd", "fmsub", "fnmadd", "fnmsub", "fcvt", "fmv", "fclass",
     # SIMD
     "vld", "vst", "vadd", "vsub", "vmul", "vmin", "vmax", "vand", "vor",
     "vxor", "vsll", "vsrl", "vsra", "vcmp_eq", "vcmp_lt", "vshuffle",
@@ -96,6 +101,27 @@ def parse_reg(tok, line_no):
     if m and 0 <= int(m.group(1)) <= 31:
         return int(m.group(1))
     raise AsmError(f"line {line_no}: bad register {tok!r}")
+
+
+def parse_vreg(tok, line_no):
+    """FP/vector register v0..v31; f0..f31 accepted as an alias
+    (scalar FP lives in the low half of the v registers)."""
+    t = tok.strip().lower()
+    m = re.fullmatch(r"[vf](\d+)", t)
+    if m and 0 <= int(m.group(1)) <= 31:
+        return int(m.group(1))
+    raise AsmError(f"line {line_no}: bad FP register {tok!r}")
+
+
+_FP_RM_NAMES = {"rne": "RNE", "rtz": "RTZ", "rdn": "RDN",
+                "rup": "RUP", "rmm": "RMM", "dyn": "DYN"}
+
+
+def _fp_rm_suffix(ops, line_no):
+    """Optional trailing rounding-mode operand -> (ops, rm name)."""
+    if ops and ops[-1].strip().lower() in _FP_RM_NAMES:
+        return ops[:-1], _FP_RM_NAMES[ops[-1].strip().lower()]
+    return ops, "DYN"
 
 
 def parse_int(tok, labels, line_no, pc=0):
@@ -259,6 +285,11 @@ def assemble(source, origin=0):
                 vals = [v.strip() for v in arg.split(",") if v.strip()]
                 items.append((addr, "data", (size, vals), line_no))
                 addr += size * len(vals)
+            elif directive in (".float", ".double"):
+                size = 4 if directive == ".float" else 8
+                vals = [v.strip() for v in arg.split(",") if v.strip()]
+                items.append((addr, "fpdata", (size, vals), line_no))
+                addr += size * len(vals)
             else:
                 raise AsmError(f"line {line_no}: unknown directive {directive}")
             continue
@@ -298,6 +329,16 @@ def assemble(source, origin=0):
             for i, v in enumerate(vals):
                 val = parse_int(v, labels, line_no)
                 out[addr + size * i] = (val & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+        elif kind == "fpdata":
+            import struct as _struct
+            size, vals = payload
+            for i, v in enumerate(vals):
+                try:
+                    x = float(v)
+                except ValueError:
+                    raise AsmError(f"line {line_no}: bad FP constant {v!r}")
+                out[addr + size * i] = _struct.pack(
+                    "<f" if size == 4 else "<d", x)
         else:
             words = encode_instr(payload, addr, labels, line_no)
             for i, w in enumerate(words):
@@ -364,6 +405,74 @@ def encode_instr(line, pc, labels, line_no):
     if mnemonic == "snez":
         return [enc_alu_r("SLTU", parse_reg(ops[0], line_no), 0,
                           parse_reg(ops[1], line_no))]
+
+    # scalar FP (Stage 4a)
+    if mnemonic in ("flw", "fld", "fsw", "fsd"):
+        m = re.fullmatch(r"(.*?)\(([^)]+)\)", ops[1]) \
+            if len(ops) == 2 else None
+        if not m:
+            raise AsmError(f"line {line_no}: {mnemonic} vd, offset(base)")
+        off = _check_range(
+            parse_int(m.group(1), labels, line_no)
+            if m.group(1).strip() else 0,
+            -16384, 16383, "FP load/store offset", line_no)
+        vd = parse_vreg(ops[0], line_no)
+        base_reg = parse_reg(m.group(2), line_no)
+        if mnemonic in ("flw", "fld"):
+            return [enc_i(mnemonic.upper(), vd, base_reg, off)]
+        return [enc_s(mnemonic.upper(), vd, base_reg, off)]
+    if mnemonic in ("fmv.s", "fmv.d", "fabs.s", "fabs.d",
+                    "fneg.s", "fneg.d"):
+        fmt = mnemonic[-1].upper()
+        op_name = {"fmv": "FSGNJ", "fabs": "FSGNJX",
+                   "fneg": "FSGNJN"}[mnemonic.split(".")[0]]
+        vd, vs = parse_vreg(ops[0], line_no), parse_vreg(ops[1], line_no)
+        return [enc_fp_r(op_name, vd, vs, vs, fmt=fmt)]
+    if M in FUNCT_FP_MV:
+        ops, rm = _fp_rm_suffix(ops, line_no)
+        if len(ops) != 2:
+            raise AsmError(f"line {line_no}: {mnemonic} rd, rs1 [, rm]")
+        dest_gpr = M.startswith(("FCVT.W", "FCVT.L", "FMV.X",
+                                 "FCLASS"))
+        src_gpr = M in ("FMV.W.X", "FMV.D.X") or \
+            (M.startswith("FCVT.") and M.split(".")[2]
+             in ("W", "WU", "L", "LU"))
+        rd = parse_reg(ops[0], line_no) if dest_gpr \
+            else parse_vreg(ops[0], line_no)
+        rs1 = parse_reg(ops[1], line_no) if src_gpr \
+            else parse_vreg(ops[1], line_no)
+        return [enc_fp_mv(M, rd, rs1, rm=rm)]
+    _fp_parts = mnemonic.split(".")
+    _fp_base = _fp_parts[0].upper()
+    if _fp_base in FUNCT_FP_R or _fp_base in FUNCT_FP_R3:
+        if len(_fp_parts) != 2 or _fp_parts[1] not in ("s", "d"):
+            raise AsmError(f"line {line_no}: {mnemonic} needs a "
+                           f".s or .d format suffix")
+        fmt = _fp_parts[1].upper()
+        if _fp_base in FUNCT_FP_R3:
+            if ops and ops[-1].strip().lower() in _FP_RM_NAMES:
+                raise AsmError(f"line {line_no}: {mnemonic} always "
+                               f"uses dynamic rounding (no rm operand)")
+            if len(ops) != 4:
+                raise AsmError(f"line {line_no}: {mnemonic} "
+                               f"vd, vs1, vs2, vs3")
+            return [enc_fp_r3(_fp_base,
+                              *[parse_vreg(o, line_no) for o in ops],
+                              fmt=fmt)]
+        ops, rm = _fp_rm_suffix(ops, line_no)
+        if _fp_base == "FSQRT":
+            if len(ops) != 2:
+                raise AsmError(f"line {line_no}: {mnemonic} vd, vs1")
+            return [enc_fp_r(_fp_base, parse_vreg(ops[0], line_no),
+                             parse_vreg(ops[1], line_no), 0,
+                             fmt=fmt, rm=rm)]
+        if len(ops) != 3:
+            raise AsmError(f"line {line_no}: {mnemonic} vd, vs1, vs2")
+        rd = parse_reg(ops[0], line_no) \
+            if _fp_base in ("FEQ", "FLT", "FLE") \
+            else parse_vreg(ops[0], line_no)
+        return [enc_fp_r(_fp_base, rd, parse_vreg(ops[1], line_no),
+                         parse_vreg(ops[2], line_no), fmt=fmt, rm=rm)]
 
     # core instructions
     if M in FUNCT_R3:
@@ -615,7 +724,7 @@ def self_test():
     check(words[4] == NOP, "encode nop")
 
     # Errors are loud, not silent
-    for bad, why in [("fadd f1, f2, f3", "FP not yet assembled"),
+    for bad, why in [("fadd f1, f2, f3", "FP needs .s/.d suffix"),
                      ("vdot v1, v2, v3", "SIMD not yet assembled"),
                      ("add r1, r2, r99", "bad register"),
                      ("addi r1, r2, 99999", "imm15 range"),
@@ -661,7 +770,7 @@ def self_test():
     check(cpu.regs[7] == 0x10, "csrs returns old value (t2=r7)")
     check(cpu.regs[28] == 0x11, "csrc returns old value (t3=r28)")
     check(cpu.regs[29] == 0x01, "sscratch after csrs/csrc (t4=r29)")
-    check(cpu.regs[30] == 0, "csrr sarch = 0 (t5=r30)")
+    check(cpu.regs[30] == 1, "csrr sarch = FP present (t5=r30)")
     check(cpu.regs[31] == 0x41, "li char literal (t6=r31)")
     check(cpu.regs[19] == 0x48, ".ascii first byte (comment chars in string)")
     check(cpu.regs[20] == 0x21, ".asciz byte after .ascii")
@@ -672,7 +781,9 @@ def self_test():
     words, _ = assemble("csrw stimecmp, a0\ncsrw pmpcfg0, a0\n"
                         "csrw pmpaddr7, a0\neret\n")
     check(len(words) == 4, "new CSR names + eret assemble")
-    for bad, why in [("fadd.s f1, f2, f3", "FP suffixed form rejected"),
+    for bad, why in [("fadd.q f1, f2, f3", "bad FP format suffix rejected"),
+                     ("fmadd.d v1, v2, v3, v4, rne", "FMA rm rejected"),
+                     ("fadd.d v1, v2, r3", "FP reg required"),
                      ("amoadd.w a0, a1, (a2)", "atomic rejected"),
                      ("crc32c a0, a1, a2", "crypto rejected"),
                      ("vdot_u8s8 v1, v2, v3", "SIMD rejected"),
@@ -682,6 +793,48 @@ def self_test():
             check(False, f"should reject: {why}")
         except AsmError:
             check(True, f"rejects {why}")
+
+    # Stage 4a: scalar FP assembly round-trip through the model.
+    # FS must be enabled first (sstatus bit 5), exactly as LenaOS
+    # would; .double/.float constants, rm operand, fmv/fabs/fneg.
+    cpu, _, res = _run("""
+            li   t0, 32
+            csrw sstatus, t0
+            la   a0, vals
+            fld  v1, 0(a0)
+            fld  v2, 8(a0)
+            fadd.d v3, v1, v2
+            fmul.d v4, v1, v2, rne
+            fmadd.d v5, v1, v2, v3
+            fcvt.l.d a1, v3
+            fmv.x.d a2, v3
+            fneg.d v6, v1
+            fabs.d v7, v6
+            flw  v8, 24(a0)
+            fcvt.d.s v9, v8
+            feq.d a3, v1, v1
+            fsd  v3, 16(a0)
+            ld   a4, 16(a0)
+            csrr a5, fcsr
+            ebreak
+            .align 8
+    vals:   .double 1.5, 2.25, 0
+            .float -0.5
+    """)
+    import struct as _st
+    d = lambda x: _st.unpack("<Q", _st.pack("<d", x))[0]
+    check(res == "ebreak", "FP program halts")
+    check(cpu.vregs[3] == d(3.75), "fadd.d via assembler")
+    check(cpu.vregs[4] == d(3.375), "fmul.d rne via assembler")
+    check(cpu.vregs[5] == d(7.125), "fmadd.d via assembler")
+    check(cpu.regs[11] == 4, "fcvt.l.d 3.75 RNE = 4")
+    check(cpu.regs[12] == d(3.75), "fmv.x.d via assembler")
+    check(cpu.vregs[6] == d(-1.5) and cpu.vregs[7] == d(1.5),
+          "fneg.d/fabs.d pseudos")
+    check(cpu.vregs[9] == d(-0.5), "flw + fcvt.d.s via assembler")
+    check(cpu.regs[13] == 1, "feq.d via assembler")
+    check(cpu.regs[14] == d(3.75), "fsd/ld round trip")
+    check(cpu.regs[15] == 0x01, "fcsr NX from fcvt.l.d rounding")
 
     print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
     return n

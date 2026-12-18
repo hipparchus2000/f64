@@ -93,7 +93,9 @@ end entity f64_core;
 architecture rtl of f64_core is
 
   subtype u64 is unsigned(63 downto 0);
+  subtype u128 is unsigned(127 downto 0);
   type regfile_t is array (0 to 31) of u64;
+  type vregfile_t is array (0 to 31) of u128;
   type pmpaddr_t is array (0 to 7) of u64;
 
   constant RAM_SIZE   : natural := 262144;             -- 256 KiB
@@ -140,11 +142,19 @@ architecture rtl of f64_core is
     return to_integer(unsigned(instr(31 downto 25)));
   end function;
 
+  -- Integer loads plus FLW/FLD (Stage 4a): FP loads/stores share
+  -- the LSQ, forwarding, cache and MMIO-serialisation paths.
   function is_load_op(op : integer) return boolean is
-  begin return op >= 16#18# and op <= 16#1E#; end function;
+  begin
+    return (op >= 16#18# and op <= 16#1E#)
+        or op = 16#30# or op = 16#31#;
+  end function;
 
   function is_store_op(op : integer) return boolean is
-  begin return op >= 16#20# and op <= 16#23#; end function;
+  begin
+    return (op >= 16#20# and op <= 16#23#)
+        or op = 16#32# or op = 16#33#;
+  end function;
 
   function is_branch_op(op : integer) return boolean is
   begin return op >= 16#28# and op <= 16#2D#; end function;
@@ -158,7 +168,7 @@ architecture rtl of f64_core is
     case op is
       when 16#18# | 16#1C# | 16#20# => return 1;
       when 16#19# | 16#1D# | 16#21# => return 2;
-      when 16#1A# | 16#1E# | 16#22# => return 4;
+      when 16#1A# | 16#1E# | 16#22# | 16#30# | 16#32# => return 4;
       when others => return 8;
     end case;
   end function;
@@ -334,38 +344,796 @@ architecture rtl of f64_core is
 
 
 
-  -- Tentative destination-write decode for rename.  An instruction
-  -- that later traps may still have been renamed; its younger
-  -- dependents are flushed at the trap commit, so this is safe.
-  function writes_rd(instr : std_logic_vector(31 downto 0))
-    return boolean is
-    variable op    : integer := op_of(instr);
-    variable funct : integer := to_integer(unsigned(instr(9 downto 0)));
+  --------------------------------------------------------------------
+  -- Scalar FP engine (Stage 4a): IEEE 754 binary32/binary64.
+  -- Exact integer arithmetic mirroring golden/f64_model.py: a finite
+  -- value is sign x mant x 2**exp; division/sqrt carry a sticky bit
+  -- (true magnitude is mant x 2**exp plus something in (0, 2**exp)).
+  -- fp_round is the single rounding point (five rounding modes,
+  -- subnormals, overflow/underflow, FTZ output flush).  This is a
+  -- behavioural exact model in the same simulation-grade spirit as
+  -- the combinational multiply/divide: correct in GHDL, not a
+  -- synthesisable timing path.  A pipelined, sticky-narrowed FP
+  -- datapath is FPGA-stage work; the architectural contract frozen
+  -- here is the semantics, not this structure.
+  -- Flags [4:0] = NV DZ OF UF NX (fcsr order).
+  --------------------------------------------------------------------
+  type fp_res_t is record
+    bits  : u64;                       -- low-64 image (f32 NaN-boxed)
+    flags : unsigned(4 downto 0);
+  end record;
+
+  type fp_val_t is record
+    sign      : std_logic;
+    kind      : integer range 0 to 3;  -- 0 zero, 1 finite, 2 inf, 3 NaN
+    quiet     : boolean;
+    mant      : u64;
+    exp       : integer;
+    subnormal : boolean;
+    raw       : u64;                   -- boxed low-64 image
+  end record;
+
+  function fp_box(fmt : integer; bits : u64) return u64 is
   begin
-    if instr = x"00000000" then
-      return false;
-    elsif op = 16#00# then
-      return funct <= 40
-             and not (is_unary(funct) and instr(14 downto 10) /= "00000");
-    elsif (op >= 16#01# and op <= 16#06#) or op = 16#0D#
-          or op = 16#0A# or op = 16#0B# or op = 16#0C# then
-      return true;
-    elsif (op >= 16#07# and op <= 16#09#)
-          or (op >= 16#0E# and op <= 16#10#) then
-      return instr(14 downto 6) = "000000000";
-    elsif op = 16#11# then
-      return to_integer(unsigned(instr(4 downto 0))) <= 2;
-    elsif is_load_op(op) or op = 16#2E# or op = 16#2F# then
-      return true;
-    elsif op >= 16#41# and op <= 16#46# then
-      return true;                                   -- CSR ops
+    if fmt = 0 then
+      return x"FFFFFFFF" & bits(31 downto 0);
     else
-      return false;
+      return bits;
     end if;
   end function;
 
+  function fp_zero_bits(fmt : integer; sign : std_logic) return u64 is
+    variable b : u64 := (others => '0');
+  begin
+    if fmt = 0 then b(31) := sign; else b(63) := sign; end if;
+    return fp_box(fmt, b);
+  end function;
+
+  function fp_inf_bits(fmt : integer; sign : std_logic) return u64 is
+    variable b : u64 := (others => '0');
+  begin
+    if fmt = 0 then
+      b(31) := sign; b(30 downto 23) := (others => '1');
+    else
+      b(63) := sign; b(62 downto 52) := (others => '1');
+    end if;
+    return fp_box(fmt, b);
+  end function;
+
+  function fp_nan_bits(fmt : integer) return u64 is
+  begin
+    if fmt = 0 then
+      return fp_box(fmt, x"000000007FC00000");
+    else
+      return x"7FF8000000000000";
+    end if;
+  end function;
+
+  function fp_parse(fmt : integer; reg64 : u64) return fp_val_t is
+    variable v      : fp_val_t;
+    variable p      : integer;
+    variable emin   : integer;
+    variable bias   : integer;
+    variable efield : integer;
+    variable frac   : u64;
+  begin
+    v.sign := '0'; v.kind := 3; v.quiet := true;
+    v.mant := (others => '0'); v.exp := 0;
+    v.subnormal := false; v.raw := fp_nan_bits(fmt);
+    if fmt = 0 then
+      p := 24; emin := -126; bias := 127;
+      if reg64(63 downto 32) /= x"FFFFFFFF" then
+        return v;                      -- not NaN-boxed: canonical qNaN
+      end if;
+      v.sign := reg64(31);
+      efield := to_integer(reg64(30 downto 23));
+      frac := resize(reg64(22 downto 0), 64);
+      v.raw := reg64;
+    else
+      p := 53; emin := -1022; bias := 1023;
+      v.sign := reg64(63);
+      efield := to_integer(reg64(62 downto 52));
+      frac := resize(reg64(51 downto 0), 64);
+      v.raw := reg64;
+    end if;
+    if efield = 2 * bias + 1 then      -- all-ones exponent
+      if frac = 0 then
+        v.kind := 2;                   -- inf
+        v.quiet := false;
+      else
+        v.kind := 3;                   -- NaN
+        v.quiet := frac(p - 2) = '1';
+      end if;
+    elsif efield = 0 then
+      if frac = 0 then
+        v.kind := 0;                   -- zero
+      else
+        v.kind := 1;                   -- subnormal
+        v.subnormal := true;
+        v.mant := frac;
+        v.exp := emin - (p - 1);
+      end if;
+    else
+      v.kind := 1;                     -- normal
+      v.mant := frac;
+      v.mant(p - 1) := '1';
+      v.exp := (efield - bias) - (p - 1);
+    end if;
+    return v;
+  end function;
+
+  function fp_flush(v : fp_val_t; ftz : boolean) return fp_val_t is
+    variable r : fp_val_t := v;
+  begin
+    if ftz and v.subnormal then
+      r.kind := 0;
+      r.mant := (others => '0');
+      r.subnormal := false;
+    end if;
+    return r;
+  end function;
+
+  -- Round sign x (mant x 2**exp + sticky-epsilon) to fmt.
+  -- rm: 0 RNE, 1 RTZ, 2 RDN, 3 RUP, 4 RMM (resolved, never dynamic).
+  function fp_round(fmt : integer; sign : std_logic;
+                    mant : unsigned; exp : integer;
+                    sticky : boolean; rm : integer; ftz : boolean)
+    return fp_res_t is
+    variable p, emin, emax, bias, nbits : integer;
+    variable m        : unsigned(mant'length - 1 downto 0) := mant;
+    variable e        : integer := exp;
+    variable k        : integer := 0;
+    variable e_unb    : integer;
+    variable lsb_exp  : integer;
+    variable shift    : integer;
+    variable sig      : u64 := (others => '0');
+    variable guard    : boolean := false;
+    variable sticky_b : boolean := false;
+    variable inexact  : boolean := false;
+    variable inc      : boolean := false;
+    variable flags    : unsigned(4 downto 0) := (others => '0');
+    variable bits     : u64 := (others => '0');
+    variable to_inf   : boolean;
+  begin
+    if fmt = 0 then
+      p := 24; emin := -126; emax := 127; bias := 127; nbits := 32;
+    else
+      p := 53; emin := -1022; emax := 1023; bias := 1023; nbits := 64;
+    end if;
+    if m = 0 then
+      if not sticky then
+        return (bits => fp_zero_bits(fmt, sign), flags => flags);
+      end if;
+      m(0) := '1';                     -- magnitude in (0, 2**exp)
+      e := exp - 1;
+    end if;
+    for i in mant'length - 1 downto 0 loop
+      if m(i) = '1' then k := i; exit; end if;
+    end loop;
+    e_unb := e + k;
+    if e_unb - (p - 1) > emin - (p - 1) then
+      lsb_exp := e_unb - (p - 1);
+    else
+      lsb_exp := emin - (p - 1);
+    end if;
+    shift := lsb_exp - e;
+    if shift > 0 then
+      sig := resize(shift_right(m, shift), 64);
+      if shift - 1 < mant'length then
+        guard := m(shift - 1) = '1';
+      end if;
+      sticky_b := sticky;
+      for i in 0 to mant'length - 1 loop
+        if i < shift - 1 and m(i) = '1' then
+          sticky_b := true;
+        end if;
+      end loop;
+      inexact := guard or sticky_b;
+    else
+      sig := resize(shift_left(m, -shift), 64);
+      sticky_b := sticky;
+      inexact := sticky;
+    end if;
+    case rm is
+      when 0 => inc := guard and (sticky_b or sig(0) = '1');   -- RNE
+      when 4 => inc := guard;                                  -- RMM
+      when 1 => inc := false;                                  -- RTZ
+      when 3 => inc := sign = '0' and inexact;                 -- RUP
+      when others => inc := sign = '1' and inexact;            -- RDN
+    end case;
+    if inc then sig := sig + 1; end if;
+    if inexact then flags(0) := '1'; end if;                   -- NX
+    if e_unb >= emin then
+      if sig(p) = '1' then             -- rounding carried out
+        sig := shift_right(sig, 1);
+        e_unb := e_unb + 1;
+      end if;
+      if e_unb > emax then             -- overflow
+        to_inf := rm = 0 or rm = 4
+                  or (rm = 3 and sign = '0')
+                  or (rm = 2 and sign = '1');
+        if to_inf then
+          return (bits => fp_inf_bits(fmt, sign),
+                  flags => "00101");   -- OF|NX
+        else                           -- largest finite
+          bits := shift_left(to_unsigned(2 * bias, 64), p - 1);
+          bits(p - 2 downto 0) := (others => '1');
+          bits(nbits - 1) := sign;
+          return (bits => fp_box(fmt, bits), flags => "00101");
+        end if;
+      end if;
+      bits := shift_left(to_unsigned(e_unb + bias, 64), p - 1)
+              or resize(sig(p - 2 downto 0), 64);
+      bits(nbits - 1) := sign;
+      return (bits => fp_box(fmt, bits), flags => flags);
+    end if;
+    -- Subnormal or zero result (sig counts subnormal quanta).
+    if sig >= shift_left(to_unsigned(1, 64), p - 1) then
+      bits := shift_left(to_unsigned(1, 64), p - 1);  -- min normal
+      bits(nbits - 1) := sign;
+      return (bits => fp_box(fmt, bits), flags => flags);
+    end if;
+    if inexact then flags(1) := '1'; end if;                   -- UF
+    if sig /= 0 and ftz then
+      return (bits => fp_zero_bits(fmt, sign), flags => "00011");
+    end if;
+    bits := sig;
+    bits(nbits - 1) := sign;
+    return (bits => fp_box(fmt, bits), flags => flags);
+  end function;
+
+  function fp_addsub(fmt : integer; a : fp_val_t; b : fp_val_t;
+                     rm : integer; ftz : boolean) return fp_res_t is
+    variable exp   : integer;
+    variable ma    : unsigned(4095 downto 0);
+    variable mb    : unsigned(4095 downto 0);
+    variable total : signed(4096 downto 0);
+    variable mag   : unsigned(4095 downto 0);
+    variable sign  : std_logic;
+  begin
+    if a.kind = 3 or b.kind = 3 then
+      if (a.kind = 3 and not a.quiet) or (b.kind = 3 and not b.quiet) then
+        return (bits => fp_nan_bits(fmt), flags => "10000");   -- NV
+      else
+        return (bits => fp_nan_bits(fmt), flags => "00000");
+      end if;
+    end if;
+    if a.kind = 2 or b.kind = 2 then
+      if a.kind = 2 and b.kind = 2 and a.sign /= b.sign then
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      elsif a.kind = 2 then
+        return (bits => fp_inf_bits(fmt, a.sign), flags => "00000");
+      else
+        return (bits => fp_inf_bits(fmt, b.sign), flags => "00000");
+      end if;
+    end if;
+    if a.kind = 0 and b.kind = 0 then
+      sign := a.sign and b.sign;
+      if rm = 2 and a.sign /= b.sign then sign := '1'; end if;
+      return (bits => fp_zero_bits(fmt, sign), flags => "00000");
+    end if;
+    if a.exp < b.exp then exp := a.exp; else exp := b.exp; end if;
+    ma := shift_left(resize(a.mant, 4096), a.exp - exp);
+    mb := shift_left(resize(b.mant, 4096), b.exp - exp);
+    if a.sign = '1' then
+      total := -signed(resize(ma, 4097));
+    else
+      total := signed(resize(ma, 4097));
+    end if;
+    if b.sign = '1' then
+      total := total - signed(resize(mb, 4097));
+    else
+      total := total + signed(resize(mb, 4097));
+    end if;
+    if total = 0 then                  -- exact cancellation
+      if rm = 2 then sign := '1'; else sign := '0'; end if;
+      return (bits => fp_zero_bits(fmt, sign), flags => "00000");
+    end if;
+    if total < 0 then
+      sign := '1';
+      mag := unsigned(resize(-total, 4096));
+    else
+      sign := '0';
+      mag := unsigned(resize(total, 4096));
+    end if;
+    return fp_round(fmt, sign, mag, exp, false, rm, ftz);
+  end function;
+
+  function fp_mul(fmt : integer; a : fp_val_t; b : fp_val_t;
+                  rm : integer; ftz : boolean) return fp_res_t is
+    variable sign : std_logic := a.sign xor b.sign;
+  begin
+    if a.kind = 3 or b.kind = 3 then
+      if (a.kind = 3 and not a.quiet) or (b.kind = 3 and not b.quiet)
+         or (a.kind = 2 and b.kind = 0)
+         or (b.kind = 2 and a.kind = 0) then
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      else
+        return (bits => fp_nan_bits(fmt), flags => "00000");
+      end if;
+    end if;
+    if a.kind = 2 or b.kind = 2 then
+      if a.kind = 0 or b.kind = 0 then
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      end if;
+      return (bits => fp_inf_bits(fmt, sign), flags => "00000");
+    end if;
+    if a.kind = 0 or b.kind = 0 then
+      return (bits => fp_zero_bits(fmt, sign), flags => "00000");
+    end if;
+    return fp_round(fmt, sign, a.mant * b.mant,
+                    a.exp + b.exp, false, rm, ftz);
+  end function;
+
+  function fp_div(fmt : integer; a : fp_val_t; b : fp_val_t;
+                  rm : integer; ftz : boolean) return fp_res_t is
+    variable sign : std_logic := a.sign xor b.sign;
+    variable num  : unsigned(255 downto 0);
+    variable quot : unsigned(255 downto 0);
+    variable remv : unsigned(255 downto 0);
+  begin
+    if a.kind = 3 or b.kind = 3 then
+      if (a.kind = 3 and not a.quiet) or (b.kind = 3 and not b.quiet) then
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      else
+        return (bits => fp_nan_bits(fmt), flags => "00000");
+      end if;
+    end if;
+    if (a.kind = 2 and b.kind = 2) or (a.kind = 0 and b.kind = 0) then
+      return (bits => fp_nan_bits(fmt), flags => "10000");
+    end if;
+    if a.kind = 2 then
+      return (bits => fp_inf_bits(fmt, sign), flags => "00000");
+    end if;
+    if b.kind = 2 or a.kind = 0 then
+      return (bits => fp_zero_bits(fmt, sign), flags => "00000");
+    end if;
+    if b.kind = 0 then
+      return (bits => fp_inf_bits(fmt, sign), flags => "01000");  -- DZ
+    end if;
+    num  := shift_left(resize(a.mant, 256), 160);
+    quot := num / resize(b.mant, 256);
+    remv := num rem resize(b.mant, 256);
+    return fp_round(fmt, sign, quot, a.exp - b.exp - 160,
+                    remv /= 0, rm, ftz);
+  end function;
+
+  function fp_sqrt(fmt : integer; a : fp_val_t;
+                   rm : integer; ftz : boolean) return fp_res_t is
+    variable mant : u64 := a.mant;
+    variable exp  : integer := a.exp;
+    variable rad  : unsigned(383 downto 0);
+    variable root : unsigned(383 downto 0) := (others => '0');
+    variable remv : unsigned(383 downto 0);
+    variable bitv : unsigned(383 downto 0);
+  begin
+    if a.kind = 3 then
+      if a.quiet then
+        return (bits => fp_nan_bits(fmt), flags => "00000");
+      else
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      end if;
+    end if;
+    if a.kind = 0 then
+      return (bits => fp_zero_bits(fmt, a.sign), flags => "00000");
+    end if;
+    if a.sign = '1' then
+      return (bits => fp_nan_bits(fmt), flags => "10000");
+    end if;
+    if a.kind = 2 then
+      return (bits => fp_inf_bits(fmt, '0'), flags => "00000");
+    end if;
+    if exp mod 2 /= 0 then
+      mant := shift_left(mant, 1);
+      exp := exp - 1;
+    end if;
+    rad  := shift_left(resize(mant, 384), 320);
+    remv := rad;
+    bitv := shift_left(to_unsigned(1, 384), 372);
+    while bitv /= 0 loop
+      if remv >= root + bitv then
+        remv := remv - (root + bitv);
+        root := shift_right(root, 1) + bitv;
+      else
+        root := shift_right(root, 1);
+      end if;
+      bitv := shift_right(bitv, 2);
+    end loop;
+    return fp_round(fmt, '0', root, exp / 2 - 160,
+                    remv /= 0, rm, ftz);
+  end function;
+
+  function fp_fma(fmt : integer; a : fp_val_t; b : fp_val_t;
+                  c : fp_val_t; variant : integer;
+                  rm : integer; ftz : boolean) return fp_res_t is
+    variable prod_sign : std_logic;
+    variable c_sign    : std_logic;
+    variable any_snan  : boolean;
+    variable prod_inv  : boolean;
+    variable prod_inf  : boolean;
+    variable prod_mant : unsigned(127 downto 0);
+    variable prod_exp  : integer;
+    variable exp       : integer;
+    variable mp        : unsigned(4095 downto 0);
+    variable mc        : unsigned(4095 downto 0);
+    variable total     : signed(4096 downto 0);
+    variable mag       : unsigned(4095 downto 0);
+    variable sign      : std_logic;
+  begin
+    prod_sign := a.sign xor b.sign;
+    if variant >= 2 then prod_sign := not prod_sign; end if;
+    c_sign := c.sign;
+    if variant mod 2 = 1 then c_sign := not c_sign; end if;
+    any_snan := (a.kind = 3 and not a.quiet)
+                or (b.kind = 3 and not b.quiet)
+                or (c.kind = 3 and not c.quiet);
+    prod_inv := (a.kind = 2 and b.kind = 0)
+                or (b.kind = 2 and a.kind = 0);
+    if a.kind = 3 or b.kind = 3 or c.kind = 3 or prod_inv then
+      if any_snan or prod_inv then
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      else
+        return (bits => fp_nan_bits(fmt), flags => "00000");
+      end if;
+    end if;
+    prod_inf := a.kind = 2 or b.kind = 2;
+    if prod_inf or c.kind = 2 then
+      if prod_inf and c.kind = 2 and prod_sign /= c_sign then
+        return (bits => fp_nan_bits(fmt), flags => "10000");
+      elsif prod_inf then
+        return (bits => fp_inf_bits(fmt, prod_sign), flags => "00000");
+      else
+        return (bits => fp_inf_bits(fmt, c_sign), flags => "00000");
+      end if;
+    end if;
+    prod_mant := a.mant * b.mant;
+    prod_exp  := a.exp + b.exp;
+    if prod_mant = 0 and c.kind = 0 then
+      sign := prod_sign and c_sign;
+      if rm = 2 and prod_sign /= c_sign then sign := '1'; end if;
+      return (bits => fp_zero_bits(fmt, sign), flags => "00000");
+    end if;
+    if prod_exp < c.exp then exp := prod_exp; else exp := c.exp; end if;
+    mp := shift_left(resize(prod_mant, 4096), prod_exp - exp);
+    mc := shift_left(resize(c.mant, 4096), c.exp - exp);
+    if prod_sign = '1' then
+      total := -signed(resize(mp, 4097));
+    else
+      total := signed(resize(mp, 4097));
+    end if;
+    if c_sign = '1' then
+      total := total - signed(resize(mc, 4097));
+    else
+      total := total + signed(resize(mc, 4097));
+    end if;
+    if total = 0 then
+      if rm = 2 then sign := '1'; else sign := '0'; end if;
+      return (bits => fp_zero_bits(fmt, sign), flags => "00000");
+    end if;
+    if total < 0 then
+      sign := '1';
+      mag := unsigned(resize(-total, 4096));
+    else
+      sign := '0';
+      mag := unsigned(resize(total, 4096));
+    end if;
+    return fp_round(fmt, sign, mag, exp, false, rm, ftz);
+  end function;
+
+  -- -1/0/1, or 2 if unordered (either NaN).  -0 = +0.
+  function fp_compare(a : fp_val_t; b : fp_val_t) return integer is
+    variable ka, kb : integer;
+    variable ea, eb : integer;
+    variable ma, mb : u64;
+    variable less   : boolean;
+  begin
+    if a.kind = 3 or b.kind = 3 then return 2; end if;
+    if a.kind = 0 and b.kind = 0 then return 0; end if;
+    if a.sign /= b.sign then
+      if a.sign = '1' then return -1; else return 1; end if;
+    end if;
+    ka := a.kind; kb := b.kind;        -- inf(2) > finite(1) > zero(0)
+    if ka /= kb then
+      less := ka < kb;
+    elsif ka = 0 then
+      return 0;
+    else
+      ea := a.exp; eb := b.exp;
+      ma := a.mant; mb := b.mant;
+      for i in 63 downto 0 loop
+        if ma(63) = '0' and ma /= 0 then
+          ma := shift_left(ma, 1); ea := ea - 1;
+        end if;
+        if mb(63) = '0' and mb /= 0 then
+          mb := shift_left(mb, 1); eb := eb - 1;
+        end if;
+      end loop;
+      if ea /= eb then
+        less := ea < eb;
+      elsif ma = mb then
+        return 0;
+      else
+        less := ma < mb;
+      end if;
+    end if;
+    if a.sign = '1' then less := not less; end if;
+    if less then return -1; else return 1; end if;
+  end function;
+
+  function fp_minmax(fmt : integer; a : fp_val_t; b : fp_val_t;
+                     want_max : boolean) return fp_res_t is
+    variable flags : unsigned(4 downto 0) := (others => '0');
+    variable cmp   : integer;
+  begin
+    if (a.kind = 3 and not a.quiet) or (b.kind = 3 and not b.quiet) then
+      flags := "10000";                -- NV
+    end if;
+    if a.kind = 3 and b.kind = 3 then
+      return (bits => fp_nan_bits(fmt), flags => flags);
+    end if;
+    if a.kind = 3 then
+      return (bits => b.raw, flags => flags);
+    end if;
+    if b.kind = 3 then
+      return (bits => a.raw, flags => flags);
+    end if;
+    cmp := fp_compare(a, b);
+    if cmp = 0 then
+      if a.kind = 0 and a.sign /= b.sign then
+        if want_max then
+          return (bits => fp_zero_bits(fmt, '0'), flags => flags);
+        else
+          return (bits => fp_zero_bits(fmt, '1'), flags => flags);
+        end if;
+      end if;
+      return (bits => a.raw, flags => flags);
+    end if;
+    if (cmp > 0) = want_max then
+      return (bits => a.raw, flags => flags);
+    else
+      return (bits => b.raw, flags => flags);
+    end if;
+  end function;
+
+  -- Saturating FP -> int.  Width-32 results sign-extend to 64
+  -- (both W and WU, RISC-V style).  NaN converts to the maximum.
+  function fp_to_int(fmt : integer; a0 : fp_val_t; width : integer;
+                     is_signed : boolean; rm : integer; ftz : boolean)
+    return fp_res_t is
+    variable a       : fp_val_t := fp_flush(a0, ftz);
+    variable hi      : u64;
+    variable lo      : u64;
+    variable mag     : unsigned(255 downto 0) := (others => '0');
+    variable guard   : boolean := false;
+    variable sticky_b : boolean := false;
+    variable inexact : boolean := false;
+    variable inc     : boolean := false;
+    variable shift   : integer;
+    variable limit   : unsigned(255 downto 0);
+    variable value   : signed(255 downto 0);
+  begin
+    if width = 32 then
+      if is_signed then
+        hi := x"000000007FFFFFFF"; lo := x"FFFFFFFF80000000";
+      else
+        hi := (others => '1');         -- WU max, sign-extended
+        lo := (others => '0');
+      end if;
+    else
+      if is_signed then
+        hi := x"7FFFFFFFFFFFFFFF"; lo := x"8000000000000000";
+      else
+        hi := (others => '1'); lo := (others => '0');
+      end if;
+    end if;
+    if a.kind = 3 then
+      return (bits => hi, flags => "10000");
+    end if;
+    if a.kind = 2 then
+      if a.sign = '0' then
+        return (bits => hi, flags => "10000");
+      else
+        return (bits => lo, flags => "10000");
+      end if;
+    end if;
+    if a.kind = 0 then
+      return (bits => (others => '0'), flags => "00000");
+    end if;
+    if a.exp > 128 then                -- magnitude far beyond range
+      if a.sign = '0' then
+        return (bits => hi, flags => "10000");
+      else
+        return (bits => lo, flags => "10000");
+      end if;
+    end if;
+    if a.exp >= 0 then
+      mag := shift_left(resize(a.mant, 256), a.exp);
+    else
+      shift := -a.exp;
+      mag := shift_right(resize(a.mant, 256), shift);
+      if shift - 1 < 64 then
+        guard := a.mant(shift - 1) = '1';
+      end if;
+      for i in 0 to 63 loop
+        if i < shift - 1 and a.mant(i) = '1' then
+          sticky_b := true;
+        end if;
+      end loop;
+      inexact := guard or sticky_b;
+    end if;
+    case rm is
+      when 0 => inc := guard and (sticky_b or mag(0) = '1');
+      when 4 => inc := guard;
+      when 1 => inc := false;
+      when 3 => inc := a.sign = '0' and inexact;
+      when others => inc := a.sign = '1' and inexact;
+    end case;
+    if inc then mag := mag + 1; end if;
+    -- Range check on magnitude.
+    if a.sign = '0' then
+      if is_signed then
+        limit := shift_left(to_unsigned(1, 256), width - 1) - 1;
+      else
+        limit := shift_left(to_unsigned(1, 256), width) - 1;
+      end if;
+      if mag > limit then
+        return (bits => hi, flags => "10000");
+      end if;
+    else
+      if is_signed then
+        limit := shift_left(to_unsigned(1, 256), width - 1);
+        if mag > limit then
+          return (bits => lo, flags => "10000");
+        end if;
+      elsif mag /= 0 then
+        return (bits => lo, flags => "10000");
+      end if;
+    end if;
+    if a.sign = '1' then
+      value := -signed(mag);
+    else
+      value := signed(mag);
+    end if;
+    if width = 32 then
+      -- Sign-extend the 32-bit result (W and WU alike).
+      if inexact then
+        return (bits => sext32(unsigned(resize(value, 32))),
+                flags => "00001");
+      else
+        return (bits => sext32(unsigned(resize(value, 32))),
+                flags => "00000");
+      end if;
+    elsif inexact then
+      return (bits => unsigned(resize(value, 64)), flags => "00001");
+    else
+      return (bits => unsigned(resize(value, 64)), flags => "00000");
+    end if;
+  end function;
+
+  function fp_convert(dst_fmt : integer; src_fmt : integer;
+                      a0 : fp_val_t; rm : integer; ftz : boolean)
+    return fp_res_t is
+    variable a : fp_val_t := fp_flush(a0, ftz);
+  begin
+    if a.kind = 3 then
+      if a.quiet then
+        return (bits => fp_nan_bits(dst_fmt), flags => "00000");
+      else
+        return (bits => fp_nan_bits(dst_fmt), flags => "10000");
+      end if;
+    end if;
+    if a.kind = 2 then
+      return (bits => fp_inf_bits(dst_fmt, a.sign), flags => "00000");
+    end if;
+    if a.kind = 0 then
+      return (bits => fp_zero_bits(dst_fmt, a.sign), flags => "00000");
+    end if;
+    return fp_round(dst_fmt, a.sign, a.mant, a.exp, false, rm, ftz);
+  end function;
+
+  function fp_class(a : fp_val_t) return u64 is
+    variable bit_idx : integer;
+  begin
+    if a.kind = 3 then
+      if a.quiet then bit_idx := 9; else bit_idx := 8; end if;
+    elsif a.kind = 2 then
+      if a.sign = '1' then bit_idx := 0; else bit_idx := 7; end if;
+    elsif a.kind = 0 then
+      if a.sign = '1' then bit_idx := 3; else bit_idx := 4; end if;
+    elsif a.subnormal then
+      if a.sign = '1' then bit_idx := 2; else bit_idx := 5; end if;
+    else
+      if a.sign = '1' then bit_idx := 1; else bit_idx := 6; end if;
+    end if;
+    return shift_left(to_unsigned(1, 64), bit_idx);
+  end function;
+
+  function is_fp_op(op : integer) return boolean is
+  begin return op >= 16#30# and op <= 16#36#; end function;
+
+
+  -- Tentative destination decode for rename: 0 = none, 1 = GPR,
+  -- 2 = FP (v) register.  An instruction that later traps may still
+  -- have been renamed; its younger dependents are flushed at the
+  -- trap commit, so this is safe.  Invalid FP encodings decode to
+  -- no destination (they trap at execute; nothing younger commits).
+  function dest_kind(instr : std_logic_vector(31 downto 0))
+    return integer is
+    variable op    : integer := op_of(instr);
+    variable funct : integer := to_integer(unsigned(instr(9 downto 0)));
+    variable mvop  : integer;
+  begin
+    if instr = x"00000000" then
+      return 0;
+    elsif op = 16#00# then
+      if funct <= 40
+         and not (is_unary(funct) and instr(14 downto 10) /= "00000") then
+        return 1;
+      else
+        return 0;
+      end if;
+    elsif (op >= 16#01# and op <= 16#06#) or op = 16#0D#
+          or op = 16#0A# or op = 16#0B# or op = 16#0C# then
+      return 1;
+    elsif (op >= 16#07# and op <= 16#09#)
+          or (op >= 16#0E# and op <= 16#10#) then
+      if instr(14 downto 6) = "000000000" then
+        return 1;
+      else
+        return 0;
+      end if;
+    elsif op = 16#11# then
+      if to_integer(unsigned(instr(4 downto 0))) <= 2 then
+        return 1;
+      else
+        return 0;
+      end if;
+    elsif op = 16#30# or op = 16#31# then
+      return 2;                                      -- FLW/FLD
+    elsif is_load_op(op) or op = 16#2E# or op = 16#2F# then
+      return 1;
+    elsif op = 16#34# then                           -- FP_R
+      if to_integer(unsigned(instr(9 downto 7))) > 1
+         or (funct mod 16) > 12
+         or ((funct mod 16) = 4
+             and instr(14 downto 10) /= "00000") then
+        return 0;
+      elsif (funct mod 16) >= 7 and (funct mod 16) <= 9 then
+        return 1;                                    -- FEQ/FLT/FLE
+      else
+        return 2;
+      end if;
+    elsif op = 16#35# then                           -- FP_R3 (FMA)
+      if instr(1 downto 0) = "00" then
+        return 2;
+      else
+        return 0;
+      end if;
+    elsif op = 16#36# then                           -- FP_MV
+      mvop := funct mod 128;
+      if instr(14 downto 10) /= "00000" or mvop > 23 then
+        return 0;
+      elsif (mvop >= 2 and mvop <= 9) or mvop = 18 or mvop = 20
+            or mvop = 22 or mvop = 23 then
+        return 1;            -- FCVT to int, FMV.X.*, FCLASS
+      else
+        return 2;
+      end if;
+    elsif op >= 16#41# and op <= 16#46# then
+      return 1;                                      -- CSR ops
+    else
+      return 0;
+    end if;
+  end function;
+
+  function writes_rd(instr : std_logic_vector(31 downto 0))
+    return boolean is
+  begin
+    return dest_kind(instr) = 1;
+  end function;
+
   -- Simple-ALU lane (issue lane B) eligibility: same set as the
-  -- Stage 2 slot-1 lane.
+  -- Stage 2 slot-1 lane.  FP always issues on lane A.
   function is_simple_alu(instr : std_logic_vector(31 downto 0))
     return boolean is
     variable op : integer := op_of(instr);
@@ -376,33 +1144,76 @@ architecture rtl of f64_core is
     return op = 16#00# or (op >= 16#01# and op <= 16#11#);
   end function;
 
-  -- Source needs: bit0 rs1, bit1 rs2/store-data(rd slot), bit2 rs3.
-  function src_mask(instr : std_logic_vector(31 downto 0))
-    return std_logic_vector is
+  -- Source register kind for source slot 1/2/3: 0 = none, 1 = GPR,
+  -- 2 = FP register.  Slot 2 is rs2, or the rd slot for store data
+  -- (integer stores read a GPR there, FSW/FSD an FP register).
+  function src_kind(instr : std_logic_vector(31 downto 0);
+                    slot : integer) return integer is
     variable op    : integer := op_of(instr);
     variable funct : integer := to_integer(unsigned(instr(9 downto 0)));
+    variable mvop  : integer;
   begin
     if instr = x"00000000" then
-      return "000";
+      return 0;
     elsif op = 16#00# then
-      if is_unary(funct) then return "001"; else return "011"; end if;
+      if slot = 1 then
+        return 1;
+      elsif slot = 2 and not is_unary(funct) then
+        return 1;
+      else
+        return 0;
+      end if;
     elsif op = 16#11# then
-      return "111";
+      return 1;                                      -- ALU_R3: 3 GPRs
+    elsif op = 16#34# then                           -- FP_R
+      if slot = 1 then
+        return 2;
+      elsif slot = 2 and (funct mod 16) /= 4 then
+        return 2;                                    -- FSQRT unary
+      else
+        return 0;
+      end if;
+    elsif op = 16#35# then
+      return 2;                                      -- FMA: 3 FP regs
+    elsif op = 16#36# then                           -- FP_MV
+      if slot /= 1 then
+        return 0;
+      end if;
+      mvop := funct mod 128;
+      if (mvop >= 10 and mvop <= 17) or mvop = 19 or mvop = 21 then
+        return 1;            -- FCVT from int, FMV.W.X/FMV.D.X
+      elsif mvop <= 23 then
+        return 2;
+      else
+        return 0;
+      end if;
+    elsif op = 16#32# or op = 16#33# then            -- FSW/FSD
+      if slot = 1 then
+        return 1;                                    -- base GPR
+      elsif slot = 2 then
+        return 2;                                    -- FP store data
+      else
+        return 0;
+      end if;
     elsif (op >= 16#01# and op <= 16#0D#)
           or (op >= 16#0E# and op <= 16#10#)
           or is_load_op(op) or op = 16#2F# then
-      -- imm ALU / shifts / ADDIW / LUI / AUIPC / LI20 / loads / JALR.
-      -- LUI/AUIPC/LI20 do not read rs1 architecturally, but waiting on
-      -- the field is only a false dependence on an immediate field;
-      -- exclude them properly:
-      if op = 16#0A# or op = 16#0B# or op = 16#0C# then
-        return "000";
+      -- imm ALU / shifts / ADDIW / loads (incl FLW/FLD) / JALR.
+      -- LUI/AUIPC/LI20 do not read rs1 architecturally.
+      if slot = 1 and op /= 16#0A# and op /= 16#0B#
+         and op /= 16#0C# then
+        return 1;
+      else
+        return 0;
       end if;
-      return "001";
     elsif is_store_op(op) or is_branch_op(op) then
-      return "011";
+      if slot <= 2 then
+        return 1;
+      else
+        return 0;
+      end if;
     else
-      return "000";   -- JAL, PREFETCH, serialising, illegal
+      return 0;   -- JAL, PREFETCH, serialising, illegal
     end if;
   end function;
 
@@ -444,7 +1255,10 @@ begin
       instr        : std_logic_vector(31 downto 0);
       ffault       : boolean;
       rd           : natural range 0 to 31;
-      write_rd     : boolean;
+      write_rd     : boolean;   -- GPR destination
+      write_fp     : boolean;   -- FP (v) destination, rd = vd
+      is_fp        : boolean;   -- FP instruction (flags/FS at commit)
+      fp_flags     : unsigned(4 downto 0);
       done         : boolean;
       result_ready : boolean;
       result       : u64;
@@ -469,7 +1283,9 @@ begin
     constant ROB_EMPTY : rob_entry_t :=
       (valid => false, seq => 0, pc => (others => '0'),
        instr => (others => '0'), ffault => false, rd => 0,
-       write_rd => false, done => false, result_ready => false,
+       write_rd => false, write_fp => false, is_fp => false,
+       fp_flags => (others => '0'),
+       done => false, result_ready => false,
        result => (others => '0'), trap => false,
        cause => (others => '0'), tval => (others => '0'),
        serial => false, is_load => false, is_store => false, lsq => -1,
@@ -540,6 +1356,7 @@ begin
 
     -- architectural state
     variable regs_v     : regfile_t := (others => (others => '0'));
+    variable vregs_v    : vregfile_t := (others => (others => '0'));
     variable mode_s_v   : boolean := true;
     variable fcsr_v     : u64 := (others => '0');
     variable sstatus_v  : u64 := (others => '0');
@@ -577,6 +1394,10 @@ begin
     type rat_tag_t is array (0 to 31) of natural range 0 to ROB_N - 1;
     variable rat_valid_v   : rat_valid_t := (others => false);
     variable rat_tag_v     : rat_tag_t := (others => 0);
+    -- Second rename table for the FP/v register file (Stage 4a):
+    -- same ROB-as-rename scheme, tags share the ROB namespace.
+    variable frat_valid_v  : rat_valid_t := (others => false);
+    variable frat_tag_v    : rat_tag_t := (others => 0);
     variable seq_next_v    : natural := 0;
     variable serial_in_rob_v : boolean := false;
 
@@ -642,12 +1463,17 @@ begin
       variable idx : natural;
     begin
       rat_valid_v := (others => false);
+      frat_valid_v := (others => false);
       for i in 0 to ROB_N - 1 loop
         if i < rob_count_v then
           idx := (rob_head_v + i) mod ROB_N;
           if rob_v(idx).write_rd and rob_v(idx).rd /= 0 then
             rat_valid_v(rob_v(idx).rd) := true;
             rat_tag_v(rob_v(idx).rd) := idx;
+          end if;
+          if rob_v(idx).write_fp then
+            frat_valid_v(rob_v(idx).rd) := true;
+            frat_tag_v(rob_v(idx).rd) := idx;
           end if;
         end if;
       end loop;
@@ -663,6 +1489,7 @@ begin
       for i in 0 to LSQ_N - 1 loop lsq_v(i).valid := false; end loop;
       fq_count_v := 0;
       rat_valid_v := (others => false);
+      frat_valid_v := (others => false);
       serial_in_rob_v := false;
       fetch_stop_v := false;
       i_missed_v := false;
@@ -806,15 +1633,29 @@ begin
       flush_all;
     end procedure;
 
-    -- Pop the ROB head after a commit: architectural register write,
-    -- RAT release, LSQ release, instret and the trace line.
+    -- Pop the ROB head after a commit: architectural register write
+    -- (GPR or FP; scalar FP writes zero the upper 64 bits), RAT
+    -- release, LSQ release, instret and the trace line (rd = 32+vd
+    -- for an FP write).  FP exception flags OR into fcsr and
+    -- sstatus.FS goes Dirty here, at commit, so wrong-path and
+    -- younger-than-trap FP work never touches architectural FP
+    -- state -- precise FP traps/interrupts for free.
     procedure commit_pop is
       variable e : rob_entry_t := rob_v(rob_head_v);
     begin
       if e.write_rd and e.rd /= 0 then
         regs_v(e.rd) := e.result;
       end if;
-      if e.write_rd then
+      if e.write_fp then
+        vregs_v(e.rd) := resize(e.result, 128);
+      end if;
+      if e.is_fp then
+        fcsr_v(4 downto 0) := fcsr_v(4 downto 0) or e.fp_flags;
+        sstatus_v(6 downto 5) := "11";           -- FS = Dirty
+      end if;
+      if e.write_fp then
+        trace_commit(e.pc, 32 + e.rd, e.result);
+      elsif e.write_rd then
         if e.rd /= 0 then
           trace_commit(e.pc, e.rd, e.result);
         else
@@ -826,6 +1667,10 @@ begin
       if e.write_rd and e.rd /= 0 and rat_valid_v(e.rd)
          and rat_tag_v(e.rd) = rob_head_v then
         rat_valid_v(e.rd) := false;
+      end if;
+      if e.write_fp and frat_valid_v(e.rd)
+         and frat_tag_v(e.rd) = rob_head_v then
+        frat_valid_v(e.rd) := false;
       end if;
       if e.lsq >= 0 then
         lsq_v(e.lsq).valid := false;
@@ -1005,7 +1850,8 @@ begin
           when 16#C01# => csr_old := time_v; csr_ro := true; csr_sup := false;
           when 16#C02# => csr_old := instret_v; csr_ro := true; csr_sup := false;
           when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
-          when 16#F15# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
+          when 16#F15# => csr_old := to_unsigned(1, 64); csr_ro := true; csr_sup := false;
+            -- sarch: bit0 FP present (Stage 4a), VLEN 0
           when others => csr_known := false;
         end case;
         if op >= 16#44# then
@@ -1018,6 +1864,8 @@ begin
                            and e.instr(19 downto 15) = "00000");
         if not csr_known then
           do_illegal;
+        elsif csr_num = 16#003# and sstatus_v(6 downto 5) = "00" then
+          do_illegal;      -- fcsr access with FS = 0 (DECISIONS #14)
         elsif csr_sup and not mode_s_v then
           do_illegal;
         elsif csr_writes and csr_ro then
@@ -1030,6 +1878,9 @@ begin
               when others          => csr_new := csr_old and not csr_src;
             end case;
             apply_csr_write(csr_num, csr_new);
+            if csr_num = 16#003# then
+              sstatus_v(6 downto 5) := "11";     -- FS = Dirty
+            end if;
           end if;
           rob_v(rob_head_v).result := csr_old;
           rob_v(rob_head_v).result_ready := true;
@@ -1101,6 +1952,9 @@ begin
       variable line_v : line_t;
       variable chunk, raw : u64;
       variable keep_iq : boolean := false;
+      variable fmt_v, rm_v, cmp_v : integer;
+      variable fa_v, fb_v, fc_v : fp_val_t;
+      variable fres_v : fp_res_t;
       procedure set_result(v : u64) is
       begin
         rob_v(ri).result := v;
@@ -1209,7 +2063,10 @@ begin
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
-        if (size = 2 and addr(0) = '1')
+        if (op = 16#30# or op = 16#31#)
+           and sstatus_v(6 downto 5) = "00" then
+          set_illegal;                 -- FLW/FLD with FS = 0
+        elsif (size = 2 and addr(0) = '1')
            or (size = 4 and addr(1 downto 0) /= "00")
            or (size = 8 and addr(2 downto 0) /= "000") then
           set_trap(to_unsigned(4, 64), addr);
@@ -1286,7 +2143,9 @@ begin
                   set_result(resize(raw(15 downto 0), 64));
                 end if;
               when 4 =>
-                if load_sign_of(op) then
+                if op = 16#30# then    -- FLW: NaN-box
+                  set_result(fp_box(0, raw));
+                elsif load_sign_of(op) then
                   set_result(sext32(raw(31 downto 0)));
                 else
                   set_result(resize(raw(31 downto 0), 64));
@@ -1306,7 +2165,10 @@ begin
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
-        if (size = 2 and addr(0) = '1')
+        if (op = 16#32# or op = 16#33#)
+           and sstatus_v(6 downto 5) = "00" then
+          set_illegal;                 -- FSW/FSD with FS = 0
+        elsif (size = 2 and addr(0) = '1')
            or (size = 4 and addr(1 downto 0) /= "00")
            or (size = 8 and addr(2 downto 0) /= "000") then
           set_trap(to_unsigned(6, 64), addr);
@@ -1354,8 +2216,193 @@ begin
         set_result(e.pc + 4);
         next_pc := opa + imm15u;              -- no bit-clearing
         resolve_control(next_pc, true, next_pc);
+      elsif op = 16#34# or op = 16#35# or op = 16#36# then
+        -- Scalar FP arithmetic / FMA / convert-move (Stage 4a).
+        -- FS gate first, then encoding, then rounding-mode
+        -- validity -- the golden model's trap order.  Flags ride
+        -- the ROB entry and OR into fcsr only at commit.
+        if sstatus_v(6 downto 5) = "00" then
+          set_illegal;
+        elsif op = 16#34# then                               -- FP_R
+          fmt_v := to_integer(unsigned(instr(9 downto 7)));
+          rm_v := to_integer(unsigned(instr(6 downto 4)));
+          if rm_v = 7 then
+            rm_v := to_integer(fcsr_v(7 downto 5));
+          end if;
+          if fmt_v > 1 or (funct mod 16) > 12
+             or ((funct mod 16) = 4
+                 and instr(14 downto 10) /= "00000")
+             or rm_v > 4 then
+            set_illegal;
+          else
+            fa_v := fp_parse(fmt_v, opa);
+            fb_v := fp_parse(fmt_v, opb);
+            if (funct mod 16) <= 4 then
+              fa_v := fp_flush(fa_v, fcsr_v(8) = '1');
+              fb_v := fp_flush(fb_v, fcsr_v(8) = '1');
+            end if;
+            case funct mod 16 is
+              when 0 =>
+                fres_v := fp_addsub(fmt_v, fa_v, fb_v, rm_v,
+                                    fcsr_v(8) = '1');
+              when 1 =>
+                fb_v.sign := not fb_v.sign;
+                fres_v := fp_addsub(fmt_v, fa_v, fb_v, rm_v,
+                                    fcsr_v(8) = '1');
+              when 2 =>
+                fres_v := fp_mul(fmt_v, fa_v, fb_v, rm_v,
+                                 fcsr_v(8) = '1');
+              when 3 =>
+                fres_v := fp_div(fmt_v, fa_v, fb_v, rm_v,
+                                 fcsr_v(8) = '1');
+              when 4 =>
+                fres_v := fp_sqrt(fmt_v, fa_v, rm_v,
+                                  fcsr_v(8) = '1');
+              when 5 =>
+                fres_v := fp_minmax(fmt_v, fa_v, fb_v, false);
+              when 6 =>
+                fres_v := fp_minmax(fmt_v, fa_v, fb_v, true);
+              when 7 | 8 | 9 =>
+                cmp_v := fp_compare(fa_v, fb_v);
+                fres_v.flags := (others => '0');
+                fres_v.bits := (others => '0');
+                if cmp_v = 2 then
+                  if (funct mod 16) /= 7
+                     or (fa_v.kind = 3 and not fa_v.quiet)
+                     or (fb_v.kind = 3 and not fb_v.quiet) then
+                    fres_v.flags := "10000";           -- NV
+                  end if;
+                elsif ((funct mod 16) = 7 and cmp_v = 0)
+                      or ((funct mod 16) = 8 and cmp_v < 0)
+                      or ((funct mod 16) = 9 and cmp_v <= 0) then
+                  fres_v.bits := to_unsigned(1, 64);
+                end if;
+              when others =>           -- FSGNJ / FSGNJN / FSGNJX
+                fres_v.flags := (others => '0');
+                if fmt_v = 0 then
+                  fres_v.bits := fp_box(0, opa);
+                  if (funct mod 16) = 10 then
+                    fres_v.bits(31) := opb(31);
+                  elsif (funct mod 16) = 11 then
+                    fres_v.bits(31) := not opb(31);
+                  else
+                    fres_v.bits(31) := opa(31) xor opb(31);
+                  end if;
+                else
+                  fres_v.bits := opa;
+                  if (funct mod 16) = 10 then
+                    fres_v.bits(63) := opb(63);
+                  elsif (funct mod 16) = 11 then
+                    fres_v.bits(63) := not opb(63);
+                  else
+                    fres_v.bits(63) := opa(63) xor opb(63);
+                  end if;
+                end if;
+            end case;
+            rob_v(ri).fp_flags := fres_v.flags;
+            set_result(fres_v.bits);
+          end if;
+        elsif op = 16#35# then                               -- FP_R3
+          fmt_v := to_integer(unsigned(instr(4 downto 4)));
+          rm_v := to_integer(fcsr_v(7 downto 5));
+          if instr(1 downto 0) /= "00" or rm_v > 4 then
+            set_illegal;
+          else
+            fa_v := fp_flush(fp_parse(fmt_v, opa), fcsr_v(8) = '1');
+            fb_v := fp_flush(fp_parse(fmt_v, opb), fcsr_v(8) = '1');
+            fc_v := fp_flush(fp_parse(fmt_v, q.val3), fcsr_v(8) = '1');
+            fres_v := fp_fma(fmt_v, fa_v, fb_v, fc_v,
+                             to_integer(unsigned(instr(3 downto 2))),
+                             rm_v, fcsr_v(8) = '1');
+            rob_v(ri).fp_flags := fres_v.flags;
+            set_result(fres_v.bits);
+          end if;
+        else                                                 -- FP_MV
+          rm_v := to_integer(unsigned(instr(9 downto 7)));
+          if rm_v = 7 then
+            rm_v := to_integer(fcsr_v(7 downto 5));
+          end if;
+          if instr(14 downto 10) /= "00000"
+             or (funct mod 128) > 23 or rm_v > 4 then
+            set_illegal;
+          else
+            fres_v.flags := (others => '0');
+            case funct mod 128 is
+              when 0 =>                -- FCVT.S.D
+                fres_v := fp_convert(0, 1, fp_parse(1, opa), rm_v,
+                                     fcsr_v(8) = '1');
+              when 1 =>                -- FCVT.D.S
+                fres_v := fp_convert(1, 0, fp_parse(0, opa), rm_v,
+                                     fcsr_v(8) = '1');
+              when 2 | 3 | 4 | 5 =>    -- FCVT.{W,WU,L,LU}.S
+                fres_v := fp_to_int(0, fp_parse(0, opa),
+                                    32 + 32 * ((funct mod 128 - 2) / 2),
+                                    (funct mod 128) mod 2 = 0, rm_v,
+                                    fcsr_v(8) = '1');
+              when 6 | 7 | 8 | 9 =>    -- FCVT.{W,WU,L,LU}.D
+                fres_v := fp_to_int(1, fp_parse(1, opa),
+                                    32 + 32 * ((funct mod 128 - 6) / 2),
+                                    (funct mod 128) mod 2 = 0, rm_v,
+                                    fcsr_v(8) = '1');
+              when 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 =>
+                -- FCVT.{S,D}.{W,WU,L,LU}: magnitude/sign from GPR.
+                if (funct mod 128) <= 13 then
+                  fmt_v := 0;
+                else
+                  fmt_v := 1;
+                end if;
+                case (funct mod 128) mod 4 is
+                  when 2 =>            -- W: i32
+                    if opa(31) = '1' then
+                      fres_v := fp_round(fmt_v, '1',
+                                         resize(0 - opa(31 downto 0), 64),
+                                         0, false, rm_v,
+                                         fcsr_v(8) = '1');
+                    else
+                      fres_v := fp_round(fmt_v, '0',
+                                         resize(opa(31 downto 0), 64),
+                                         0, false, rm_v,
+                                         fcsr_v(8) = '1');
+                    end if;
+                  when 3 =>            -- WU: u32
+                    fres_v := fp_round(fmt_v, '0',
+                                       resize(opa(31 downto 0), 64),
+                                       0, false, rm_v,
+                                       fcsr_v(8) = '1');
+                  when 0 =>            -- L: i64
+                    if opa(63) = '1' then
+                      fres_v := fp_round(fmt_v, '1', 0 - opa,
+                                         0, false, rm_v,
+                                         fcsr_v(8) = '1');
+                    else
+                      fres_v := fp_round(fmt_v, '0', opa,
+                                         0, false, rm_v,
+                                         fcsr_v(8) = '1');
+                    end if;
+                  when others =>       -- LU: u64
+                    fres_v := fp_round(fmt_v, '0', opa,
+                                       0, false, rm_v,
+                                       fcsr_v(8) = '1');
+                end case;
+              when 18 =>               -- FMV.X.W (sign-extend)
+                fres_v.bits := sext32(opa(31 downto 0));
+              when 19 =>               -- FMV.W.X (NaN-box)
+                fres_v.bits := fp_box(0, opa);
+              when 20 =>               -- FMV.X.D
+                fres_v.bits := opa;
+              when 21 =>               -- FMV.D.X
+                fres_v.bits := opa;
+              when 22 =>               -- FCLASS.S
+                fres_v.bits := fp_class(fp_parse(0, opa));
+              when others =>           -- FCLASS.D
+                fres_v.bits := fp_class(fp_parse(1, opa));
+            end case;
+            rob_v(ri).fp_flags := fres_v.flags;
+            set_result(fres_v.bits);
+          end if;
+        end if;
       else
-        -- FP/SIMD/atomics/crypto/reserved: illegal until Stage 4.
+        -- SIMD/atomics/crypto/reserved: illegal until later stages.
         set_illegal;
       end if;
       if not keep_iq then
@@ -1384,7 +2431,7 @@ begin
     variable fq_e_v : fq_entry_t;
     variable op_v : integer;
     variable iq_free_v, lsq_free_v : integer;
-    variable mask_v : std_logic_vector(2 downto 0);
+    variable kind_v : integer;
     variable src_reg_v : natural range 0 to 31;
     variable pred_next_v : u64;
     variable pred_taken_v : boolean;
@@ -1398,6 +2445,7 @@ begin
     if rising_edge(clk) then
       if rst = '1' then
         regs_v := (others => (others => '0'));
+        vregs_v := (others => (others => '0'));
         mode_s_v := true;
         fcsr_v := (others => '0'); sstatus_v := (others => '0');
         sie_v := (others => '0'); stvec_v := (others => '0');
@@ -1417,6 +2465,7 @@ begin
         for i in 0 to IQ_N - 1 loop iq_v(i) := IQ_EMPTY; end loop;
         for i in 0 to LSQ_N - 1 loop lsq_v(i) := LSQ_EMPTY; end loop;
         rat_valid_v := (others => false);
+        frat_valid_v := (others => false);
         seq_next_v := 0;
         serial_in_rob_v := false;
         ic_valid_v := (others => (others => false));
@@ -1537,7 +2586,9 @@ begin
                     resize(raw_v(15 downto 0), 64);
                 end if;
               when 4 =>
-                if e_v.sign then
+                if op_of(e_v.instr) = 16#30# then   -- FLW: NaN-box
+                  rob_v(rob_head_v).result := fp_box(0, raw_v);
+                elsif e_v.sign then
                   rob_v(rob_head_v).result := sext32(raw_v(31 downto 0));
                 else
                   rob_v(rob_head_v).result :=
@@ -1803,6 +2854,8 @@ begin
             e_v.src_val := raw_v;
           else
             e_v.write_rd := writes_rd(fq_e_v.instr);
+            e_v.write_fp := dest_kind(fq_e_v.instr) = 2;
+            e_v.is_fp := is_fp_op(op_v);
             e_v.is_load := is_load_op(op_v);
             e_v.is_store := is_store_op(op_v);
             if op_v = 16#1F# then
@@ -1823,9 +2876,9 @@ begin
               iq_v(iq_free_v).valid := true;
               iq_v(iq_free_v).rob_idx := rob_tail_v;
               iq_v(iq_free_v).seq := e_v.seq;
-              mask_v := src_mask(fq_e_v.instr);
               for src in 1 to 3 loop
-                if mask_v(src - 1) = '1' then
+                kind_v := src_kind(fq_e_v.instr, src);
+                if kind_v /= 0 then
                   if src = 1 then
                     src_reg_v :=
                       to_integer(unsigned(fq_e_v.instr(19 downto 15)));
@@ -1841,9 +2894,12 @@ begin
                     src_reg_v :=
                       to_integer(unsigned(fq_e_v.instr(9 downto 5)));
                   end if;
-                  if src_reg_v = 0 then
+                  -- Capture from the architectural file, a completed
+                  -- ROB entry, or wait on its tag.  GPR r0 is zero;
+                  -- FP v0 is an ordinary register.
+                  if kind_v = 1 and src_reg_v = 0 then
                     null;           -- rdy, value 0 (IQ_EMPTY)
-                  elsif rat_valid_v(src_reg_v) then
+                  elsif kind_v = 1 and rat_valid_v(src_reg_v) then
                     if rob_v(rat_tag_v(src_reg_v)).result_ready then
                       case src is
                         when 1 => iq_v(iq_free_v).val1 :=
@@ -1866,12 +2922,44 @@ begin
                           iq_v(iq_free_v).tag3 := rat_tag_v(src_reg_v);
                       end case;
                     end if;
-                  else
+                  elsif kind_v = 2 and frat_valid_v(src_reg_v) then
+                    if rob_v(frat_tag_v(src_reg_v)).result_ready then
+                      case src is
+                        when 1 => iq_v(iq_free_v).val1 :=
+                          rob_v(frat_tag_v(src_reg_v)).result;
+                        when 2 => iq_v(iq_free_v).val2 :=
+                          rob_v(frat_tag_v(src_reg_v)).result;
+                        when others => iq_v(iq_free_v).val3 :=
+                          rob_v(frat_tag_v(src_reg_v)).result;
+                      end case;
+                    else
+                      case src is
+                        when 1 =>
+                          iq_v(iq_free_v).rdy1 := false;
+                          iq_v(iq_free_v).tag1 := frat_tag_v(src_reg_v);
+                        when 2 =>
+                          iq_v(iq_free_v).rdy2 := false;
+                          iq_v(iq_free_v).tag2 := frat_tag_v(src_reg_v);
+                        when others =>
+                          iq_v(iq_free_v).rdy3 := false;
+                          iq_v(iq_free_v).tag3 := frat_tag_v(src_reg_v);
+                      end case;
+                    end if;
+                  elsif kind_v = 1 then
                     case src is
                       when 1 => iq_v(iq_free_v).val1 := regs_v(src_reg_v);
                       when 2 => iq_v(iq_free_v).val2 := regs_v(src_reg_v);
                       when others =>
                         iq_v(iq_free_v).val3 := regs_v(src_reg_v);
+                    end case;
+                  else
+                    case src is
+                      when 1 => iq_v(iq_free_v).val1 :=
+                        vregs_v(src_reg_v)(63 downto 0);
+                      when 2 => iq_v(iq_free_v).val2 :=
+                        vregs_v(src_reg_v)(63 downto 0);
+                      when others => iq_v(iq_free_v).val3 :=
+                        vregs_v(src_reg_v)(63 downto 0);
                     end case;
                   end if;
                 end if;
@@ -1882,6 +2970,10 @@ begin
           if e_v.write_rd and e_v.rd /= 0 then
             rat_valid_v(e_v.rd) := true;
             rat_tag_v(e_v.rd) := rob_tail_v;
+          end if;
+          if e_v.write_fp then
+            frat_valid_v(e_v.rd) := true;
+            frat_tag_v(e_v.rd) := rob_tail_v;
           end if;
           rob_tail_v := (rob_tail_v + 1) mod ROB_N;
           rob_count_v := rob_count_v + 1;

@@ -248,3 +248,84 @@ recorded because two of them are easy to second-guess later.
   the RTL. Stage 3 implements `SPP = 1` iff previous mode was U and
   updates those tests. No ISA change; the RTL now matches the spec
   that was already written.
+
+---
+
+## 14. Stage 4a scalar FP (18 Dec 2026) — encodings and semantics corners
+
+Implemented in golden model, assembler and RTL (see `rtl/README.md`):
+IEEE 754 binary32 + binary64 scalar FP in the low half of the
+128-bit `v` registers — FLW/FLD/FSW/FSD, FADD/FSUB/FMUL/FDIV/FSQRT/
+FMIN/FMAX/FEQ/FLT/FLE/FSGNJ/FSGNJN/FSGNJX, the FMADD family, FCVT
+(fp↔fp, fp↔i32/u32/i64/u64), FMV bit moves, FCLASS. SIMD/VDOT is
+Stage 4b and still traps illegal. The ISA (§7) specified the
+instruction list and the headline semantics; the corners below were
+open and are decided here, smallest sensible reversible options,
+**flagged for Jeff** — each is a one-line change in model+RTL if he
+wants it the other way, until a compiler backend freezes them.
+
+- **Encodings.** FP_R funct[3:0] operation order as listed in §7
+  (FADD=0 … FSGNJX=12; 13–15 illegal), format funct[9:7]
+  (0=f32, 1=f64, else illegal), rounding funct[6:4]. FP_R3:
+  funct[4]=format, funct[3:2]=variant (FMADD/FMSUB/FNMADD/FNMSUB),
+  funct[1:0] must be 0, always dynamic rounding. FP_MV (the ISA
+  left this entirely open): funct[9:7]=rounding mode, funct[6:0]=
+  operation (0 FCVT.S.D, 1 FCVT.D.S, 2–5 FCVT.{W,WU,L,LU}.S,
+  6–9 FCVT.{W,WU,L,LU}.D, 10–13 FCVT.S.{W,WU,L,LU},
+  14–17 FCVT.D.{W,WU,L,LU}, 18 FMV.X.W, 19 FMV.W.X, 20 FMV.X.D,
+  21 FMV.D.X, 22 FCLASS.S, 23 FCLASS.D), rs2 field must be 0.
+  FSQRT's rs2 field must be 0. Rounding modes 0 RNE, 1 RTZ, 2 RDN,
+  3 RUP, 4 RMM, 7 dynamic; 5/6 illegal, and a dynamic mode naming
+  5/6/7 in fcsr traps illegal at the FP instruction.
+- **fcsr flags** [4:0] = NV DZ OF UF NX in that bit order
+  (NV=bit4 … NX=bit0, RISC-V order); rounding [7:5], FTZ [8] as §7.
+- **NaN results are the canonical positive quiet NaN**
+  (0x7FF8000000000000 / 0x7FC00000) for every arithmetic operation
+  and conversion; payloads are not propagated. FSGNJ/FMV/FLW/FLD/
+  FSW/FSD preserve bits; FMIN/FMAX return the non-NaN operand
+  (both NaN → canonical). sNaN input sets NV everywhere;
+  FEQ is quiet (NV only for sNaN), FLT/FLE signal on any NaN.
+- **NaN-boxing:** an f32 operand whose upper 32 bits are not all
+  ones reads as the canonical qNaN (arithmetic, compare, min/max,
+  class, conversions). Bit moves and FSW use the raw low 32 bits.
+  Scalar FP writes zero bits [127:64] of the v register.
+- **Underflow** is tininess-after-rounding (RISC-V choice): UF+NX
+  when the rounded result is subnormal or zero and inexact; an
+  exact subnormal sets no flags. Overflow sets OF+NX and delivers
+  infinity or the largest finite per rounding mode, IEEE-style.
+- **FTZ** (fcsr[8], default off) flushes subnormal *inputs* to
+  signed zero for arithmetic and conversions (not compare/min/max/
+  sign/class/moves/loads/stores) and subnormal *outputs* to signed
+  zero with UF+NX. A result that rounds up to the minimum normal
+  is kept.
+- **Conversions:** FP→int saturates (per §7) and sets NV on
+  overflow/NaN/infinity, NX when inexact in range. NaN converts
+  to the maximum value of the destination type (signed and
+  unsigned alike). W/WU results sign-extend from bit 31 into the
+  64-bit GPR (RISC-V style, JS int32 friendly). Int→FP and
+  fp↔fp round per the instruction/dynamic mode.
+- **FCLASS** mask is the RISC-V bit order: −inf, −normal,
+  −subnormal, −zero, +zero, +subnormal, +normal, +inf, sNaN, qNaN
+  in bits 0–9.
+- **FS gating:** FP instructions trap illegal while
+  `sstatus.FS = 0` (reset state, §7), and so does any `fcsr` CSR
+  access — lazy-save coherence, so an app cannot touch FP state
+  the OS has not enabled. Any nonzero FS enables FP; a committed
+  FP instruction (or fcsr write) sets FS = 3 (Dirty). Flag updates
+  and the Dirty marking happen at commit in the RTL, so
+  wrong-path/younger-than-trap FP work is architecturally
+  invisible and FP traps/interrupts are precise.
+- **sarch** layout: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto,
+  bits[15:8] VLEN in bytes. Stage 4a value is 0x0001 (FP present,
+  VLEN 0 until SIMD lands).
+- **Assembler syntax:** `.s`/`.d` suffix required, optional
+  trailing rounding operand (`fadd.d v3, v1, v2, rne`; default
+  dynamic), `v0`–`v31` with `f0`–`f31` as alias, `fmv.s/.d`,
+  `fabs.s/.d`, `fneg.s/.d` pseudos, `.float`/`.double` directives.
+- **Microarchitecture (not ISA):** second rename table for the v
+  file, same ROB-as-rename scheme; FP issues on lane A only,
+  single-cycle combinational execute in simulation (exact-integer
+  behavioural datapath, like the combinational divider — a
+  pipelined sticky-narrowed unit is FPGA-stage work). FLW/FLD/
+  FSW/FSD share the LSQ/forwarding/cache/MMIO paths with integer
+  loads/stores. Commit trace encodes an FP write as rd = 32+vd.

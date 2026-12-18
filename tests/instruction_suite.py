@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f64 Stage 1 per-instruction directed test suite (vs golden model).
+"""f64 per-instruction directed test suite (vs golden model).
 
 Every implemented mnemonic gets at least one directed case with an
 independently computed expected result, assembled with f64_asm and run
@@ -7,9 +7,10 @@ in f64_model.  Trap cases cover illegal / misaligned / access / PMP /
 ECALL-ERET round trip / interrupts / UART.
 
 Coverage denominator: base mnemonics defined in docs/F64-ISA.md.
-Implemented = Stage 1 (integer + R3 + system/CSR + hints).
-Defined-not-implemented = FP / SIMD / atomics / crypto base mnemonics
-(Stage 4+; width/format/size variants such as fadd.s, vadd.i8, amoadd.w
+Implemented = integer + R3 + system/CSR + hints + scalar FP
+(Stage 4a).
+Defined-not-implemented = SIMD / atomics / crypto base mnemonics
+(later stages; width/format/size variants such as fadd.s, vadd.i8, amoadd.w
 count once, under their base mnemonic).  Pseudo-instructions (li, mv,
 ret, csrr, ...) are not counted either way.
 
@@ -58,14 +59,14 @@ IMPLEMENTED = (
     "ECALL EBREAK WFI ERET FENCE FENCE.I SFENCE.VMA "
     "CSRRW CSRRS CSRRC CSRRWI CSRRSI CSRRCI CACHE "
     # three-source
-    "ADDC SUBB MADD"
+    "ADDC SUBB MADD "
+    # scalar FP (Stage 4a; .s/.d variants count under the base)
+    "FLW FLD FSW FSD FADD FSUB FMUL FDIV FSQRT FMIN FMAX FEQ FLT FLE "
+    "FSGNJ FSGNJN FSGNJX FMADD FMSUB FNMADD FNMSUB FCVT FMV.X.D FMV.D.X "
+    "FMV.X.W FMV.W.X FCLASS"
 ).split()
 
 NOT_IMPLEMENTED = (
-    # FP: loads/stores, FP_R, FP_R3, FP_MV (base mnemonics)
-    "FLW FLD FSW FSD FADD FSUB FMUL FDIV FSQRT FMIN FMAX FEQ FLT FLE "
-    "FSGNJ FSGNJN FSGNJX FMADD FMSUB FNMADD FNMSUB FCVT FMV.X.D FMV.D.X "
-    "FMV.X.W FMV.W.X FCLASS "
     # SIMD: VLD/VST, V_R, V_R2, broadcast/immediate, mask logic
     "VLD VST VADD VSUB VMUL VMIN VMAX VAND VOR VXOR VSLL VSRL VSRA "
     "VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA VADD_SAT VSUB_SAT VMUL_WIDE "
@@ -309,6 +310,173 @@ def system_csr_cases():
     check(cpu.regs[15] == 23001, "MADD")
 
 
+def fp_cases():
+    # Scalar FP (Stage 4a).  Expected bit patterns computed with
+    # Python struct/float, independent of the model's FP engine.
+    import struct
+    d = lambda x: struct.unpack("<Q", struct.pack("<d", x))[0]
+    s = lambda x: struct.unpack("<I", struct.pack("<f", x))[0]
+    box = lambda bits: 0xFFFFFFFF00000000 | bits
+    src = """
+        li     t0, 32
+        csrw   sstatus, t0
+        la     a0, vals
+        fld    v1, 0(a0)          ; 1.5
+        fld    v2, 8(a0)          ; -2.25
+        flw    v3, 16(a0)         ; 0.5f
+        fadd.d v4, v1, v2
+        fsub.d v5, v1, v2
+        fmul.d v6, v1, v2
+        fdiv.d v7, v2, v1
+        fsqrt.d v8, v9
+        fmin.d v10, v1, v2
+        fmax.d v11, v1, v2
+        feq.d  a1, v1, v1
+        flt.d  a2, v2, v1
+        fle.d  a3, v1, v2
+        fsgnj.d  v12, v1, v2
+        fsgnjn.d v13, v1, v2
+        fsgnjx.d v14, v1, v2
+        fmadd.d  v15, v1, v1, v2
+        fmsub.d  v16, v1, v1, v2
+        fnmadd.d v17, v1, v1, v2
+        fnmsub.d v18, v1, v1, v2
+        fcvt.s.d v19, v1
+        fcvt.d.s v20, v3
+        fcvt.w.d a4, v2
+        fcvt.wu.d a5, v1
+        fcvt.l.d a6, v4
+        fcvt.lu.d a7, v1
+        li     t1, -7
+        fcvt.d.l v21, t1
+        fcvt.s.w v22, t1
+        fcvt.w.s s2, v3
+        fmv.x.d s3, v1
+        fmv.d.x v23, s3
+        fmv.x.w s4, v3
+        fmv.w.x v24, s4
+        fclass.d s5, v2
+        fclass.s s6, v3
+        fsd    v4, 24(a0)
+        fsw    v3, 32(a0)
+        ld     s7, 24(a0)
+        lwu    s8, 32(a0)
+        csrr   s9, fcsr
+        ebreak
+        .align 8
+    vals:
+        .double 1.5, -2.25
+        .float 0.5
+        .align 8
+        .quad 0, 0, 0
+    """
+    # v9 = 6.25 for fsqrt: load it via a second data slot instead.
+    src = src.replace("fsqrt.d v8, v9",
+                      "fld v9, 40(a0)\n        fsqrt.d v8, v9")
+    src = src.replace(".quad 0, 0, 0", ".quad 0, 0\n        .double 6.25")
+    cpu, result = run_src(src)
+    covered.update(
+        "FLW FLD FSW FSD FADD FSUB FMUL FDIV FSQRT FMIN FMAX FEQ FLT "
+        "FLE FSGNJ FSGNJN FSGNJX FMADD FMSUB FNMADD FNMSUB FCVT "
+        "FMV.X.D FMV.D.X FMV.X.W FMV.W.X FCLASS".split())
+    check(result == "ebreak", "FP program halts")
+    check(cpu.vregs[1] == d(1.5) and cpu.vregs[2] == d(-2.25), "FLD")
+    check(cpu.vregs[3] == box(s(0.5)), "FLW NaN-boxes")
+    check(cpu.vregs[4] == d(-0.75), "FADD.D")
+    check(cpu.vregs[5] == d(3.75), "FSUB.D")
+    check(cpu.vregs[6] == d(-3.375), "FMUL.D")
+    check(cpu.vregs[7] == d(-1.5), "FDIV.D")
+    check(cpu.vregs[8] == d(2.5), "FSQRT.D")
+    check(cpu.vregs[10] == d(-2.25) and cpu.vregs[11] == d(1.5),
+          "FMIN.D/FMAX.D")
+    check(cpu.regs[11] == 1 and cpu.regs[12] == 1
+          and cpu.regs[13] == 0, "FEQ/FLT/FLE")
+    check(cpu.vregs[12] == d(-1.5) and cpu.vregs[13] == d(1.5)
+          and cpu.vregs[14] == d(-1.5), "FSGNJ/FSGNJN/FSGNJX")
+    check(cpu.vregs[15] == d(0.0), "FMADD.D 1.5*1.5-2.25 = +0")
+    check(cpu.vregs[16] == d(4.5), "FMSUB.D")
+    check(cpu.vregs[17] == d(-4.5), "FNMADD.D")
+    check(cpu.vregs[18] == d(0.0), "FNMSUB.D -(1.5*1.5)+2.25 = +0")
+    check(cpu.vregs[19] == box(s(1.5)), "FCVT.S.D")
+    check(cpu.vregs[20] == d(0.5), "FCVT.D.S")
+    check(cpu.regs[14] == (-2) & MASK64, "FCVT.W.D -2.25 RNE")
+    check(cpu.regs[15] == 2, "FCVT.WU.D 1.5 RNE ties-even")
+    check(cpu.regs[16] == (-1) & MASK64, "FCVT.L.D -0.75 RNE")
+    check(cpu.regs[17] == 2, "FCVT.LU.D 1.5 RNE ties-even")
+    check(cpu.vregs[21] == d(-7.0), "FCVT.D.L")
+    check(cpu.vregs[22] == box(s(-7.0)), "FCVT.S.W")
+    check(cpu.regs[18] == 0, "FCVT.W.S 0.5 RNE ties-even")
+    check(cpu.regs[19] == d(1.5) and cpu.vregs[23] == d(1.5),
+          "FMV.X.D/FMV.D.X")
+    check(cpu.regs[20] == s(0.5) and cpu.vregs[24] == box(s(0.5)),
+          "FMV.X.W/FMV.W.X")
+    check(cpu.regs[21] == 1 << 1, "FCLASS.D negative normal")
+    check(cpu.regs[22] == 1 << 6, "FCLASS.S positive normal")
+    check(cpu.regs[23] == d(-0.75), "FSD stored bits")
+    check(cpu.regs[24] == s(0.5), "FSW stored bits")
+    check(cpu.regs[25] & 0x1F == 0x01,
+          "fcsr: only NX from inexact conversions")
+
+    # Rounding modes, flags, NaN/inf/subnormal directed edges.
+    src = """
+        li     t0, 32
+        csrw   sstatus, t0
+        la     a0, vals
+        fld    v1, 0(a0)          ; 1.0
+        fld    v2, 8(a0)          ; 2^-53
+        fadd.d v3, v1, v2, rne    ; tie -> 1.0
+        fadd.d v4, v1, v2, rmm    ; tie -> 1+ulp
+        fadd.d v5, v1, v2, rup
+        fld    v6, 16(a0)         ; +inf
+        fld    v7, 24(a0)         ; 0
+        fdiv.d v8, v1, v7         ; +inf, DZ
+        fdiv.d v9, v7, v7         ; qNaN, NV
+        fld    v10, 32(a0)        ; min subnormal
+        fadd.d v11, v10, v10      ; exact 2*minsub
+        fmul.d v12, v6, v7        ; qNaN, NV
+        csrr   a1, fcsr
+        ebreak
+        .align 8
+    vals:
+        .double 1.0
+        .quad 0x3CA0000000000000
+        .quad 0x7FF0000000000000
+        .quad 0
+        .quad 1
+    """
+    cpu, result = run_src(src)
+    check(cpu.vregs[3] == d(1.0), "FADD.D tie RNE")
+    check(cpu.vregs[4] == d(1.0) + 1, "FADD.D tie RMM")
+    check(cpu.vregs[5] == d(1.0) + 1, "FADD.D tie RUP")
+    check(cpu.vregs[8] == 0x7FF0000000000000, "FDIV.D by zero")
+    check(cpu.vregs[9] == 0x7FF8000000000000, "FDIV.D 0/0 canonical")
+    check(cpu.vregs[11] == 2, "subnormal arithmetic exact")
+    check(cpu.vregs[12] == 0x7FF8000000000000, "FMUL.D inf*0")
+    check(cpu.regs[11] == 0x19, "fcsr NV|DZ|NX accumulated")
+
+    # FS = 0 (reset): FP instruction and fcsr access trap illegal;
+    # misaligned FLD traps cause 4 once FS is on.
+    for source, cause, label in (
+            ("fadd.d v1, v2, v3\n", CAUSE["ILLEGAL"],
+             "FP with FS=0 traps illegal"),
+            ("csrr a0, fcsr\n", CAUSE["ILLEGAL"],
+             "fcsr with FS=0 traps illegal"),
+            ("li t0, 32\ncsrw sstatus, t0\nli a0, 0x4004\n"
+             "fld v1, 0(a0)\n", CAUSE["MISALIGNED_LOAD"],
+             "misaligned FLD traps cause 4"),
+            ("li t0, 32\ncsrw sstatus, t0\nli a0, 0x4002\n"
+             "fsw v1, 0(a0)\n", CAUSE["MISALIGNED_STORE"],
+             "misaligned FSW traps cause 6")):
+        words, _ = assemble(source)
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program(words)
+        try:
+            cpu.run(max_steps=100)
+            check(False, f"{label}: no trap")
+        except Trap as t:
+            check(t.cause == cause, f"{label} (cause {t.cause})")
+
+
 def trap_cases():
     def expect_trap(source, cause, label, dispatch=False, setup=None):
         try:
@@ -336,8 +504,8 @@ def trap_cases():
                 CAUSE["LOAD_ACCESS"], "out-of-range LD")
     expect_trap("li a0, 0x10000004\nlbu a2, 0(a0)\n",
                 CAUSE["LOAD_ACCESS"], "unknown MMIO load")
-    # Illegal: zero word and FP opcode word (assembler rejects FP, so
-    # hand-encode) both trap illegal in the model.
+    # Illegal: zero word, FP opcode word with FS = 0 (reset state),
+    # and later-stage opcode words all trap illegal in the model.
     for word, label in [(0, "zero word"), (0x34 << 25, "FP_R opcode"),
                         (0x3A << 25, "V_R opcode"), (0x4A << 25, "AMO opcode"),
                         (0x50 << 25, "XCRYPTO opcode")]:
@@ -566,16 +734,17 @@ def main():
     load_store_cases()
     branch_jump_cases()
     system_csr_cases()
+    fp_cases()
     trap_cases()
 
     missing = [m for m in IMPLEMENTED if m not in covered]
     check(not missing, f"all implemented mnemonics covered (missing {missing})")
     total = len(IMPLEMENTED) + len(NOT_IMPLEMENTED)
     print(f"coverage: {len(IMPLEMENTED)}/{total} base mnemonics defined "
-          f"in F64-ISA.md implemented in Stage 1 "
+          f"in F64-ISA.md implemented "
           f"({100.0 * len(IMPLEMENTED) / total:.1f}%); "
           f"{len(NOT_IMPLEMENTED)} defined-not-implemented "
-          f"(FP/SIMD/atomics/crypto, Stage 4+)")
+          f"(SIMD/atomics/crypto, later stages)")
     print(f"implemented mnemonics directed-tested: "
           f"{len(covered & set(IMPLEMENTED))}/{len(IMPLEMENTED)}")
     if failures:

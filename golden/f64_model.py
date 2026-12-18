@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""f00/64 ("f64") golden ISA model -- executable specification, Stage 1.
+"""f00/64 ("f64") golden ISA model -- executable specification.
 
 This is the reference the VHDL will be diffed against (commit trace:
-PC, rd, value).  It implements the Stage 1 subset defined in
-../docs/F64-ISA.md and ../docs/DECISIONS.md:
+PC, rd, value; rd = 32+vd for an FP-register write).  It implements
+the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
 
   IMPLEMENTED   ALU register/immediate (incl. mul/div, rotates, clz/ctz/
                 popcnt, min/max, byte-reverse, 32-bit "W" ops), three-source
@@ -12,12 +12,18 @@ PC, rd, value).  It implements the Stage 1 subset defined in
                 JAL/JALR, ECALL/EBREAK/ERET, S/U modes, opt-in trap and
                 interrupt dispatch to stvec, PMP (8 regions, TOR/NAPOT),
                 timer/software/external interrupts, CSR file (incl.
-                stimecmp, pmpcfg0/pmpaddr0-7, sarch=0), UART MMIO at
+                stimecmp, pmpcfg0/pmpaddr0-7, sarch), UART MMIO at
                 0x10000000, precise traps for illegal instruction /
-                misaligned access / access fault / PMP fault.
-  STUBBED       FP scalar, 128-bit SIMD, atomics, crypto extension and
-                paging/MMU/TLB: *specified* in F64-ISA.md (Stage 4+/later)
-                but raise IllegalInstruction here.  Do not read stub
+                misaligned access / access fault / PMP fault, and
+                (Stage 4a, 18 Dec 2026) scalar IEEE 754 binary32/
+                binary64 FP: FLW/FLD/FSW/FSD, FADD/FSUB/FMUL/FDIV/
+                FSQRT/FMIN/FMAX/FEQ/FLT/FLE/FSGNJ*, FMADD family,
+                FCVT (fp<->fp, fp<->i32/u32/i64/u64 saturating),
+                FMV bit moves, FCLASS, fcsr flags/rounding/FTZ,
+                sstatus.FS gating, NaN-boxed f32 in 128-bit v regs.
+  STUBBED       128-bit SIMD, atomics, crypto extension and
+                paging/MMU/TLB: *specified* in F64-ISA.md (later
+                stages) but trap illegal here.  Do not read stub
                 behaviour as architectural intent beyond "traps for now".
 
 Trap dispatch is opt-in: F64(dispatch_traps=True) vectors traps and
@@ -61,7 +67,7 @@ OP = {
     # 0x24..0x27 reserved (load/store extension: paired, vector-adjacent)
     "BEQ": 0x28, "BNE": 0x29, "BLT": 0x2A, "BGE": 0x2B,
     "BLTU": 0x2C, "BGEU": 0x2D, "JAL": 0x2E, "JALR": 0x2F,
-    # FP scalar -- specified, STUB in this model
+    # FP scalar -- Stage 4a implemented (docs/DECISIONS.md #14)
     "FLW": 0x30, "FLD": 0x31, "FSW": 0x32, "FSD": 0x33,
     "FP_R": 0x34, "FP_R3": 0x35, "FP_MV": 0x36,
     # 0x37 reserved
@@ -99,6 +105,46 @@ UNARY_ALU = {"CLZ", "CTZ", "POPCNT", "REV8", "SEXT_B", "SEXT_H", "SEXT_W"}
 
 # ALU_R3 funct[4:0] (R3 format: rs3 in bits [9:5])
 FUNCT_R3 = {"ADDC": 0, "SUBB": 1, "MADD": 2}
+
+# --------------------------------------------------------------------------
+# Scalar FP encoding (Stage 4a; docs/F64-ISA.md section 7, DECISIONS #14)
+#
+# FP_R  (0x34): funct[9:7] format (0=f32 "S", 1=f64 "D", else illegal),
+#               funct[6:4] rounding mode, funct[3:0] operation below.
+# FP_R3 (0x35): funct[4] format (0=S, 1=D), funct[3:2] variant
+#               (0=FMADD, 1=FMSUB, 2=FNMADD, 3=FNMSUB), funct[1:0]=0,
+#               rs3 in bits [9:5], always dynamic rounding.
+# FP_MV (0x36): funct[9:7] rounding mode, funct[6:0] operation below,
+#               rs2 field must be 0.  Rounding modes: 0 RNE, 1 RTZ,
+#               2 RDN, 3 RUP, 4 RMM, 7 dynamic from fcsr[7:5];
+#               5/6 are illegal, as is a dynamic mode naming 5/6/7.
+# --------------------------------------------------------------------------
+
+FP_FMT = {"S": 0, "D": 1}
+FP_RM = {"RNE": 0, "RTZ": 1, "RDN": 2, "RUP": 3, "RMM": 4, "DYN": 7}
+FUNCT_FP_R = {
+    "FADD": 0, "FSUB": 1, "FMUL": 2, "FDIV": 3, "FSQRT": 4,
+    "FMIN": 5, "FMAX": 6, "FEQ": 7, "FLT": 8, "FLE": 9,
+    "FSGNJ": 10, "FSGNJN": 11, "FSGNJX": 12,
+    # 13..15 reserved
+}
+FUNCT_FP_R3 = {"FMADD": 0, "FMSUB": 1, "FNMADD": 2, "FNMSUB": 3}
+FUNCT_FP_MV = {
+    "FCVT.S.D": 0, "FCVT.D.S": 1,
+    "FCVT.W.S": 2, "FCVT.WU.S": 3, "FCVT.L.S": 4, "FCVT.LU.S": 5,
+    "FCVT.W.D": 6, "FCVT.WU.D": 7, "FCVT.L.D": 8, "FCVT.LU.D": 9,
+    "FCVT.S.W": 10, "FCVT.S.WU": 11, "FCVT.S.L": 12, "FCVT.S.LU": 13,
+    "FCVT.D.W": 14, "FCVT.D.WU": 15, "FCVT.D.L": 16, "FCVT.D.LU": 17,
+    "FMV.X.W": 18, "FMV.W.X": 19, "FMV.X.D": 20, "FMV.D.X": 21,
+    "FCLASS.S": 22, "FCLASS.D": 23,
+    # 24..127 reserved
+}
+# fcsr exception flags [4:0], RISC-V order.
+FP_FLAG = {"NV": 1 << 4, "DZ": 1 << 3, "OF": 1 << 2,
+           "UF": 1 << 1, "NX": 1 << 0}
+# sarch layout (DECISIONS #14): bit0 FP, bit1 SIMD, bit2 atomics,
+# bit3 crypto, bits[15:8] VLEN in bytes (0 until SIMD lands).
+SARCH = 0x0001
 
 # Stage 1 boot / MMIO map (docs/DECISIONS.md #10): reset PC 0, RAM at 0,
 # UART data (TX write / RX read) and status.  Board/DDR map is deferred.
@@ -147,8 +193,7 @@ CSR = {
     **{f"pmpaddr{i}": 0x3B0 + i for i in range(8)},
     "cycle": 0xC00, "time": 0xC01, "instret": 0xC02,
     "hartid": 0xF14,
-    # Feature discovery: Stage 1 has no FP/SIMD/atomics/crypto and VLEN=0,
-    # so the read-only value is 0.
+    # Feature discovery: SARCH above (Stage 4a: FP present, VLEN 0).
     "sarch": 0xF15,
 }
 CSR_BY_NUM = {v: k for k, v in CSR.items()}
@@ -171,6 +216,399 @@ def _s32(v):
 
 
 # --------------------------------------------------------------------------
+# Scalar FP engine (Stage 4a).  Exact integer arithmetic throughout:
+# a finite value is sign x mant x 2**exp with mant a non-negative
+# integer; division/sqrt additionally carry a sticky bit meaning the
+# true magnitude is mant x 2**exp plus something in (0, 2**exp).
+# _fp_round is the single rounding point (all five rounding modes,
+# subnormals, overflow/underflow flags, FTZ output flush), so the
+# VHDL -- which mirrors this structure -- has exactly one place to
+# agree with.  Semantics choices are DECISIONS #14: canonical quiet
+# NaN results, tininess-after-rounding underflow, FTZ flushes
+# subnormal inputs (arithmetic/conversions) and subnormal outputs.
+# --------------------------------------------------------------------------
+
+# fmt -> (precision p incl. hidden bit, emin, emax, exponent bias, bits)
+_FP_FMT = {0: (24, -126, 127, 127, 32), 1: (53, -1022, 1023, 1023, 64)}
+_FP_CANON_NAN = {0: 0x7FC00000, 1: 0x7FF8000000000000}
+
+
+def _fp_box(fmt, bits):
+    """Low-64 register image of an FP result: f32 NaN-boxed."""
+    if fmt == 0:
+        return 0xFFFFFFFF00000000 | (bits & MASK32)
+    return bits & MASK64
+
+
+def _fp_parse(fmt, reg64):
+    """Parse an FP operand from a register's low 64 bits.
+
+    Returns dict(sign, kind, quiet, mant, exp, subnormal, raw) with
+    kind in zero/finite/inf/nan and value = mant * 2**exp for
+    finite/zero.  An f32 operand whose upper 32 bits are not all
+    ones is not NaN-boxed and reads as the canonical quiet NaN
+    (DECISIONS #14); raw always holds the unboxed format bits.
+    """
+    p, emin, emax, bias, nbits = _FP_FMT[fmt]
+    raw = reg64 & ((1 << nbits) - 1)
+    if fmt == 0 and (reg64 >> 32) != MASK32:
+        return dict(sign=0, kind="nan", quiet=True, mant=0, exp=0,
+                    subnormal=False, raw=raw)
+    sign = raw >> (nbits - 1)
+    efield = (raw >> (p - 1)) & ((1 << (nbits - p)) - 1)
+    frac = raw & ((1 << (p - 1)) - 1)
+    if efield == (1 << (nbits - p)) - 1:
+        kind = "nan" if frac else "inf"
+        return dict(sign=sign, kind=kind, quiet=bool(frac >> (p - 2)),
+                    mant=0, exp=0, subnormal=False, raw=raw)
+    if efield == 0:
+        if frac == 0:
+            return dict(sign=sign, kind="zero", quiet=False, mant=0,
+                        exp=emin - (p - 1), subnormal=False, raw=raw)
+        return dict(sign=sign, kind="finite", quiet=False, mant=frac,
+                    exp=emin - (p - 1), subnormal=True, raw=raw)
+    return dict(sign=sign, kind="finite", quiet=False,
+                mant=(1 << (p - 1)) | frac,
+                exp=(efield - bias) - (p - 1), subnormal=False, raw=raw)
+
+
+def _fp_flush_input(x, ftz):
+    """FTZ: a subnormal arithmetic/conversion input reads as zero."""
+    if ftz and x["subnormal"]:
+        return dict(x, kind="zero", mant=0, subnormal=False)
+    return x
+
+
+def _fp_round(fmt, sign, mant, exp, sticky, rm, ftz):
+    """Round sign x (mant x 2**exp + sticky-epsilon) to fmt.
+
+    Returns (format bits, flags).  mant > 0, or mant == 0 with
+    sticky for a magnitude below 2**exp (not produced by the
+    operations below, handled anyway).  sticky is only ever set
+    when exp is far below the result LSB, so it cannot carry into
+    the guard bit.
+    """
+    p, emin, emax, bias, nbits = _FP_FMT[fmt]
+    if mant == 0:
+        if not sticky:
+            return sign << (nbits - 1), 0
+        mant, exp = 1, exp - 1        # magnitude in (0, 2**exp)
+    e_unb = exp + mant.bit_length() - 1      # value in [2**e, 2**(e+1))
+    lsb_exp = max(e_unb - (p - 1), emin - (p - 1))
+    shift = lsb_exp - exp
+    if shift > 0:
+        sig = mant >> shift
+        guard = (mant >> (shift - 1)) & 1 if shift >= 1 else 0
+        below = mant & ((1 << (shift - 1)) - 1) if shift > 1 else 0
+        inexact = bool(guard or below or sticky)
+        sticky_bit = bool(below or sticky)
+    else:
+        sig = mant << (-shift)
+        guard = 0
+        inexact = bool(sticky)
+        sticky_bit = bool(sticky)
+    if rm == 0:        # RNE
+        inc = bool(guard and (sticky_bit or (sig & 1)))
+    elif rm == 4:      # RMM: ties to max magnitude
+        inc = bool(guard)
+    elif rm == 1:      # RTZ
+        inc = False
+    elif rm == 3:      # RUP
+        inc = not sign and inexact
+    else:              # RDN
+        inc = bool(sign) and inexact
+    sig += 1 if inc else 0
+    flags = FP_FLAG["NX"] if inexact else 0
+    if e_unb >= emin:
+        if sig >> p:                       # rounding carried out
+            sig >>= 1
+            e_unb += 1
+        if e_unb > emax:                   # overflow
+            to_inf = rm in (0, 4) or (rm == 3 and not sign) \
+                or (rm == 2 and bool(sign))
+            if to_inf:
+                bits = ((1 << (nbits - p)) - 1) << (p - 1)
+            else:                          # largest finite
+                bits = (((1 << (nbits - p)) - 2) << (p - 1)) \
+                    | ((1 << (p - 1)) - 1)
+            return (sign << (nbits - 1)) | bits, \
+                FP_FLAG["OF"] | FP_FLAG["NX"]
+        bits = ((e_unb + bias) << (p - 1)) | (sig & ((1 << (p - 1)) - 1))
+        return (sign << (nbits - 1)) | bits, flags
+    # Subnormal or zero result (sig counts subnormal quanta).
+    if sig >= (1 << (p - 1)):              # rounded up to min normal
+        return (sign << (nbits - 1)) | (1 << (p - 1)), flags
+    if inexact:
+        flags |= FP_FLAG["UF"]
+    if sig and ftz:                        # flush subnormal output
+        return sign << (nbits - 1), FP_FLAG["UF"] | FP_FLAG["NX"]
+    return (sign << (nbits - 1)) | sig, flags
+
+
+def _fp_zero(fmt, sign):
+    return _fp_box(fmt, sign << (_FP_FMT[fmt][4] - 1))
+
+
+def _fp_inf(fmt, sign):
+    p, emin, emax, bias, nbits = _FP_FMT[fmt]
+    return _fp_box(fmt, (sign << (nbits - 1))
+                   | (((1 << (nbits - p)) - 1) << (p - 1)))
+
+
+def _fp_nan(fmt):
+    return _fp_box(fmt, _FP_CANON_NAN[fmt])
+
+
+def _fp_addsub(fmt, a, b, rm, ftz):
+    """a + b with b's sign already flipped for FSUB.  a/b parsed,
+    FTZ-flushed.  Returns (boxed result, flags)."""
+    if a["kind"] == "nan" or b["kind"] == "nan":
+        nv = (a["kind"] == "nan" and not a["quiet"]) or \
+             (b["kind"] == "nan" and not b["quiet"])
+        return _fp_nan(fmt), FP_FLAG["NV"] if nv else 0
+    if a["kind"] == "inf" or b["kind"] == "inf":
+        if a["kind"] == b["kind"] == "inf" and a["sign"] != b["sign"]:
+            return _fp_nan(fmt), FP_FLAG["NV"]
+        inf = a if a["kind"] == "inf" else b
+        return _fp_inf(fmt, inf["sign"]), 0
+    if a["kind"] == "zero" and b["kind"] == "zero":
+        sign = a["sign"] & b["sign"]
+        if rm == 2 and a["sign"] != b["sign"]:
+            sign = 1                       # (+0) + (-0) in RDN is -0
+        return _fp_zero(fmt, sign), 0
+    exp = min(a["exp"], b["exp"])
+    total = ((-1) ** a["sign"]) * (a["mant"] << (a["exp"] - exp)) \
+        + ((-1) ** b["sign"]) * (b["mant"] << (b["exp"] - exp))
+    if total == 0:                         # exact cancellation
+        return _fp_zero(fmt, 1 if rm == 2 else 0), 0
+    bits, flags = _fp_round(fmt, 1 if total < 0 else 0,
+                            abs(total), exp, False, rm, ftz)
+    return _fp_box(fmt, bits), flags
+
+
+def _fp_mul(fmt, a, b, rm, ftz):
+    if a["kind"] == "nan" or b["kind"] == "nan":
+        nv = (a["kind"] == "nan" and not a["quiet"]) or \
+             (b["kind"] == "nan" and not b["quiet"]) or \
+             (a["kind"] == "inf" and b["kind"] == "zero") or \
+             (b["kind"] == "inf" and a["kind"] == "zero")
+        return _fp_nan(fmt), FP_FLAG["NV"] if nv else 0
+    sign = a["sign"] ^ b["sign"]
+    if a["kind"] == "inf" or b["kind"] == "inf":
+        other = b if a["kind"] == "inf" else a
+        if other["kind"] == "zero":
+            return _fp_nan(fmt), FP_FLAG["NV"]
+        return _fp_inf(fmt, sign), 0
+    if a["kind"] == "zero" or b["kind"] == "zero":
+        return _fp_zero(fmt, sign), 0
+    bits, flags = _fp_round(fmt, sign, a["mant"] * b["mant"],
+                            a["exp"] + b["exp"], False, rm, ftz)
+    return _fp_box(fmt, bits), flags
+
+
+def _fp_div(fmt, a, b, rm, ftz):
+    if a["kind"] == "nan" or b["kind"] == "nan":
+        nv = (a["kind"] == "nan" and not a["quiet"]) or \
+             (b["kind"] == "nan" and not b["quiet"])
+        return _fp_nan(fmt), FP_FLAG["NV"] if nv else 0
+    sign = a["sign"] ^ b["sign"]
+    if a["kind"] == "inf" and b["kind"] == "inf":
+        return _fp_nan(fmt), FP_FLAG["NV"]
+    if a["kind"] == "zero" and b["kind"] == "zero":
+        return _fp_nan(fmt), FP_FLAG["NV"]
+    if a["kind"] == "inf":
+        return _fp_inf(fmt, sign), 0
+    if b["kind"] == "inf" or a["kind"] == "zero":
+        return _fp_zero(fmt, sign), 0
+    if b["kind"] == "zero":
+        return _fp_inf(fmt, sign), FP_FLAG["DZ"]
+    scale = 220
+    quot, rem = divmod(a["mant"] << scale, b["mant"])
+    bits, flags = _fp_round(fmt, sign, quot,
+                            a["exp"] - b["exp"] - scale,
+                            rem != 0, rm, ftz)
+    return _fp_box(fmt, bits), flags
+
+
+def _fp_sqrt(fmt, a, rm, ftz):
+    if a["kind"] == "nan":
+        return _fp_nan(fmt), 0 if a["quiet"] else FP_FLAG["NV"]
+    if a["kind"] == "zero":
+        return _fp_zero(fmt, a["sign"]), 0
+    if a["sign"]:
+        return _fp_nan(fmt), FP_FLAG["NV"]
+    if a["kind"] == "inf":
+        return _fp_inf(fmt, 0), 0
+    mant, exp = a["mant"], a["exp"]
+    if exp % 2:
+        mant <<= 1
+        exp -= 1
+    scale = 160
+    radicand = mant << (2 * scale)
+    root = _isqrt(radicand)
+    sticky = root * root != radicand
+    bits, flags = _fp_round(fmt, 0, root, exp // 2 - scale,
+                            sticky, rm, ftz)
+    return _fp_box(fmt, bits), flags
+
+
+def _isqrt(n):
+    """Integer square root (floor), exact for any size."""
+    if n < 2:
+        return n
+    x = 1 << ((n.bit_length() + 1) // 2)
+    while True:
+        y = (x + n // x) // 2
+        if y >= x:
+            return x
+        x = y
+
+
+def _fp_fma(fmt, a, b, c, variant, rm, ftz):
+    """variant: 0 a*b+c, 1 a*b-c, 2 -(a*b)+c, 3 -(a*b)-c."""
+    prod_sign = a["sign"] ^ b["sign"] ^ (1 if variant >= 2 else 0)
+    c_sign = c["sign"] ^ (1 if variant % 2 else 0)
+    any_snan = any(x["kind"] == "nan" and not x["quiet"]
+                   for x in (a, b, c))
+    prod_invalid = (a["kind"] == "inf" and b["kind"] == "zero") or \
+                   (b["kind"] == "inf" and a["kind"] == "zero")
+    if any(x["kind"] == "nan" for x in (a, b, c)) or prod_invalid:
+        return _fp_nan(fmt), \
+            FP_FLAG["NV"] if (any_snan or prod_invalid) else 0
+    prod_inf = a["kind"] == "inf" or b["kind"] == "inf"
+    if prod_inf or c["kind"] == "inf":
+        if prod_inf and c["kind"] == "inf" and prod_sign != c_sign:
+            return _fp_nan(fmt), FP_FLAG["NV"]
+        return _fp_inf(fmt, prod_sign if prod_inf else c_sign), 0
+    prod_mant = a["mant"] * b["mant"]
+    prod_exp = a["exp"] + b["exp"]
+    if prod_mant == 0 and c["kind"] == "zero":
+        sign = prod_sign & c_sign
+        if rm == 2 and prod_sign != c_sign:
+            sign = 1
+        return _fp_zero(fmt, sign), 0
+    exp = min(prod_exp, c["exp"])
+    total = ((-1) ** prod_sign) * (prod_mant << (prod_exp - exp)) \
+        + ((-1) ** c_sign) * (c["mant"] << (c["exp"] - exp))
+    if total == 0:
+        return _fp_zero(fmt, 1 if rm == 2 else 0), 0
+    bits, flags = _fp_round(fmt, 1 if total < 0 else 0,
+                            abs(total), exp, False, rm, ftz)
+    return _fp_box(fmt, bits), flags
+
+
+def _fp_compare(fmt, a, b):
+    """Returns -1/0/1, or None if either is NaN.  -0 == +0."""
+    if a["kind"] == "nan" or b["kind"] == "nan":
+        return None
+    def key(x):
+        if x["kind"] == "inf":
+            mag = (2, 0, 0)
+        elif x["kind"] == "zero":
+            mag = (0, 0, 0)
+        else:
+            # Normalise mantissa to a fixed width for comparison.
+            mag = (1, x["exp"] + x["mant"].bit_length(),
+                   x["mant"] << (64 - x["mant"].bit_length()))
+        return (0, mag) if not x["sign"] else (1, mag)
+    ka, kb = key(a), key(b)
+    if ka[1] == (0, 0, 0) and kb[1] == (0, 0, 0):
+        return 0
+    if ka[0] != kb[0]:
+        return -1 if ka[0] else 1
+    if ka[1] == kb[1]:
+        return 0
+    less = ka[1] < kb[1]
+    if ka[0]:
+        less = not less
+    return -1 if less else 1
+
+
+def _fp_to_int(fmt, a, width, signed, rm, ftz):
+    """Saturating FP->int conversion.  Returns (value, flags) with
+    value already sign-extended to 64 bits for width 32 (both W and
+    WU, RISC-V style) and masked to 64 bits."""
+    lo = -(1 << (width - 1)) if signed else 0
+    hi = (1 << (width - 1)) - 1 if signed else (1 << width) - 1
+    def finish(v, flags):
+        if width == 32:
+            v = _s32(v & MASK32)
+        return v & MASK64, flags
+    if a["kind"] == "nan":
+        # Saturating: NaN converts to the maximum (JS-adjacent
+        # primitive per ISA section 7; DECISIONS #14 flags this --
+        # RISC-V saturates NaN to max for signed, max for unsigned).
+        return finish(hi, FP_FLAG["NV"])
+    if a["kind"] == "inf":
+        return finish(hi if not a["sign"] else lo, FP_FLAG["NV"])
+    a = _fp_flush_input(a, ftz)
+    if a["kind"] == "zero":
+        return finish(0, 0)
+    mant, exp = a["mant"], a["exp"]
+    if exp >= 0:
+        mag, inexact, guard, sticky_bit = mant << exp, False, 0, False
+        sig_lsb = mag & 1
+    else:
+        shift = -exp
+        mag = mant >> shift
+        guard = (mant >> (shift - 1)) & 1 if shift >= 1 else 0
+        below = mant & ((1 << (shift - 1)) - 1) if shift > 1 else 0
+        inexact = bool(guard or below)
+        sticky_bit = bool(below)
+        sig_lsb = mag & 1
+    if rm == 0:
+        inc = bool(guard and (sticky_bit or sig_lsb))
+    elif rm == 4:
+        inc = bool(guard)
+    elif rm == 1:
+        inc = False
+    elif rm == 3:
+        inc = not a["sign"] and inexact
+    else:
+        inc = bool(a["sign"]) and inexact
+    mag += 1 if inc else 0
+    value = -mag if a["sign"] else mag
+    if value > hi:
+        return finish(hi, FP_FLAG["NV"])
+    if value < lo:
+        return finish(lo, FP_FLAG["NV"])
+    return finish(value, FP_FLAG["NX"] if inexact else 0)
+
+
+def _fp_from_int(fmt, value, rm, ftz):
+    sign = 1 if value < 0 else 0
+    bits, flags = _fp_round(fmt, sign, abs(value), 0, False, rm, ftz)
+    return _fp_box(fmt, bits), flags
+
+
+def _fp_convert(dst_fmt, src_fmt, a, rm, ftz):
+    if a["kind"] == "nan":
+        return _fp_nan(dst_fmt), \
+            0 if a["quiet"] else FP_FLAG["NV"]
+    if a["kind"] == "inf":
+        return _fp_inf(dst_fmt, a["sign"]), 0
+    a = _fp_flush_input(a, ftz)
+    if a["kind"] == "zero":
+        return _fp_zero(dst_fmt, a["sign"]), 0
+    bits, flags = _fp_round(dst_fmt, a["sign"], a["mant"], a["exp"],
+                            False, rm, ftz)
+    return _fp_box(dst_fmt, bits), flags
+
+
+def _fp_class(fmt, a):
+    """FCLASS mask, RISC-V bit order (DECISIONS #14)."""
+    if a["kind"] == "nan":
+        return 1 << (8 if not a["quiet"] else 9)
+    if a["kind"] == "inf":
+        return 1 << (0 if a["sign"] else 7)
+    if a["kind"] == "zero":
+        return 1 << (3 if a["sign"] else 4)
+    if a["subnormal"]:
+        return 1 << (2 if a["sign"] else 5)
+    return 1 << (1 if a["sign"] else 6)
+
+
+# --------------------------------------------------------------------------
 # Encoders (used by the assembler and by this file's self-tests)
 # --------------------------------------------------------------------------
 
@@ -186,6 +624,22 @@ def enc_alu_r(mnemonic, rd, rs1, rs2=0):
 def enc_r3(mnemonic, rd, rs1, rs2, rs3):
     return ((OP["ALU_R3"] << 25) | (rd << 20) | (rs1 << 15)
             | (rs2 << 10) | (rs3 << 5) | FUNCT_R3[mnemonic])
+
+
+def enc_fp_r(mnemonic, rd, rs1, rs2, fmt="D", rm="DYN"):
+    funct = (FP_FMT[fmt] << 7) | (FP_RM[rm] << 4) | FUNCT_FP_R[mnemonic]
+    return enc_r("FP_R", rd, rs1, rs2, funct)
+
+
+def enc_fp_r3(mnemonic, rd, rs1, rs2, rs3, fmt="D"):
+    funct5 = (FP_FMT[fmt] << 4) | (FUNCT_FP_R3[mnemonic] << 2)
+    return ((OP["FP_R3"] << 25) | (rd << 20) | (rs1 << 15)
+            | (rs2 << 10) | (rs3 << 5) | funct5)
+
+
+def enc_fp_mv(mnemonic, rd, rs1, rm="DYN"):
+    funct = (FP_RM[rm] << 7) | FUNCT_FP_MV[mnemonic]
+    return enc_r("FP_MV", rd, rs1, 0, funct)
 
 
 def enc_i(op_name, rd, rs1, imm15):
@@ -235,14 +689,16 @@ class Trap(Exception):
 
 
 class F64:
-    """Golden model, Stage 1.  Flat RAM at 0 plus UART MMIO; S/U modes,
-    PMP, opt-in trap/interrupt dispatch.  No paging (later stage)."""
+    """Golden model.  Flat RAM at 0 plus UART MMIO; S/U modes, PMP,
+    scalar FP (Stage 4a), opt-in trap/interrupt dispatch.  No
+    paging/SIMD/atomics/crypto yet (later stages)."""
 
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
                  dispatch_traps=False, uart_in=b""):
         self.mem = bytearray(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
+        self.vregs = [0] * 32         # 128-bit v0..v31 (scalar FP low)
         self.pc = pc
         self.mode = "S"               # reset enters S, PC 0 (DECISIONS #10)
         self.dispatch_traps = dispatch_traps
@@ -250,8 +706,11 @@ class F64:
         # Reset stimecmp to "never" so no spurious timer interrupt fires
         # before software arms it (time starts at 0).
         self.csrs["stimecmp"] = MASK64
+        self.csrs["sarch"] = SARCH    # FP present (Stage 4a), VLEN 0
         self.instret = 0
-        self.trace = []               # (pc, rd, value) commit trace
+        # (pc, rd, value) commit trace; rd = 32+vd for FP writes,
+        # -1 for stores/branches and other non-writing instructions.
+        self.trace = []
         # UART: transmitted bytes are captured; received bytes are a queue.
         # uart_in may be assigned bytes/list/bytearray at any time; loads
         # consume from the front.
@@ -375,6 +834,20 @@ class F64:
         if rd != 0:
             self.regs[rd] = value
         self.trace.append((pc, rd, value if rd else 0))
+
+    def _wr_fp(self, vd, low64, pc):
+        # Scalar FP write: low 64 bits as given (f32 NaN-boxed by
+        # the caller), upper 64 bits zeroed (DECISIONS #14).
+        low64 &= MASK64
+        self.vregs[vd] = low64
+        self.trace.append((pc, 32 + vd, low64))
+
+    def _fp_dirty(self, flags=0):
+        if flags:
+            self.csrs["fcsr"] |= flags & 0x1F
+        # Any committed FP instruction marks FS Dirty (3).
+        self.csrs["sstatus"] = (self.csrs["sstatus"] | SSTATUS["FS"]) \
+            & SSTATUS_MASK
 
     # -- interrupts ----------------------------------------------------------
     def _hw_pending_bits(self):
@@ -566,6 +1039,9 @@ class F64:
             target = (a + imm15) & MASK64   # no bit-clearing: misaligned traps
             self._wr(rd, pc + 4, pc)
             npc = target
+        elif op in (OP["FLW"], OP["FLD"], OP["FSW"], OP["FSD"],
+                    OP["FP_R"], OP["FP_R3"], OP["FP_MV"]):
+            self._fp(op, rd, rs1, rs2, funct, imm15, pc, word)
         elif op == OP["SYSTEM"]:
             npc = self._system(word & 0x7FFF, rd, rs1, pc, word)
         elif op in (OP["CSRRW"], OP["CSRRS"], OP["CSRRC"],
@@ -581,9 +1057,9 @@ class F64:
             if (word & 0x7FFF) in (0, 1, 2):
                 self._pmp_check(a, 1, "store", pc)
         else:
-            # STUB: FP_R/FP_R3/FP_MV/FLW/FLD/FSW/FSD, VLD/VST/V_R/V_R2/
-            # V_BCAST/V_I, LR/SC/AMO, XCRYPTO and all reserved opcodes
-            # trap illegal until their stages land (F64-ISA.md).
+            # STUB: VLD/VST/V_R/V_R2/V_BCAST/V_I (SIMD, Stage 4b),
+            # LR/SC/AMO, XCRYPTO and all reserved opcodes trap
+            # illegal until their stages land (F64-ISA.md).
             raise Trap(CAUSE["ILLEGAL"], pc, word)
 
         self.pc = npc & MASK64
@@ -595,6 +1071,190 @@ class F64:
         if not (self.csrs["sstatus"] & SSTATUS["CFREEZE"]):
             self.csrs["cycle"] = (self.csrs["cycle"] + 1) & MASK64
             self.csrs["time"] = (self.csrs["time"] + 1) & MASK64
+
+    def _fp_rm(self, rm_field, pc, word):
+        """Resolve a rounding-mode field; illegal encodings trap."""
+        if rm_field == 7:
+            rm_field = (self.csrs["fcsr"] >> 5) & 0x7
+        if rm_field > 4:
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        return rm_field
+
+    def _fp(self, op, rd, rs1, rs2, funct, imm15, pc, word):
+        """Scalar FP (Stage 4a).  Traps illegal when sstatus.FS = 0
+        (lazy FP-state save, ISA section 7); a committed FP
+        instruction sets FS = Dirty and ORs its exception flags
+        into fcsr.  No partial state change on any trap."""
+        if not (self.csrs["sstatus"] & SSTATUS["FS"]):
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        ftz = bool(self.csrs["fcsr"] & (1 << 8))
+        a64 = self.vregs[rs1] & MASK64
+        b64 = self.vregs[rs2] & MASK64
+
+        if op in (OP["FLW"], OP["FLD"]):
+            size = 4 if op == OP["FLW"] else 8
+            raw = self.read_mem((self.regs[rs1] + imm15) & MASK64,
+                                size, pc)
+            self._wr_fp(rd, _fp_box(0, raw) if size == 4 else raw, pc)
+            self._fp_dirty()
+            return
+        if op in (OP["FSW"], OP["FSD"]):
+            size = 4 if op == OP["FSW"] else 8
+            # Store data is the FP register named in the rd slot.
+            self.write_mem((self.regs[rs1] + imm15) & MASK64, size,
+                           self.vregs[rd] & ((1 << (8 * size)) - 1), pc)
+            self.trace.append((pc, -1, 0))
+            self._fp_dirty()
+            return
+
+        if op == OP["FP_R"]:
+            fmt = (funct >> 7) & 0x7
+            operation = funct & 0xF
+            if fmt > 1 or operation > 12:
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            rm = self._fp_rm((funct >> 4) & 0x7, pc, word)
+            name = {v: k for k, v in FUNCT_FP_R.items()}[operation]
+            if name == "FSQRT" and rs2 != 0:
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            a = _fp_parse(fmt, a64)
+            b = _fp_parse(fmt, b64)
+            if name in ("FADD", "FSUB", "FMUL", "FDIV", "FSQRT"):
+                a = _fp_flush_input(a, ftz)
+                b = _fp_flush_input(b, ftz)
+            if name == "FADD":
+                result, flags = _fp_addsub(fmt, a, b, rm, ftz)
+            elif name == "FSUB":
+                result, flags = _fp_addsub(
+                    fmt, a, dict(b, sign=b["sign"] ^ 1), rm, ftz)
+            elif name == "FMUL":
+                result, flags = _fp_mul(fmt, a, b, rm, ftz)
+            elif name == "FDIV":
+                result, flags = _fp_div(fmt, a, b, rm, ftz)
+            elif name == "FSQRT":
+                result, flags = _fp_sqrt(fmt, a, rm, ftz)
+            elif name in ("FMIN", "FMAX"):
+                result, flags = self._fp_minmax(fmt, a, b,
+                                                name == "FMAX")
+            elif name in ("FEQ", "FLT", "FLE"):
+                cmp = _fp_compare(fmt, a, b)
+                flags = 0
+                if cmp is None:
+                    snan = (a["kind"] == "nan" and not a["quiet"]) or \
+                           (b["kind"] == "nan" and not b["quiet"])
+                    if name != "FEQ" or snan:
+                        flags = FP_FLAG["NV"]
+                    value = 0
+                else:
+                    value = int(cmp == 0) if name == "FEQ" else \
+                        int(cmp < 0) if name == "FLT" else int(cmp <= 0)
+                self._wr(rd, value, pc)
+                self._fp_dirty(flags)
+                return
+            else:  # FSGNJ / FSGNJN / FSGNJX: raw magnitude, new sign
+                nbits = _FP_FMT[fmt][4]
+                sign_b = (b64 >> (nbits - 1)) & 1
+                if name == "FSGNJ":
+                    sign = sign_b
+                elif name == "FSGNJN":
+                    sign = sign_b ^ 1
+                else:
+                    sign = ((a64 >> (nbits - 1)) & 1) ^ sign_b
+                magnitude = a64 & ((1 << (nbits - 1)) - 1)
+                result = _fp_box(fmt, (sign << (nbits - 1)) | magnitude)
+                flags = 0
+            self._wr_fp(rd, result, pc)
+            self._fp_dirty(flags)
+            return
+
+        if op == OP["FP_R3"]:
+            fmt = (funct >> 4) & 0x1
+            variant = (funct >> 2) & 0x3
+            if funct & 0x3:
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            rm = self._fp_rm(7, pc, word)      # always dynamic
+            rs3 = (word >> 5) & 0x1F
+            a = _fp_flush_input(_fp_parse(fmt, a64), ftz)
+            b = _fp_flush_input(_fp_parse(fmt, b64), ftz)
+            c = _fp_flush_input(
+                _fp_parse(fmt, self.vregs[rs3] & MASK64), ftz)
+            result, flags = _fp_fma(fmt, a, b, c, variant, rm, ftz)
+            self._wr_fp(rd, result, pc)
+            self._fp_dirty(flags)
+            return
+
+        # FP_MV: conversions and moves.
+        operation = funct & 0x7F
+        if rs2 != 0 or operation not in FUNCT_FP_MV.values():
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        rm = self._fp_rm((funct >> 7) & 0x7, pc, word)
+        name = {v: k for k, v in FUNCT_FP_MV.items()}[operation]
+        if name in ("FCVT.S.D", "FCVT.D.S"):
+            src = 1 if name == "FCVT.S.D" else 0
+            result, flags = _fp_convert(1 - src, src,
+                                        _fp_parse(src, a64), rm, ftz)
+            self._wr_fp(rd, result, pc)
+        elif name.startswith("FCVT.") and name.split(".")[1] in \
+                ("W", "WU", "L", "LU") and name.split(".")[2] in \
+                ("S", "D"):
+            fmt = FP_FMT[name.split(".")[2]]
+            width = 32 if name.split(".")[1].startswith("W") else 64
+            signed = not name.split(".")[1].endswith("U")
+            value, flags = _fp_to_int(fmt, _fp_parse(fmt, a64),
+                                      width, signed, rm, ftz)
+            self._wr(rd, value, pc)
+        elif name.startswith("FCVT."):
+            fmt = FP_FMT[name.split(".")[1]]
+            src = name.split(".")[2]
+            gpr = self.regs[rs1]
+            if src == "W":
+                value = _s32(gpr)
+            elif src == "WU":
+                value = gpr & MASK32
+            elif src == "L":
+                value = _s64(gpr)
+            else:
+                value = gpr
+            result, flags = _fp_from_int(fmt, value, rm, ftz)
+            self._wr_fp(rd, result, pc)
+        elif name == "FMV.X.W":
+            self._wr(rd, _s32(a64), pc)
+            flags = 0
+        elif name == "FMV.W.X":
+            self._wr_fp(rd, _fp_box(0, self.regs[rs1] & MASK32), pc)
+            flags = 0
+        elif name == "FMV.X.D":
+            self._wr(rd, a64, pc)
+            flags = 0
+        elif name == "FMV.D.X":
+            self._wr_fp(rd, self.regs[rs1], pc)
+            flags = 0
+        else:  # FCLASS.S / FCLASS.D
+            fmt = FP_FMT[name.split(".")[1]]
+            self._wr(rd, _fp_class(fmt, _fp_parse(fmt, a64)), pc)
+            flags = 0
+        self._fp_dirty(flags)
+
+    @staticmethod
+    def _fp_minmax(fmt, a, b, want_max):
+        flags = 0
+        for x in (a, b):
+            if x["kind"] == "nan" and not x["quiet"]:
+                flags |= FP_FLAG["NV"]
+        if a["kind"] == "nan" and b["kind"] == "nan":
+            return _fp_nan(fmt), flags
+        if a["kind"] == "nan":
+            return _fp_box(fmt, b["raw"]), flags
+        if b["kind"] == "nan":
+            return _fp_box(fmt, a["raw"]), flags
+        cmp = _fp_compare(fmt, a, b)
+        if cmp == 0:
+            # Only -0/+0 can compare equal with different bits:
+            # FMIN gives -0, FMAX gives +0.
+            if a["kind"] == "zero" and a["sign"] != b["sign"]:
+                return _fp_zero(fmt, 0 if want_max else 1), flags
+            return _fp_box(fmt, a["raw"]), flags
+        pick_a = cmp > 0 if want_max else cmp < 0
+        return _fp_box(fmt, a["raw"] if pick_a else b["raw"]), flags
 
     def _system(self, funct15, rd, rs1, pc, word):
         """Returns next PC (ERET redirects; others fall through)."""
@@ -663,6 +1323,10 @@ class F64:
             raise Trap(CAUSE["ILLEGAL"], pc, word)
         if self.mode == "U" and name not in CSR_U_ACCESSIBLE:
             raise Trap(CAUSE["ILLEGAL"], pc, word)
+        if name == "fcsr" and not (self.csrs["sstatus"] & SSTATUS["FS"]):
+            # FP state is off: fcsr access traps like an FP
+            # instruction (lazy-save coherence, DECISIONS #14).
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
         old = self._csr_read(name)
         src = rs1 if op >= OP["CSRRWI"] else self.regs[rs1]  # imm5 forms
         writes = not (op in (OP["CSRRS"], OP["CSRRC"],
@@ -677,6 +1341,8 @@ class F64:
             else:
                 new = old & ~src
             self._csr_write(name, new)
+            if name == "fcsr":
+                self._fp_dirty()
         self._wr(rd, old, pc)
 
     def _alu_r(self, funct, a, b, rs2_field, pc, word):
@@ -970,7 +1636,7 @@ def self_test():
     expect_trap([0], CAUSE["ILLEGAL"], "zero word illegal")
     expect_trap([(0x7F << 25)], CAUSE["ILLEGAL"], "reserved opcode illegal")
     expect_trap([enc_r("FP_R", 1, 2, 3, 0)], CAUSE["ILLEGAL"],
-                "FP_R is a stub -> illegal for now")
+                "FP traps illegal while sstatus.FS = 0 (reset)")
     expect_trap([enc_r("V_R", 1, 2, 3, 0)], CAUSE["ILLEGAL"],
                 "V_R is a stub -> illegal for now")
     expect_trap([enc_r("AMO", 1, 2, 3, 0)], CAUSE["ILLEGAL"],
@@ -1198,10 +1864,11 @@ def self_test():
     ])
     check(cpu.regs[10] == (1 << IRQ["SS"]), "sip writable bit is SS only")
 
-    # New CSRs: sarch=0 read-only, U-mode CSR rules, CFREEZE.
+    # New CSRs: sarch read-only, U-mode CSR rules, CFREEZE.
     cpu = _run_words([enc_i("CSRRS", 10, 0, CSR["sarch"]),
                       enc_i("CSRRS", 11, 0, CSR["hartid"])])
-    check(cpu.regs[10] == 0, "sarch=0 (no FP/SIMD/atomics/crypto, VLEN 0)")
+    check(cpu.regs[10] == SARCH,
+          "sarch reports FP present, no SIMD/atomics/crypto, VLEN 0")
     check(cpu.regs[11] == 0, "hartid=0")
     expect_trap([enc_i("CSRRW", 1, 2, CSR["sarch"])],
                 CAUSE["ILLEGAL"], "sarch is read-only")
@@ -1229,6 +1896,247 @@ def self_test():
     check(cpu.regs[10] == cpu.regs[11] == cpu.regs[12],
           "CFREEZE freezes cycle/time")
     check(cpu.regs[13] > cpu.regs[11], "counters resume after CFREEZE clear")
+
+    # ---- Stage 4a: scalar FP -------------------------------------------
+    import random as _random
+    import struct as _struct
+
+    def d2b(x):
+        return _struct.unpack("<Q", _struct.pack("<d", x))[0]
+
+    def s2b(x):
+        return _struct.unpack("<I", _struct.pack("<f", x))[0]
+
+    def fp_run(words, vregs=None, fcsr=0, mem=None):
+        cpu = F64(mem_size=1 << 20)
+        cpu.csrs["sstatus"] = SSTATUS["FS"]       # FS = Initial (1)
+        cpu.csrs["fcsr"] = fcsr
+        for i, v in (vregs or {}).items():
+            cpu.vregs[i] = v
+        cpu.load_program(words
+                         + [enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])])
+        if mem:
+            for addr, val, size in mem:
+                cpu.mem[addr:addr + size] = val.to_bytes(size, "little")
+        assert cpu.run() == "ebreak"
+        return cpu
+
+    # Basic f64 arithmetic, exact results, FS goes Dirty.
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 2),
+                  enc_fp_r("FMUL", 4, 1, 2),
+                  enc_fp_r("FSUB", 5, 2, 1),
+                  enc_fp_r("FDIV", 6, 2, 1),
+                  enc_fp_r("FSQRT", 7, 2, 0)],
+                 {1: d2b(1.5), 2: d2b(2.25)})
+    check(cpu.vregs[3] == d2b(3.75), "FADD.D 1.5+2.25")
+    check(cpu.vregs[4] == d2b(3.375), "FMUL.D 1.5*2.25")
+    check(cpu.vregs[5] == d2b(0.75), "FSUB.D 2.25-1.5")
+    check(cpu.vregs[6] == d2b(1.5), "FDIV.D 2.25/1.5")
+    check(cpu.vregs[7] == d2b(1.5), "FSQRT.D 2.25")
+    check(cpu.csrs["fcsr"] == 0, "exact FP ops set no flags")
+    check(cpu.csrs["sstatus"] & SSTATUS["FS"] == SSTATUS["FS"],
+          "FP instruction sets FS Dirty")
+
+    # Rounding modes on an exact tie: 1 + 2**-53.
+    tie = {1: d2b(1.0), 2: d2b(2.0 ** -53)}
+    for rm, want in (("RNE", d2b(1.0)), ("RMM", d2b(1.0) + 1),
+                     ("RTZ", d2b(1.0)), ("RUP", d2b(1.0) + 1),
+                     ("RDN", d2b(1.0))):
+        cpu = fp_run([enc_fp_r("FADD", 3, 1, 2, rm=rm)], tie)
+        check(cpu.vregs[3] == want, f"FADD.D tie rounding {rm}")
+        check(cpu.csrs["fcsr"] == FP_FLAG["NX"], f"tie {rm} sets NX")
+    # Dynamic rounding from fcsr (RUP), static field overrides it.
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 2)], tie, fcsr=3 << 5)
+    check(cpu.vregs[3] == d2b(1.0) + 1, "dynamic rounding from fcsr")
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 2, rm="RTZ")], tie,
+                 fcsr=3 << 5)
+    check(cpu.vregs[3] == d2b(1.0), "static rounding overrides fcsr")
+
+    # Invalid / divide-by-zero / canonical NaN.
+    cpu = fp_run([enc_fp_r("FDIV", 3, 1, 2),
+                  enc_fp_r("FDIV", 4, 2, 2),
+                  enc_fp_r("FSQRT", 5, 6, 0),
+                  enc_fp_r("FMUL", 7, 8, 2)],
+                 {1: d2b(1.0), 2: 0, 6: d2b(-1.0),
+                  8: 0x7FF0000000000000})
+    check(cpu.vregs[3] == 0x7FF0000000000000, "1/0 = +inf")
+    check(cpu.vregs[4] == 0x7FF8000000000000, "0/0 = canonical qNaN")
+    check(cpu.vregs[5] == 0x7FF8000000000000, "sqrt(-1) = canonical qNaN")
+    check(cpu.vregs[7] == 0x7FF8000000000000, "inf*0 = canonical qNaN")
+    check(cpu.csrs["fcsr"] == FP_FLAG["DZ"] | FP_FLAG["NV"],
+          "DZ and NV flags accumulate")
+
+    # Subnormals exact by default; underflow tininess after rounding;
+    # FTZ flushes inputs and outputs only when opted in.
+    minsub = 1
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 1)], {1: minsub})
+    check(cpu.vregs[3] == 2 and cpu.csrs["fcsr"] == 0,
+          "subnormal + subnormal exact, no flags")
+    cpu = fp_run([enc_fp_r("FDIV", 3, 1, 2)], {1: minsub, 2: d2b(2.0)})
+    check(cpu.vregs[3] == 0
+          and cpu.csrs["fcsr"] == FP_FLAG["UF"] | FP_FLAG["NX"],
+          "minsub/2 rounds to zero, UF|NX")
+    cpu = fp_run([enc_fp_r("FDIV", 3, 1, 2, rm="RUP")],
+                 {1: minsub, 2: d2b(2.0)})
+    check(cpu.vregs[3] == minsub
+          and cpu.csrs["fcsr"] == FP_FLAG["UF"] | FP_FLAG["NX"],
+          "minsub/2 RUP rounds to minsub, UF|NX")
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 1)], {1: minsub},
+                 fcsr=1 << 8)
+    check(cpu.vregs[3] == 0 and cpu.csrs["fcsr"] == (1 << 8),
+          "FTZ flushes subnormal inputs to zero")
+    cpu = fp_run([enc_fp_r("FDIV", 3, 1, 2)],
+                 {1: 0x0010000000000000, 2: d2b(2.0)}, fcsr=1 << 8)
+    check(cpu.vregs[3] == 0
+          and cpu.csrs["fcsr"] == (1 << 8) | FP_FLAG["UF"]
+          | FP_FLAG["NX"], "FTZ flushes subnormal output, UF|NX")
+
+    # Overflow: RNE to inf, RTZ to largest finite, OF|NX either way.
+    maxfin = 0x7FEFFFFFFFFFFFFF
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 1)], {1: maxfin})
+    check(cpu.vregs[3] == 0x7FF0000000000000
+          and cpu.csrs["fcsr"] == FP_FLAG["OF"] | FP_FLAG["NX"],
+          "overflow RNE -> inf, OF|NX")
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 1, rm="RTZ")], {1: maxfin})
+    check(cpu.vregs[3] == maxfin
+          and cpu.csrs["fcsr"] == FP_FLAG["OF"] | FP_FLAG["NX"],
+          "overflow RTZ -> max finite, OF|NX")
+
+    # FMA family, exact single rounding, invalid product.
+    cpu = fp_run([enc_fp_r3("FMADD", 4, 1, 2, 3),
+                  enc_fp_r3("FMSUB", 5, 1, 2, 3),
+                  enc_fp_r3("FNMADD", 6, 1, 2, 3),
+                  enc_fp_r3("FNMSUB", 7, 1, 2, 3)],
+                 {1: d2b(1.5), 2: d2b(2.0), 3: d2b(0.25)})
+    check(cpu.vregs[4] == d2b(3.25), "FMADD 1.5*2+0.25")
+    check(cpu.vregs[5] == d2b(2.75), "FMSUB 1.5*2-0.25")
+    check(cpu.vregs[6] == d2b(-2.75), "FNMADD -(1.5*2)+0.25")
+    check(cpu.vregs[7] == d2b(-3.25), "FNMSUB -(1.5*2)-0.25")
+    # (1+2**-52)*1 - 2**-54 = 1 + 3*2**-54 exactly, which rounds
+    # up to 1+2**-52 with NX: the addend is not pre-rounded.
+    cpu = fp_run([enc_fp_r3("FMSUB", 4, 1, 2, 3)],
+                 {1: d2b(1.0) + 1, 2: d2b(1.0), 3: d2b(2.0 ** -54)})
+    check(cpu.vregs[4] == d2b(1.0) + 1
+          and cpu.csrs["fcsr"] == FP_FLAG["NX"],
+          "FMA single rounding (inexact, rounds up)")
+
+    # f32 NaN-boxing, unboxed operand reads as canonical qNaN.
+    cpu = fp_run([enc_fp_r("FADD", 3, 1, 2, fmt="S"),
+                  enc_fp_r("FADD", 4, 5, 2, fmt="S")],
+                 {1: _fp_box(0, s2b(1.5)), 2: _fp_box(0, s2b(2.25)),
+                  5: s2b(1.5)})          # not boxed: upper bits zero
+    check(cpu.vregs[3] == _fp_box(0, s2b(3.75)), "FADD.S NaN-boxed")
+    check(cpu.vregs[4] == _fp_box(0, 0x7FC00000),
+          "unboxed f32 operand reads as canonical qNaN")
+
+    # Conversions: saturating, NaN, rounding, int->fp.
+    cpu = fp_run([enc_fp_mv("FCVT.L.D", 10, 1),
+                  enc_fp_mv("FCVT.L.D", 11, 2),
+                  enc_fp_mv("FCVT.W.D", 12, 3),
+                  enc_fp_mv("FCVT.LU.D", 13, 4),
+                  enc_fp_mv("FCVT.D.L", 5, 14),
+                  enc_fp_mv("FCVT.S.D", 6, 1),
+                  enc_fp_mv("FCVT.D.S", 7, 6)],
+                 {1: d2b(1e300), 2: 0x7FF8000000000000, 3: d2b(-2.5),
+                  4: d2b(-1.0)})
+    cpu.regs[14] = 0                   # (set after run; see below)
+    check(cpu.regs[10] == (1 << 63) - 1, "FCVT.L.D saturates high")
+    check(cpu.regs[11] == (1 << 63) - 1, "FCVT.L.D NaN -> max")
+    check(cpu.regs[12] == (-2) & MASK64, "FCVT.W.D -2.5 RNE ties-even")
+    check(cpu.regs[13] == 0, "FCVT.LU.D -1 saturates low")
+    check(cpu.csrs["fcsr"] == FP_FLAG["NV"] | FP_FLAG["NX"]
+          | FP_FLAG["OF"], "conversion NV/NX/OF flags")
+    check(cpu.vregs[6] == _fp_box(0, 0x7F800000),
+          "FCVT.S.D 1e300 overflows to f32 inf")
+    cpu = fp_run([enc_u("LI20", 14, -12345),
+                  enc_fp_mv("FCVT.D.L", 5, 14),
+                  enc_fp_mv("FCVT.S.W", 6, 14)])
+    check(cpu.vregs[5] == d2b(-12345.0), "FCVT.D.L")
+    check(cpu.vregs[6] == _fp_box(0, s2b(-12345.0)), "FCVT.S.W")
+
+    # Compare / min / max / sign-inject / class / bit moves.
+    cpu = fp_run([enc_fp_r("FEQ", 10, 1, 2),
+                  enc_fp_r("FLT", 11, 1, 2),
+                  enc_fp_r("FLE", 12, 2, 1),
+                  enc_fp_r("FMIN", 3, 4, 5),
+                  enc_fp_r("FMAX", 6, 4, 5),
+                  enc_fp_r("FSGNJN", 7, 1, 2),
+                  enc_fp_mv("FCLASS.D", 13, 4),
+                  enc_fp_mv("FMV.X.D", 14, 1),
+                  enc_fp_mv("FMV.D.X", 8, 14),
+                  enc_fp_mv("FMV.X.W", 15, 9)],
+                 {1: d2b(1.5), 2: d2b(-2.5), 4: 1 << 63, 5: 0,
+                  9: _fp_box(0, 0xBF800000)})
+    check(cpu.regs[10] == 0 and cpu.regs[11] == 0
+          and cpu.regs[12] == 1, "FEQ/FLT/FLE")
+    check(cpu.vregs[3] == 1 << 63, "FMIN(-0,+0) = -0")
+    check(cpu.vregs[6] == 0, "FMAX(-0,+0) = +0")
+    check(cpu.vregs[7] == d2b(1.5), "FSGNJN flips sign bit")
+    check(cpu.regs[13] == 1 << 3, "FCLASS.D -0")
+    check(cpu.regs[14] == d2b(1.5) and cpu.vregs[8] == d2b(1.5),
+          "FMV.X.D / FMV.D.X round trip")
+    check(cpu.regs[15] == (-1082130432) & MASK64,
+          "FMV.X.W sign-extends")
+
+    # FP loads/stores and addressing traps.
+    cpu = fp_run([enc_u("LI20", 10, 0x4000),
+                  enc_i("FLD", 1, 10, 0),
+                  enc_i("FLW", 2, 10, 8),
+                  enc_s("FSD", 1, 10, 16),
+                  enc_s("FSW", 2, 10, 24)],
+                 mem=[(0x4000, d2b(3.25), 8), (0x4008, s2b(-0.5), 4)])
+    check(cpu.vregs[1] == d2b(3.25), "FLD")
+    check(cpu.vregs[2] == _fp_box(0, s2b(-0.5)), "FLW NaN-boxes")
+    check(int.from_bytes(cpu.mem[0x4010:0x4018], "little") == d2b(3.25),
+          "FSD stores low 64 bits")
+    check(int.from_bytes(cpu.mem[0x4018:0x401C], "little") == s2b(-0.5),
+          "FSW stores low 32 bits")
+    expect_trap([enc_u("LI20", 1, SSTATUS["FS"]),
+                 enc_i("CSRRW", 0, 1, CSR["sstatus"]),
+                 enc_u("LI20", 10, 0x4004),
+                 enc_i("FLD", 1, 10, 0)],
+                CAUSE["MISALIGNED_LOAD"], "misaligned FLD traps")
+    expect_trap([enc_i("CSRRS", 10, 0, CSR["fcsr"])],
+                CAUSE["ILLEGAL"], "fcsr access traps while FS = 0")
+
+    # Random cross-check vs Python float (f64 RNE) and struct f32.
+    # Python's float arithmetic is IEEE binary64 RNE on this
+    # platform, an independent oracle for the basic operations.
+    rng = _random.Random(0xF64)
+    def rand_finite(fmt):
+        while True:
+            bits = rng.getrandbits(64 if fmt else 32)
+            p, emin, emax, bias, nbits = _FP_FMT[fmt]
+            efield = (bits >> (p - 1)) & ((1 << (nbits - p)) - 1)
+            if efield not in (0, (1 << (nbits - p)) - 1):
+                return bits
+    for trial in range(240):
+        fmt = trial % 2
+        ab, bb = rand_finite(fmt), rand_finite(fmt)
+        name = ("FADD", "FSUB", "FMUL", "FDIV")[trial % 4]
+        cpu = fp_run([enc_fp_r(name, 3, 1, 2,
+                               fmt="D" if fmt else "S")],
+                     {1: _fp_box(fmt, ab), 2: _fp_box(fmt, bb)})
+        if fmt:
+            x = _struct.unpack("<d", _struct.pack("<Q", ab))[0]
+            y = _struct.unpack("<d", _struct.pack("<Q", bb))[0]
+            want = {"FADD": x + y, "FSUB": x - y,
+                    "FMUL": x * y, "FDIV": x / y}[name]
+            want_bits = d2b(want)
+            got = cpu.vregs[3]
+        else:
+            x = _struct.unpack("<f", _struct.pack("<I", ab))[0]
+            y = _struct.unpack("<f", _struct.pack("<I", bb))[0]
+            want = {"FADD": x + y, "FSUB": x - y,
+                    "FMUL": x * y, "FDIV": x / y}[name]
+            try:
+                want_bits = _fp_box(0, s2b(want))
+            except OverflowError:      # rounds to f32 infinity
+                want_bits = _fp_box(0, 0x7F800000
+                                    | (0x80000000 if want < 0 else 0))
+            got = cpu.vregs[3]
+        check(got == want_bits,
+              f"random {name}.{'D' if fmt else 'S'} #{trial}")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

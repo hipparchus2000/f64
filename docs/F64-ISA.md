@@ -1,15 +1,17 @@
 # f00/64 ("f64") — Instruction Set Architecture, draft v0.1
 
-*18 December 2026. Stage 1 implemented subset: integer core, three-source
-ALU, S/U modes with trap/interrupt dispatch, PMP, UART MMIO and the CSR
-file below, in the golden model (`golden/f64_model.py`) and assembler
-(`golden/f64_asm.py`), both self-tested; RTL is a separate workstream
-and is not assessed by this document. FP/SIMD/atomics/crypto and paging
-remain specified-but-not-implemented (Stage 4+/later) and trap illegal.
-The 11 former open questions are resolved or deferred in
-`docs/DECISIONS.md` (smallest sensible reversible options, flagged for
-Jeff). Where this document and the model disagree, that is a bug in one
-of them — the model is the executable spec for the Stage 1 subset.*
+*18 December 2026. Implemented subset: integer core, three-source
+ALU, S/U modes with trap/interrupt dispatch, PMP, UART MMIO, the CSR
+file below, and (Stage 4a) scalar IEEE 754 binary32/binary64 FP
+(§7), in the golden model (`golden/f64_model.py`), assembler
+(`golden/f64_asm.py`) and the out-of-order RTL (`rtl/`), all
+diffed against each other. SIMD/atomics/crypto and paging remain
+specified-but-not-implemented (Stage 4b/later) and trap illegal.
+Open questions are resolved or deferred in `docs/DECISIONS.md`
+(smallest sensible reversible options, flagged for Jeff; scalar-FP
+encodings and semantics corners are #14). Where this document and
+the model disagree, that is a bug in one of them — the model is
+the executable spec for the implemented subset.*
 
 Jeff's direction (17–18 Dec 2026): bespoke ISA, 64-bit, out-of-order
 speculative, FP + SIMD, supervisor/user, FPGA first, Rust via Cranelift
@@ -201,12 +203,12 @@ V:  op[31:25] vd[24:20]  vs1[19:15] vs2[14:10] funct[9:3] mask[2:0]
 | 0x24–0x27 | reserved (paired/vector-adjacent LS) | — | illegal |
 | 0x28–0x2D | branches BEQ…BGEU | B | **implemented** |
 | 0x2E / 0x2F | JAL / JALR | J / I | **implemented** |
-| 0x30–0x33 | FLW/FLD/FSW/FSD | I/S | specified, Stage 4+ (traps illegal) |
-| 0x34 / 0x35 / 0x36 | FP_R / FP_R3 (FMA) / FP_MV (convert/move) | R/R3/R | specified, Stage 4+ (traps illegal) |
+| 0x30–0x33 | FLW/FLD/FSW/FSD | I/S | **implemented** (Stage 4a) |
+| 0x34 / 0x35 / 0x36 | FP_R / FP_R3 (FMA) / FP_MV (convert/move) | R/R3/R | **implemented** (Stage 4a) |
 | 0x37 | reserved | — | illegal |
-| 0x38 / 0x39 | VLD / VST (128-bit) | I/S | specified, Stage 4+ (traps illegal) |
-| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | specified, Stage 4+ (traps illegal) |
-| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate) | V/I | specified, Stage 4+ (traps illegal) |
+| 0x38 / 0x39 | VLD / VST (128-bit) | I/S | specified, Stage 4b (traps illegal) |
+| 0x3A / 0x3B | V_R / V_R2 (SIMD arithmetic) | V | specified, Stage 4b (traps illegal) |
+| 0x3C / 0x3D | V_BCAST / V_I (broadcast, immediate) | V/I | specified, Stage 4b (traps illegal) |
 | 0x3E–0x3F | reserved | — | illegal |
 | 0x40 | SYSTEM (ECALL/EBREAK/WFI/ERET/fences) | I | **implemented*** |
 | 0x41–0x46 | CSRRW/CSRRS/CSRRC + immediate forms | I | **implemented** |
@@ -304,7 +306,7 @@ return-address stack per the proposal. The ISA's contribution is
 that branch targets are word-aligned and the branch offset is
 decodable from fixed bit positions.
 
-## 7. Scalar floating point (specified, Stage 4+; traps illegal in Stage 1)
+## 7. Scalar floating point (implemented, Stage 4a)
 
 IEEE 754 binary32 and binary64, in the low half of `v` registers.
 f32 values are NaN-boxed (upper 32 bits all-ones) so a stray f64
@@ -312,21 +314,31 @@ read of an f32 register produces a NaN, not garbage — the RISC-V
 trick, adopted because it works.
 
 - Loads/stores: `FLW FLD FSW FSD`, same addressing as integer.
-- `FP_R` (0x34): funct[9:7] = format (0 = f32, 1 = f64),
-  funct[6:4] = rounding mode (7 = dynamic from `fcsr`),
-  funct[3:0] = operation: FADD FSUB FMUL FDIV FSQRT FMIN FMAX
-  FEQ FLT FLE FSGNJ FSGNJN FSGNJX. Comparisons write a GPR (0/1).
+- `FP_R` (0x34): funct[9:7] = format (0 = f32, 1 = f64, else
+  illegal), funct[6:4] = rounding mode (0 RNE, 1 RTZ, 2 RDN,
+  3 RUP, 4 RMM, 7 = dynamic from `fcsr`; 5/6 illegal),
+  funct[3:0] = operation in this order: FADD FSUB FMUL FDIV FSQRT
+  FMIN FMAX FEQ FLT FLE FSGNJ FSGNJN FSGNJX (13–15 illegal).
+  Comparisons write a GPR (0/1); FSQRT's rs2 field must be 0.
 - `FP_R3` (0x35): fused multiply-add family FMADD/FMSUB/FNMADD/
-  FNMSUB, funct[4] = format, funct[3:2] = variant, always dynamic
-  rounding (the encoding has no room for a rounding field, and FMA
-  with static rounding is vanishingly rare in LenaOS code).
+  FNMSUB, funct[4] = format, funct[3:2] = variant in that order,
+  funct[1:0] must be 0, always dynamic rounding (the encoding has
+  no room for a rounding field, and FMA with static rounding is
+  vanishingly rare in LenaOS code).
 - `FP_MV` (0x36): conversions and moves — FCVT between f32/f64,
   FCVT to/from i32/u32/i64/u64 (**saturating** on overflow/NaN, the
   JS `ToInt32`-adjacent behaviour LenaOS wants; exact JS semantics
-  are a library matter, saturation is the right primitive),
-  FMV.X.D / FMV.D.X / FMV.X.W / FMV.W.X bit moves, FCLASS.
-- `fcsr`: exception flags NV/DZ/OF/UF/NX [4:0], rounding mode [7:5]
-  (RNE default; RTZ/RDN/RUP/RMM available), FTZ bit [8].
+  are a library matter, saturation is the right primitive; NaN
+  converts to the destination maximum, W/WU results sign-extend
+  from bit 31), FMV.X.D / FMV.D.X / FMV.X.W / FMV.W.X bit moves
+  (FMV.X.W sign-extends), FCLASS (RISC-V mask bit order).
+  Encoding: funct[9:7] = rounding mode, funct[6:0] = operation
+  (table in DECISIONS #14), rs2 field must be 0.
+- `fcsr`: exception flags NV/DZ/OF/UF/NX at bits [4]/[3]/[2]/[1]/[0],
+  rounding mode [7:5] (RNE default; RTZ/RDN/RUP/RMM available),
+  FTZ bit [8]. NaN results are the canonical positive quiet NaN;
+  underflow is tininess-after-rounding. Semantics corners are
+  DECISIONS #14.
 - **Subnormals**: full IEEE support is the ISA requirement.
   Flush-to-zero is available only as the explicit `fcsr.FTZ` opt-in,
   default off, so results are reproducible across implementations.
@@ -334,11 +346,14 @@ trick, adopted because it works.
   trap-and-emulate in S mode provided the architectural result is
   identical — determinism is the requirement, not the mechanism.
   *(DECISIONS #4: IEEE semantics, trap-and-emulate allowed, FTZ opt-in.)*
-- FP instructions trap as illegal if `sstatus.FS` = 0, letting
-  LenaOS lazy-save FP state per app (or detect FP use in sandboxed
-  apps that should not have it). Same for vector with `sstatus.VS`.
+- FP instructions trap as illegal if `sstatus.FS` = 0 (the reset
+  state), letting LenaOS lazy-save FP state per app (or detect FP
+  use in sandboxed apps that should not have it); `fcsr` CSR access
+  traps likewise. Any nonzero FS enables FP, and a committed FP
+  instruction sets FS = 3 (Dirty). Same for vector with
+  `sstatus.VS` when SIMD lands.
 
-## 8. SIMD — 128-bit vectors (specified, Stage 4+; traps illegal in Stage 1)
+## 8. SIMD — 128-bit vectors (specified, Stage 4b; traps illegal for now)
 
 32 × 128-bit registers (§2), 8 mask registers, `k0` = all-ones.
 128-bit is the FPGA-sweet width: one DSP-friendly datapath, 16 int8
@@ -565,7 +580,7 @@ numbering echoes RISC-V supervisor space deliberately.
 | `pmpaddr0–7` | 0x3B0–0x3B7 | PMP region addresses |
 | `cycle` / `time` / `instret` | 0xC00–0xC02 | counters, read-only, U-readable |
 | `hartid` | 0xF14 | core id (0 until SMP) |
-| `sarch` | 0xF15 | feature discovery, read-only: FP/SIMD/atomics/crypto present, VLEN (Stage 1 value 0) |
+| `sarch` | 0xF15 | feature discovery, read-only: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto, bits[15:8] VLEN bytes (Stage 4a value 0x0001) |
 
 System instructions (opcode 0x40, funct in imm15): `ECALL` (0),
 `EBREAK` (1), `WFI` (2), `ERET` (3), `FENCE` (4), `FENCE.I` (5),
@@ -576,8 +591,8 @@ maintain lines inside its PMP regions; violation traps store
 access fault (cause 7), `stval` = address. Other selectors are
 NOPs.
 
-The Stage 1 golden model implements this CSR file (including
-`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0),
+The golden model implements this CSR file (including
+`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0x0001),
 read-only/unknown-CSR traps, U-mode CSR rules (`s*`/privileged CSRs
 trap illegal in U; `fcsr`/`cycle`/`time`/`instret`/`hartid`/`sarch`
 are U-readable), mode switching, ERET, interrupt delivery and PMP.
@@ -639,10 +654,11 @@ encoding around its current internals.
 | Integer ALU/imm/load/store/branch/jump | specified | **implemented** | **implemented** |
 | ALU_R3 (ADDC/SUBB/MADD) | specified | **implemented** | **implemented** |
 | ECALL/EBREAK/ERET, S/U modes, trap + interrupt dispatch | specified | **implemented** (dispatch opt-in) | implemented |
-| CSR file (incl. stimecmp, PMP CSRs, sarch=0) | specified | **implemented** | implemented |
+| CSR file (incl. stimecmp, PMP CSRs, sarch=0x0001) | specified | **implemented** | implemented |
 | PMP (8 regions, TOR/NAPOT, lock) | specified | **implemented** | n/a (CSR writes) |
 | UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | n/a (loads/stores) |
-| FP, SIMD, atomics, crypto | specified | trap illegal (Stage 4+) | reject mnemonic |
+| Scalar FP (§7) | specified | **implemented** (Stage 4a) | **implemented** |
+| SIMD, atomics, crypto | specified | trap illegal (Stage 4b+) | reject mnemonic |
 | Paging, TLB | specified | absent (flat memory + PMP) | n/a |
 | Memory model | TSO specified | single-threaded, trivially TSO | n/a |
 

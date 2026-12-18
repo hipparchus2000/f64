@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHDL harness for the f64 Stage 3 RTL (OOO core + I/D caches).
+"""GHDL harness for the f64 RTL (OOO core + caches + scalar FP).
 
 Run one program:
     python3 tools/ghdl_harness.py --hex prog.hex [--input-hex 5a]
@@ -19,10 +19,11 @@ Directed .hex/.input.hex/.expected.json files are (re)generated under
 rtl/tests/ by the self-test, using the golden model's encoders.
 Randomised programs are generated on the fly from fixed seeds and diffed
 against golden/f64_model.py: all 32 registers plus the full per-commit
-trace (PC, rd, value) the core writes to f64_commit_trace.txt in its
-working directory, compared against the golden model stepping one
-instruction at a time.  They avoid traps/MMIO/CSRs, which the seed
-golden model does not dispatch.
+trace (PC, rd, value; rd = 32+vd for FP writes) the core writes to
+f64_commit_trace.txt in its working directory, compared against the
+golden model stepping one instruction at a time.  Randomised
+programs mix integer and scalar FP work (FS enabled, interesting FP
+constants seeded, fcsr read back at the end); they avoid traps/MMIO.
 """
 
 import argparse
@@ -40,7 +41,8 @@ sys.path.insert(0, str(ROOT / "golden"))
 
 from f64_model import (  # noqa: E402
     CSR, F64, FUNCT_ALU, MASK64, NOP, SYS_FUNCT, UNARY_ALU, Trap,
-    enc_alu_r, enc_b, enc_i, enc_j, enc_r, enc_s, enc_u,
+    enc_alu_r, enc_b, enc_fp_mv, enc_fp_r, enc_fp_r3, enc_i, enc_j,
+    enc_r, enc_s, enc_u,
 )
 
 EBREAK = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
@@ -453,15 +455,19 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 3, 21: 3, 22: 11}}))
 
-    # 10. CSR rules: unknown/RO-write illegal, sarch/hartid zero,
-    #     fcsr storage, CFREEZE freezes cycle counter.
+    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP,
+    #     hartid zero, fcsr traps while FS = 0 then stores once FS
+    #     is enabled, CFREEZE freezes cycle counter.
     p = Prog()
     p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
     p.emit(enc_i("CSRRW", 5, 5, 0x777))                 # unknown: illegal
     p.emit(enc_i("ADDI", 22, 22, 1))
     p.emit(csrrw(5, "cycle", 5))                        # RO write: illegal
     p.emit(enc_i("ADDI", 22, 22, 10))
-    p.emit(csrrs(7, 0xF15)).emit(csrrs(8, "hartid"))    # both zero
+    p.emit(csrrs(7, 0xF15)).emit(csrrs(8, "hartid"))    # sarch=1, hartid=0
+    p.emit(csrrs(10, "fcsr"))                           # FS=0: illegal
+    p.emit(enc_i("ADDI", 22, 22, 100))
+    p.li20(2, 32).emit(csrrw(0, "sstatus", 2))          # FS = Initial
     p.li20(9, 0x155).emit(csrrw(0, "fcsr", 9))
     p.emit(csrrs(10, "fcsr"))                           # 0x155 & 0x1FF
     p.emit(csrrs(11, "cycle"))
@@ -478,8 +484,8 @@ def directed_programs():
     progs.append(dict(
         name="csr_rules", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
-                  "regs": {7: 0, 8: 0, 10: 0x155, 14: 0,
-                           20: 3, 21: 3, 22: 11}}))
+                  "regs": {7: 1, 8: 0, 10: 0x155, 14: 0,
+                           20: 4, 21: 3, 22: 111}}))
 
     # 11. Misaligned fetch via JALR (cause 0, sepc = target), handler
     #     redirects sepc to a resume label; divide corners.
@@ -948,6 +954,228 @@ def directed_programs():
         expected={"halted": 1, "cause": 3, "uart": "Y",
                   "dcache_hits": 0, "dcache_misses": 0}))
 
+    # 31. Scalar FP basic (Stage 4a): FS enable, FLD/FADD/FSUB/FMUL/
+    #     FDIV/FSQRT/FMA/FMIN/FMAX/compare/sign/conversions/moves/
+    #     class, results dumped to GPRs, fcsr read back.  Commit
+    #     trace diffed against the golden model (FP writes trace as
+    #     rd = 32+vd).
+    import struct as _st
+    d2b = lambda x: _st.unpack("<Q", _st.pack("<d", x))[0]
+    s2b = lambda x: _st.unpack("<I", _st.pack("<f", x))[0]
+    box = lambda b: 0xFFFFFFFF00000000 | b
+
+    def data64(p, value):
+        p.emit(value & 0xFFFFFFFF).emit((value >> 32) & 0xFFFFFFFF)
+        return p
+
+    def enable_fs(p, reg=28):
+        return p.li20(reg, 32).emit(csrrw(0, "sstatus", reg))
+
+    def align8(p):
+        if len(p.words) % 2:
+            p.emit(NOP)
+        return p
+
+    p = Prog()
+    enable_fs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_i("FLD", 1, 10, 0))                      # 1.5
+    p.emit(enc_i("FLD", 2, 10, 8))                      # -2.25
+    p.emit(enc_i("FLD", 9, 10, 16))                     # 6.25
+    p.emit(enc_fp_r("FADD", 3, 1, 2))
+    p.emit(enc_fp_r("FSUB", 4, 1, 2))
+    p.emit(enc_fp_r("FMUL", 5, 1, 2))
+    p.emit(enc_fp_r("FDIV", 6, 2, 1))
+    p.emit(enc_fp_r("FSQRT", 7, 9, 0))
+    p.emit(enc_fp_r3("FMADD", 8, 1, 1, 2))
+    p.emit(enc_fp_r("FMIN", 11, 1, 2))
+    p.emit(enc_fp_r("FMAX", 12, 1, 2))
+    p.emit(enc_fp_r("FEQ", 20, 1, 1))
+    p.emit(enc_fp_r("FLT", 21, 2, 1))
+    p.emit(enc_fp_r("FLE", 22, 1, 2))
+    p.emit(enc_fp_r("FSGNJN", 13, 1, 2))
+    p.emit(enc_fp_mv("FCVT.L.D", 23, 3))
+    p.emit(enc_fp_mv("FCVT.S.D", 14, 1))
+    p.emit(enc_fp_mv("FCLASS.D", 24, 2))
+    for vd, rd in ((3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8),
+                   (11, 11), (12, 12), (13, 13), (14, 14)):
+        p.emit(enc_fp_mv("FMV.X.D", rd, vd))
+    p.emit(csrrs(15, "fcsr"))
+    p.emit(EBREAK)
+    align8(p)
+    p.label("vals")
+    data64(p, d2b(1.5)); data64(p, d2b(-2.25)); data64(p, d2b(6.25))
+    progs.append(dict(
+        name="fp_basic", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {3: d2b(-0.75), 4: d2b(3.75), 5: d2b(-3.375),
+                           6: d2b(-1.5), 7: d2b(2.5), 8: d2b(0.0),
+                           11: d2b(-2.25), 12: d2b(1.5), 13: d2b(1.5),
+                           14: box(s2b(1.5)), 15: 0x01,
+                           20: 1, 21: 1, 22: 0, 23: (-1) & MASK64,
+                           24: 1 << 1}}))
+
+    # 32. FP edge cases: rounding modes on a tie, inf/NaN/subnormal,
+    #     overflow, FTZ, saturating conversions, dynamic rounding.
+    p = Prog()
+    enable_fs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_i("FLD", 1, 10, 0))                      # 1.0
+    p.emit(enc_i("FLD", 2, 10, 8))                      # 2^-53
+    p.emit(enc_fp_r("FADD", 3, 1, 2, rm="RNE"))         # tie -> 1.0
+    p.emit(enc_fp_r("FADD", 4, 1, 2, rm="RMM"))         # tie -> 1+ulp
+    p.emit(enc_fp_r("FADD", 5, 1, 2, rm="RDN"))         # -> 1.0
+    p.li20(28, 3 << 5).emit(csrrw(0, "fcsr", 28))       # dyn RUP
+    p.emit(enc_fp_r("FADD", 6, 1, 2))                   # -> 1+ulp
+    p.li20(28, 0).emit(csrrw(0, "fcsr", 28))            # clear flags/rm
+    p.emit(enc_i("FLD", 7, 10, 16))                     # +inf
+    p.emit(enc_i("FLD", 8, 10, 24))                     # 0
+    p.emit(enc_fp_r("FDIV", 9, 1, 8))                   # +inf DZ
+    p.emit(enc_fp_r("FDIV", 11, 8, 8))                  # qNaN NV
+    p.emit(enc_fp_r("FMUL", 12, 7, 8))                  # qNaN NV
+    p.emit(enc_i("FLD", 13, 10, 32))                    # min subnormal
+    p.emit(enc_fp_r("FADD", 14, 13, 13))                # exact 2*minsub
+    p.emit(enc_i("FLD", 15, 10, 40))                    # max finite
+    p.emit(enc_fp_r("FADD", 16, 15, 15))                # inf OF|NX
+    p.emit(enc_fp_r("FADD", 17, 15, 15, rm="RTZ"))      # max finite
+    p.li20(28, 1 << 8).emit(csrrw(0, "fcsr", 28))       # FTZ on
+    p.emit(enc_fp_r("FADD", 18, 13, 13))                # flushed to 0
+    p.li20(28, 0).emit(csrrw(0, "fcsr", 28))            # FTZ off, clear
+    p.emit(enc_fp_mv("FCVT.L.D", 20, 7))                # inf -> max, NV
+    p.emit(enc_fp_mv("FCVT.LU.D", 21, 11))              # NaN -> max, NV
+    p.emit(enc_fp_mv("FCVT.W.D", 22, 2))                # tiny -> 0, NX
+    for vd, rd in ((3, 3), (4, 4), (5, 5), (6, 6), (9, 9), (11, 11),
+                   (12, 12), (14, 14), (16, 16), (17, 17), (18, 18)):
+        p.emit(enc_fp_mv("FMV.X.D", rd, vd))
+    p.emit(csrrs(19, "fcsr"))
+    p.emit(EBREAK)
+    align8(p)
+    p.label("vals")
+    data64(p, d2b(1.0)); data64(p, 0x3CA0000000000000)
+    data64(p, 0x7FF0000000000000); data64(p, 0)
+    data64(p, 1); data64(p, 0x7FEFFFFFFFFFFFFF)
+    progs.append(dict(
+        name="fp_edge", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {3: d2b(1.0), 4: d2b(1.0) + 1, 5: d2b(1.0),
+                           6: d2b(1.0) + 1, 9: 0x7FF0000000000000,
+                           11: 0x7FF8000000000000,
+                           12: 0x7FF8000000000000, 14: 2,
+                           16: 0x7FF0000000000000,
+                           17: 0x7FEFFFFFFFFFFFFF, 18: 0,
+                           19: 0x11, 20: (1 << 63) - 1,
+                           21: MASK64, 22: 0}}))
+
+    # 33. FS = 0 trap: FP instruction traps illegal, handler enables
+    #     FS and ERETs to the same instruction, which then executes.
+    #     Precise: no FP state changed by the trapping attempt.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20_label(10, "vals")
+    p.emit(enc_i("FLD", 1, 10, 0))                      # traps: FS = 0
+    p.emit(enc_fp_r("FADD", 3, 1, 1))
+    p.emit(enc_fp_mv("FMV.X.D", 20, 3))
+    p.emit(csrrs(21, "sstatus"))                        # FS Dirty now
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(22, "scause"))
+    p.emit(enc_i("ADDI", 23, 23, 1))
+    p.emit(enc_i("ADDI", 28, 0, 3)).branch("BEQ", 22, 28, "halt")
+    p.li20(28, 32).emit(csrrw(0, "sstatus", 28))        # FS = Initial
+    p.emit(ERET)                                        # retry FLD
+    p.label("halt")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    align8(p)
+    p.label("vals")
+    data64(p, d2b(1.5))
+    progs.append(dict(
+        name="fp_fs_trap", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: d2b(3.0), 21: 0x62, 22: 3, 23: 2}}))
+
+    # 34. f32: FLW/FSW, arithmetic, NaN-boxing, unboxed operand,
+    #     conversions both ways, FCLASS.S, FMV.X.W sign extension.
+    p = Prog()
+    enable_fs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_i("FLW", 1, 10, 0))                      # 1.5f
+    p.emit(enc_i("FLW", 2, 10, 4))                      # -2.25f
+    p.emit(enc_fp_r("FADD", 3, 1, 2, fmt="S"))
+    p.emit(enc_fp_r("FMUL", 4, 1, 2, fmt="S"))
+    p.emit(enc_fp_r("FSQRT", 5, 6, 0, fmt="S"))         # v6 = 0 -> +0
+    p.emit(enc_i("LD", 28, 10, 8))                      # unboxed 1.5f bits
+    p.emit(enc_fp_mv("FMV.D.X", 7, 28))                 # raw, not boxed
+    p.emit(enc_fp_r("FADD", 8, 7, 1, fmt="S"))          # canonical qNaN
+    p.emit(enc_fp_mv("FCVT.D.S", 9, 1))
+    p.emit(enc_fp_mv("FCVT.S.D", 11, 9))
+    p.emit(enc_fp_mv("FMV.X.W", 20, 2))                 # sign-extended
+    p.emit(enc_fp_mv("FCLASS.S", 21, 2))
+    p.emit(enc_s("FSW", 3, 10, 16))
+    p.emit(enc_i("LWU", 22, 10, 16))
+    p.emit(enc_fp_mv("FMV.X.D", 23, 3))
+    p.emit(enc_fp_mv("FMV.X.D", 24, 4))
+    p.emit(enc_fp_mv("FMV.X.D", 25, 8))
+    p.emit(enc_fp_mv("FMV.X.D", 26, 9))
+    p.emit(EBREAK)
+    align8(p)
+    p.label("vals")
+    p.emit(s2b(1.5)).emit(s2b(-2.25))
+    data64(p, s2b(1.5))                                 # at offset 8
+    data64(p, 0)                                        # offset 16 scratch
+    progs.append(dict(
+        name="fp_f32", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: _st.unpack("<q", _st.pack(
+                               "<q", _st.unpack("<i", _st.pack(
+                                   "<I", s2b(-2.25)))[0]))[0] & MASK64,
+                           21: 1 << 1, 22: s2b(-0.75),
+                           23: box(s2b(-0.75)), 24: box(s2b(-3.375)),
+                           25: box(0x7FC00000), 26: d2b(1.5)}}))
+
+    # 35. FP in the OOO core: dependence chain + WAW/WAR on v regs
+    #     interleaved with integer work, FSD->FLD store forwarding,
+    #     a wrong-path FP divide-by-zero whose NV/DZ flags must not
+    #     pollute fcsr, and an FP accumulation loop.
+    p = Prog()
+    enable_fs(p)
+    p.li20_label(10, "vals")
+    p.emit(enc_i("FLD", 1, 10, 0))                      # 1.5
+    p.emit(enc_i("FLD", 2, 10, 8))                      # 2.25
+    p.emit(enc_fp_r("FADD", 3, 1, 2))                   # 3.75
+    p.emit(enc_fp_r("FMUL", 3, 3, 1))                   # WAW+RAW: 5.625
+    p.emit(enc_fp_r("FSUB", 4, 3, 2))                   # 3.375
+    p.emit(enc_i("ADDI", 20, 0, 7))                     # integer interleave
+    p.emit(enc_fp_r("FADD", 1, 4, 4))                   # WAR v1: 6.75
+    p.li20(11, 0x4000)
+    p.emit(enc_s("FSD", 1, 11, 0))                      # store 6.75
+    p.emit(enc_i("FLD", 5, 11, 0))                      # forward: 6.75
+    p.emit(enc_fp_r("FADD", 6, 5, 5))                   # 13.5
+    p.branch("BEQ", 0, 0, "skip")
+    p.emit(enc_fp_r("FDIV", 7, 8, 8))                   # wrong path 0/0
+    p.label("skip")
+    p.li20(21, 0).emit(enc_i("ADDI", 22, 0, 10))
+    p.emit(enc_fp_r("FSGNJ", 9, 8, 8))                  # v9 = +0 (acc)
+    p.label("loop")
+    p.emit(enc_fp_r("FADD", 9, 9, 1))                   # acc += 6.75
+    p.emit(enc_i("ADDI", 21, 21, 1))
+    p.branch("BLT", 21, 22, "loop")
+    p.emit(enc_fp_mv("FMV.X.D", 23, 6))
+    p.emit(enc_fp_mv("FMV.X.D", 24, 9))
+    p.emit(csrrs(25, "fcsr"))                           # must be 0
+    p.emit(EBREAK)
+    align8(p)
+    p.label("vals")
+    data64(p, d2b(1.5)); data64(p, d2b(2.25))
+    progs.append(dict(
+        name="fp_ooo", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 7, 21: 10, 23: d2b(13.5),
+                           24: d2b(67.5), 25: 0}}))
+
     return progs
 
 
@@ -955,8 +1183,47 @@ def directed_programs():
 # Randomised safe programs, diffed against the golden model
 # --------------------------------------------------------------------------
 
+def _li64_words(rd, value):
+    """li rd, value expansion (same chunking as the assembler)."""
+    v = value & MASK64
+    words = [enc_u("LI20", rd, (v >> 44) & 0xFFFFF)]
+    for sh in (30, 16, 2):
+        words.append(enc_i("SLLI", rd, rd, 14))
+        chunk = (v >> sh) & 0x3FFF
+        if chunk:
+            words.append(enc_i("ORI", rd, rd, chunk))
+    words.append(enc_i("SLLI", rd, rd, 2))
+    if v & 0x3:
+        words.append(enc_i("ORI", rd, rd, v & 0x3))
+    return words
+
+
+# Interesting scalar-FP bit patterns for seeding v registers:
+# zeros, ones, pi, inf, qNaN, sNaN, min/max subnormal, max finite,
+# the 1+2^-53 tie neighbour, f32-boxed values, random patterns.
+_FP_SEEDS = [
+    0, 1 << 63, 0x3FF0000000000000, 0xBFF0000000000000,
+    0x3FF8000000000000, 0x400921FB54442D18, 0x7FF0000000000000,
+    0xFFF0000000000000, 0x7FF8000000000000, 0x7FF4000000000000,
+    1, 0x000FFFFFFFFFFFFF, 0x0010000000000000,
+    0x7FEFFFFFFFFFFFFF, 0x3CA0000000000000,
+    0xFFFFFFFF3FC00000, 0xFFFFFFFFBF800000,
+    0xFFFFFFFF7F800000, 0xFFFFFFFF00000001,
+]
+
+
 def random_program(rng, n_instr=200):
     words = []
+    # Enable FP (sstatus.FS = Initial) and seed v1..v8 with
+    # interesting constants via FMV.D.X.  r28 is the seed scratch;
+    # it is not in the random GPR pool below.
+    words.append(enc_u("LI20", 28, 32))
+    words.append(csrrw(0, "sstatus", 28))
+    for vd in range(1, 9):
+        seed = rng.choice(_FP_SEEDS) if rng.random() < 0.8 \
+            else rng.getrandbits(64)
+        words += _li64_words(28, seed)
+        words.append(enc_fp_mv("FMV.D.X", vd, 28))
     for r in range(1, 16):
         words.append(enc_u("LI20", r, rng.randint(-(1 << 19), (1 << 19) - 1)
                            & 0xFFFFF))
@@ -973,31 +1240,83 @@ def random_program(rng, n_instr=200):
              ("LW", 4), ("LWU", 4), ("LD", 8)]
     stores = [("SB", 1), ("SH", 2), ("SW", 4), ("SD", 8)]
     branches = ["BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU"]
+    fp_bin = ["FADD", "FSUB", "FMUL", "FDIV", "FMIN", "FMAX",
+              "FSGNJ", "FSGNJN", "FSGNJX"]
+    fp_cmp = ["FEQ", "FLT", "FLE"]
+    fp_fma = ["FMADD", "FMSUB", "FNMADD", "FNMSUB"]
+    fp_mv_gpr = ["FCVT.W.S", "FCVT.WU.S", "FCVT.L.S", "FCVT.LU.S",
+                 "FCVT.W.D", "FCVT.WU.D", "FCVT.L.D", "FCVT.LU.D",
+                 "FMV.X.W", "FMV.X.D", "FCLASS.S", "FCLASS.D"]
+    fp_mv_fp = ["FCVT.S.D", "FCVT.D.S"]
+    fp_from_int = ["FCVT.S.W", "FCVT.S.WU", "FCVT.S.L", "FCVT.S.LU",
+                   "FCVT.D.W", "FCVT.D.WU", "FCVT.D.L", "FCVT.D.LU",
+                   "FMV.W.X", "FMV.D.X"]
+    rms = ["RNE", "RTZ", "RDN", "RUP", "RMM", "DYN"]
     for _ in range(n_instr):
         kind = rng.random()
         rd = rng.randint(1, 15)
-        if kind < 0.40:
+        if kind < 0.30:
             name = rng.choice(alu_names)
             rs2 = 0 if name in UNARY_ALU else rng.choice(pool)
             words.append(enc_alu_r(name, rd, rng.choice(pool), rs2))
-        elif kind < 0.58:
+        elif kind < 0.44:
             words.append(enc_i(rng.choice(imm_ops), rd, rng.choice(pool),
                                rng.randint(-16384, 16383)))
-        elif kind < 0.65:
+        elif kind < 0.50:
             words.append(enc_i(rng.choice(shift_ops), rd, rng.choice(pool),
                                rng.randint(0, 63)))
-        elif kind < 0.70:
+        elif kind < 0.54:
             words.append(enc_u(rng.choice(["LUI", "AUIPC", "LI20"]), rd,
                                rng.randint(0, 0xFFFFF)))
-        elif kind < 0.82:
+        elif kind < 0.63:
             op, size = rng.choice(loads)
             off = rng.randrange(0, 4096 // size) * size
             words.append(enc_i(op, rd, rng.choice([29, 30]), off))
-        elif kind < 0.94:
+        elif kind < 0.72:
             op, size = rng.choice(stores)
             off = rng.randrange(0, 4096 // size) * size
             words.append(enc_s(op, rng.randint(1, 15),
                                rng.choice([29, 30]), off))
+        elif kind < 0.94:
+            # Scalar FP (Stage 4a): arithmetic/FMA/compare/convert/
+            # move/load/store, both formats, all rounding modes.
+            # Valid encodings only, FS stays enabled, fcsr rounding
+            # stays RNE (flags accumulate; read back at the end).
+            vd = rng.randint(0, 12)
+            vs1 = rng.randint(0, 12)
+            vs2 = rng.randint(0, 12)
+            fmt = rng.choice("SD")
+            rm = rng.choice(rms)
+            sub = rng.random()
+            if sub < 0.38:
+                words.append(enc_fp_r(rng.choice(fp_bin), vd, vs1, vs2,
+                                      fmt=fmt, rm=rm))
+            elif sub < 0.46:
+                words.append(enc_fp_r("FSQRT", vd, vs1, 0,
+                                      fmt=fmt, rm=rm))
+            elif sub < 0.56:
+                words.append(enc_fp_r(rng.choice(fp_cmp), rd, vs1, vs2,
+                                      fmt=fmt, rm=rm))
+            elif sub < 0.68:
+                words.append(enc_fp_r3(rng.choice(fp_fma), vd, vs1, vs2,
+                                       rng.randint(0, 12), fmt=fmt))
+            elif sub < 0.78:
+                words.append(enc_fp_mv(rng.choice(fp_mv_gpr), rd, vs1,
+                                       rm=rm))
+            elif sub < 0.86:
+                words.append(enc_fp_mv(rng.choice(fp_mv_fp), vd, vs1,
+                                       rm=rm))
+            elif sub < 0.93:
+                words.append(enc_fp_mv(rng.choice(fp_from_int), vd,
+                                       rng.choice(pool), rm=rm))
+            elif sub < 0.97:
+                op, size = rng.choice([("FLW", 4), ("FLD", 8)])
+                off = rng.randrange(0, 4096 // size) * size
+                words.append(enc_i(op, vd, rng.choice([29, 30]), off))
+            else:
+                op, size = rng.choice([("FSW", 4), ("FSD", 8)])
+                off = rng.randrange(0, 4096 // size) * size
+                words.append(enc_s(op, vs1, rng.choice([29, 30]), off))
         elif kind < 0.96:
             words.append(enc_b(rng.choice(branches), rng.randint(0, 15),
                                rng.randint(0, 15), rng.choice([8, 12, 16])))
@@ -1013,7 +1332,12 @@ def random_program(rng, n_instr=200):
                                   rng.choice([29, 30])))
         else:
             words.append(FENCE_I)
-    words += [NOP] * 8 + [EBREAK]
+    words += [NOP] * 8
+    # Read back accumulated FP flags and one FP register so the
+    # final GPR comparison covers fcsr as well as the trace.
+    words.append(csrrs(15, "fcsr"))
+    words.append(enc_fp_mv("FMV.X.D", 14, 3))
+    words.append(EBREAK)
     return words
 
 

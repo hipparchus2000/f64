@@ -1,0 +1,10 @@
+{
+  "halted": 1,
+  "cause": 3,
+  "regs": {
+    "1": 200,
+    "2": 19900
+  },
+  "mispredicts_max": 4,
+  "cycles_max": 700
+}

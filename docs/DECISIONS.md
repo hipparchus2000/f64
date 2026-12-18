@@ -205,3 +205,46 @@ the ISA left open. **Flagged for Jeff.**
   superscalar/OOO stages will need to revisit it, as they will the
   combinational-read cache arrays (synchronous BRAM read changes hit
   latency).
+
+
+---
+
+## 13. Stage 3 out-of-order core (18 Dec 2026) — rename scheme and serialisation
+
+Implemented in the RTL (see `rtl/README.md` for the full
+description); these are microarchitectural choices, not ISA changes,
+recorded because two of them are easy to second-guess later.
+**Flagged for Jeff.**
+
+- **Rename is ROB-as-rename, not a physical register file.** The RAT
+  maps each architectural register to the ROB tag of its youngest
+  uncommitted writer; values live in ROB entries and the
+  architectural file is written only at commit. A PRF with free list
+  and retirement-RAT/checkpoint recovery would give the same
+  WAW/WAR elimination, but ROB-as-rename needs no free-list
+  accounting and recovery is simply "rebuild the RAT from the
+  surviving ROB", which is much less state to keep consistent in a
+  simulation-grade core. The cost is a wider ROB entry and operand
+  capture at dispatch. Sizes: ROB 96, unified issue queue 32, LSQ
+  32, fetch queue 8, BTB 64, gshare PHT 512 with 9-bit history —
+  masterplan P1 scale, parameterisable later.
+- **Serialisation is conservative.** CACHE/FENCE.I/CSR/SYSTEM stop
+  fetch and dispatch behind them and execute at the commit head;
+  MMIO loads/stores act only at commit. This makes precise traps,
+  interrupts and UART side effects straightforwardly correct at
+  the cost of draining the machine on handler-heavy code. Relaxing
+  CSR reads first is the obvious later optimisation if profiling
+  ever shows it matters.
+- **Cache-miss handling stays blocking for the memory port** (one
+  fill/writeback FSM, no miss-under-miss), but ALU/branch issue,
+  dispatch, fetch hits and non-memory commit continue during a
+  fill. A non-blocking cache/MSHR redesign is deferred until real
+  DDR latency exists to measure against (SoC stage); against the
+  zero-latency testbench RAM it would be unmeasurable complexity.
+- **SPP polarity fixed to the ISA.** Stage 2 RTL stored `SPP`
+  inverted relative to §10 of the ISA and the golden model
+  (internally consistent, so ERET worked, but the bit software read
+  was backwards) and two directed PMP tests were written to match
+  the RTL. Stage 3 implements `SPP = 1` iff previous mode was U and
+  updates those tests. No ISA change; the RTL now matches the spec
+  that was already written.

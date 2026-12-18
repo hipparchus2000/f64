@@ -1,0 +1,7 @@
+{
+  "halted": 1,
+  "cause": 3,
+  "uart": "Y",
+  "dcache_hits": 0,
+  "dcache_misses": 0
+}

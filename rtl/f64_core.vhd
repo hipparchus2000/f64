@@ -1,56 +1,59 @@
--- f64 Stage 2 core: 5-stage in-order 2-wide superscalar pipeline
--- (IF/ID/EX/MEM/WB), integer ISA, split I/D caches.
+-- f64 Stage 3 core: single-core out-of-order speculative processor
+-- (rename, ROB, issue queues, LSQ, branch prediction, precise
+-- in-order commit), integer ISA, split I/D caches.  Simulation-grade
+-- RTL in the same spirit as Stages 1-2: one clocked process holds the
+-- microarchitectural state in variables and steps the machine phase
+-- by phase each cycle (commit -> issue/execute -> dispatch -> fetch,
+-- with wakeup broadcast at execute).  That is a faithful cycle model
+-- of the structures below, not a synthesis-ready datapath: no
+-- synthesis/timing closure has been attempted, multiply/divide are
+-- combinational in execute, and the commit-trace file write is
+-- simulation-only.  Entity ports are identical to Stage 2, so the
+-- testbench interface is unchanged.
 --
--- Superscalar issue (Stage 2, 18 Dec 2026): fetch delivers up to two
--- instructions per cycle into a 4-entry fetch queue; ID issues up to
--- two per cycle in program order.  Slot 0 is the full Stage 1.5
--- datapath (any instruction); slot 1 is a simple-ALU lane (ALU_R,
--- immediate ALU/shifts, LUI/AUIPC/LI20, ADDIW, ALU_R3) with its own
--- EX/MEM/WB registers and forwarding both ways.  Pairing is
--- conservative: no RAW/WAW between the pair (field-level check), and
--- control-flow, SYSTEM, CSR, CACHE and fetch-fault instructions
--- always issue alone in slot 0, so at most one memory operation and
--- no serialising operation ever shares a cycle.  A trapping,
--- halting or interrupted slot 0 flushes its slot-1 partner with it
--- (sepc = slot-0 PC): traps/interrupts stay precise, and slot 1 can
--- never retire ahead of an older fault.  Unpaired instructions wait
--- in the fetch queue and issue next cycle as slot 0.
+-- Microarchitecture (see rtl/README.md for the full description):
+--   * Fetch 2/cycle into an 8-entry fetch queue, predicted by a
+--     64-entry BTB + 512-entry gshare (9-bit global history).
+--     JAL targets are computed at fetch; JALR uses the BTB.
+--   * Rename is ROB-as-rename: a 32-entry RAT maps each architectural
+--     register to the ROB tag of its youngest uncommitted writer (or
+--     to the architectural register file).  Values live in ROB
+--     entries; the architectural file is written only at commit.
+--     WAW/WAR false dependences are eliminated; RAW waits on the tag.
+--   * 96-entry ROB, in-order commit up to 2/cycle, precise traps and
+--     interrupts at the commit head, exact instret.
+--   * 32-entry unified issue queue, wakeup on result broadcast (tag
+--     match), oldest-ready select, 2-wide issue: lane A is the full
+--     datapath (ALU/load/store/branch/jump), lane B a simple-ALU lane.
+--     No Stage-2 pairing restrictions remain.
+--   * 32-entry LSQ (separate from the ROB).  Loads execute out of
+--     order once every older store's address is known, merging
+--     store-to-load forwarded bytes over the D-cache data; stores
+--     write the cache/memory only at commit.  MMIO loads/stores are
+--     serialised at commit (no speculative UART side effects).
+--     CACHE/FENCE.I/CSR/SYSTEM are serialising: dispatch and fetch
+--     stop behind them and they execute at the commit head.
+--   * Caches unchanged from Stage 1.5: split 8 KiB I/D, 128 sets x
+--     2 ways x 32-byte lines, LRU, D write-back/write-allocate.
+--     Miss handling is still blocking for the memory port (no
+--     miss-under-miss), but ALU/branch issue, dispatch and commit of
+--     non-memory instructions continue during a fill.
 --
--- Caches: 8 KiB I-cache and 8 KiB D-cache, each 128 sets x 2 ways x 32-byte
--- lines, LRU replacement.  D-cache is write-back, write-allocate, with
--- dirty eviction writeback.  MMIO (UART) is never cached.  A miss (or a
--- CACHE clean/flush writeback) freezes the whole pipeline -- MEM/WB side
--- effects are gated so nothing retires or stores twice -- while a small
--- FSM fills/writes back over the existing combinational-read backing
--- ports (I fill: 8 word beats; D fill/writeback: 4 doubleword beats).
--- I/D coherence is NOT automatic (F64-ISA.md section 10): after writing
--- code, software issues CACHE clean over the range, then FENCE.I.
--- CACHE clean/invalidate/flush (by rs1 address) executes in MEM, in
--- program order against older stores; FENCE.I invalidates the whole
--- I-cache and serialises.  PMP/misalignment/bus checks still run on
--- every fetch and every load/store in EX, cached or not, so a cached
--- line never bypasses protection.
+-- Commit trace (simulation only): every committed instruction writes
+-- one line "C <pc> <rd> <value>" (rd = -1 when nothing is written)
+-- to f64_commit_trace.txt in the simulator's working directory, plus
+-- "# rob_full" / "# mispredict" marker lines.  The harness diffs the
+-- trace against the golden model stepping instruction by instruction.
 --
--- Honest scope (see rtl/README.md): multiply/divide are combinational
--- in EX (simulation/FPGA-
--- unfriendly, to be pipelined/iterated later), FP/SIMD/atomics/crypto trap
--- illegal, paging (ptbr) is storage only.  Precise traps/interrupts are
--- taken at the EX boundary: older instructions in MEM/WB always complete,
--- the trapping/interrupted instruction and all younger ones are flushed
--- with no architectural side effects (stores and MMIO only happen in MEM,
--- register writes only in WB, CSR writes only when an instruction leaves
--- EX normally).  CSR writes, ERET and FENCE.I serialise: younger fetched
--- instructions are flushed and refetched, so PMP/mode/CSR changes are seen
--- by every following fetch.
---
--- Stage-1 SoC memory map decoded in-core for access faults (the memory
--- ports carry no fault signal): RAM [0, 256 KiB), UART data 0x10000000,
--- UART status 0x10000008.  Everything else faults (fetch 1/load 5/store 7).
--- PMP checks apply before the bus decode.
+-- Honest scope: FP/SIMD/atomics/crypto trap illegal (Stage 4),
+-- paging (ptbr) is storage only, PMP/misalign/bus checks as Stage 2.
+-- Stage-1 SoC map decoded in-core: RAM [0, 256 KiB), UART data
+-- 0x10000000, UART status 0x10000008; everything else faults.
 
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+use std.textio.all;
 
 entity f64_core is
   port (
@@ -78,7 +81,8 @@ entity f64_core is
     dbg_reg_data : out std_logic_vector(63 downto 0);
     -- cache statistics (simulation/debug only, not architectural):
     -- a miss is counted when a fill starts, a hit when an access that
-    -- needed no fill is accepted (fetch latched / MEM access completes)
+    -- needed no fill completes (fetch pushed / load executed / store
+    -- committed); speculative accesses count, as in Stage 2.
     dbg_icache_hits   : out std_logic_vector(63 downto 0);
     dbg_icache_misses : out std_logic_vector(63 downto 0);
     dbg_dcache_hits   : out std_logic_vector(63 downto 0);
@@ -96,120 +100,73 @@ architecture rtl of f64_core is
   constant UART_DATA  : u64 := x"0000000010000000";
   constant UART_STAT  : u64 := x"0000000010000008";
 
-  -- architectural state
-  signal regs_r     : regfile_t := (others => (others => '0'));
-  signal mode_s_r   : std_logic := '1';                -- '1' = S, '0' = U
-  signal fcsr_r     : u64 := (others => '0');
-  signal sstatus_r  : u64 := (others => '0');
-  signal sie_r      : u64 := (others => '0');
-  signal stvec_r    : u64 := (others => '0');
-  signal sscratch_r : u64 := (others => '0');
-  signal sepc_r     : u64 := (others => '0');
-  signal scause_r   : u64 := (others => '0');
-  signal stval_r    : u64 := (others => '0');
-  signal sip_sw_r   : std_logic := '0';
-  signal stimecmp_r : u64 := (others => '1');
-  signal ptbr_r     : u64 := (others => '0');
-  signal pmpcfg_r   : u64 := (others => '0');
-  signal pmpaddr_r  : pmpaddr_t := (others => (others => '0'));
-  signal cycle_r    : u64 := (others => '0');
-  signal time_r     : u64 := (others => '0');
-  signal instret_r  : u64 := (others => '0');
-  signal halted_r   : std_logic := '0';
-  signal halt_pend_r: std_logic := '0';
-  signal halt_pc_r  : u64 := (others => '0');
-  signal cause_r    : u64 := (others => '0');
+  constant ROB_N : natural := 96;
+  constant IQ_N  : natural := 32;
+  constant LSQ_N : natural := 32;
+  constant FQ_N  : natural := 8;
+  constant BTB_N : natural := 64;
+  constant PHT_N : natural := 512;
 
-  -- pipeline registers
-  signal pc_fetch_r : u64 := (others => '0');
-
-  -- fetch queue (ID input): 4 entries, head issues first
-  type fq_pc_t    is array (0 to 3) of u64;
-  subtype word32_t is std_logic_vector(31 downto 0);
-  type fq_instr_t is array (0 to 3) of word32_t;
-  type fq_cause_t is array (0 to 3) of u64;
-  signal fq_count_r  : natural range 0 to 4 := 0;
-  signal fq_pc_r     : fq_pc_t    := (others => (others => '0'));
-  signal fq_instr_r  : fq_instr_t := (others => (others => '0'));
-  signal fq_ffault_r : std_logic_vector(3 downto 0) := (others => '0');
-  signal fq_fcause_r : fq_cause_t := (others => (others => '0'));
-
-  signal idex_valid_r : std_logic := '0';
-  signal idex_pc_r    : u64 := (others => '0');
-  signal idex_instr_r : std_logic_vector(31 downto 0) := (others => '0');
-  signal idex_ffault_r: std_logic := '0';
-  signal idex_fcause_r: u64 := (others => '0');
-  signal idex_rs1v_r  : u64 := (others => '0');
-  signal idex_rs2v_r  : u64 := (others => '0');
-  signal idex_storev_r: u64 := (others => '0');   -- reg in rd slot [24:20]
-  signal idex_rs3v_r  : u64 := (others => '0');
-
-  -- slot 1 (simple-ALU lane)
-  signal idex1_valid_r : std_logic := '0';
-  signal idex1_pc_r    : u64 := (others => '0');
-  signal idex1_instr_r : std_logic_vector(31 downto 0) := (others => '0');
-  signal idex1_rs1v_r  : u64 := (others => '0');
-  signal idex1_rs2v_r  : u64 := (others => '0');
-  signal idex1_rs3v_r  : u64 := (others => '0');
-  signal exmem1_valid_r : std_logic := '0';
-  signal exmem1_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
-  signal exmem1_result_r: u64 := (others => '0');
-  signal memwb1_valid_r : std_logic := '0';
-  signal memwb1_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
-  signal memwb1_result_r: u64 := (others => '0');
-
-  signal exmem_valid_r : std_logic := '0';
-  signal exmem_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
-  signal exmem_result_r: u64 := (others => '0');
-  signal exmem_isload_r: std_logic := '0';
-  signal exmem_isstore_r: std_logic := '0';
-  signal exmem_addr_r  : u64 := (others => '0');
-  signal exmem_wdata_r : u64 := (others => '0');
-  signal exmem_size_r  : natural range 1 to 8 := 8;
-  signal exmem_sign_r  : std_logic := '0';
-
-  signal memwb_valid_r : std_logic := '0';
-  signal memwb_rd_r    : std_logic_vector(4 downto 0) := (others => '0');
-  signal memwb_result_r: u64 := (others => '0');
-  signal exmem_cache_op_r : natural range 0 to 3 := 0;  -- CACHE op in MEM
-
-  -- caches: 128 sets x 2 ways x 32 B lines (8 KiB each), tag = addr[63:12]
-  subtype tag_t is unsigned(51 downto 0);
-  subtype line_t is std_logic_vector(255 downto 0);
-  type tag_array_t  is array (0 to 127, 0 to 1) of tag_t;
-  type line_array_t is array (0 to 127, 0 to 1) of line_t;
-  type bit_array_t  is array (0 to 127, 0 to 1) of std_logic;
-  type lru_array_t  is array (0 to 127) of std_logic;  -- way to evict next
-
-  signal ic_tag_r   : tag_array_t  := (others => (others => (others => '0')));
-  signal ic_data_r  : line_array_t := (others => (others => (others => '0')));
-  signal ic_valid_r : bit_array_t  := (others => (others => '0'));
-  signal ic_lru_r   : lru_array_t  := (others => '0');
-  signal dc_tag_r   : tag_array_t  := (others => (others => (others => '0')));
-  signal dc_data_r  : line_array_t := (others => (others => (others => '0')));
-  signal dc_valid_r : bit_array_t  := (others => (others => '0'));
-  signal dc_dirty_r : bit_array_t  := (others => (others => '0'));
-  signal dc_lru_r   : lru_array_t  := (others => '0');
-
+  -- registered outputs (driven by the clocked process)
+  signal imem_addr_r  : std_logic_vector(63 downto 0) := (others => '0');
+  signal dmem_addr_r  : std_logic_vector(63 downto 0) := (others => '0');
+  signal dmem_wdata_r : std_logic_vector(63 downto 0) := (others => '0');
+  signal dmem_we_r    : std_logic := '0';
+  signal dmem_re_r    : std_logic := '0';
+  signal dmem_size_r  : std_logic_vector(3 downto 0) := x"8";
+  signal dbg_pc_r     : std_logic_vector(63 downto 0) := (others => '0');
+  signal dbg_halted_r : std_logic := '0';
+  signal dbg_cause_r  : std_logic_vector(63 downto 0) := (others => '0');
   signal ic_hits_r, ic_misses_r : u64 := (others => '0');
   signal dc_hits_r, dc_misses_r : u64 := (others => '0');
-  signal i_missed_r : std_logic := '0';  -- current fetch needed a fill
-  signal d_missed_r : std_logic := '0';  -- current MEM access needed a fill
+  signal regs_sig : regfile_t := (others => (others => '0'));
 
-  -- miss / writeback FSM
-  type cache_state_t is (C_IDLE, C_IFILL, C_DWB, C_DFILL, C_CWB);
-  signal cstate_r   : cache_state_t := C_IDLE;
-  signal beat_r     : natural range 0 to 7 := 0;
-  signal fsm_set_r  : natural range 0 to 127 := 0;
-  signal fsm_way_r  : natural range 0 to 1 := 0;
-  signal fsm_tag_r  : tag_t := (others => '0');
-  signal fsm_addr_r : u64 := (others => '0');   -- fill line base
-  signal fill_line_r: line_t := (others => '0');
-  signal wb_addr_r  : u64 := (others => '0');   -- writeback line base
-  signal wb_line_r  : line_t := (others => '0');
-  signal cwb_op_r   : natural range 0 to 3 := 0;  -- CACHE op awaiting WB
+  -- simulation-only commit trace (see header)
+  file trace_f : text open write_mode is "f64_commit_trace.txt";
 
-  -- helpers ---------------------------------------------------------------
+  function hex64(v : u64) return string is
+    constant digits : string := "0123456789abcdef";
+    variable s : string(1 to 16);
+  begin
+    for i in 0 to 15 loop
+      s(i + 1) := digits(to_integer(v(63 - i * 4 downto 60 - i * 4)) + 1);
+    end loop;
+    return s;
+  end function;
+
+  -- decode classification helpers (opcode = instr[31:25])
+  function op_of(instr : std_logic_vector(31 downto 0)) return integer is
+  begin
+    return to_integer(unsigned(instr(31 downto 25)));
+  end function;
+
+  function is_load_op(op : integer) return boolean is
+  begin return op >= 16#18# and op <= 16#1E#; end function;
+
+  function is_store_op(op : integer) return boolean is
+  begin return op >= 16#20# and op <= 16#23#; end function;
+
+  function is_branch_op(op : integer) return boolean is
+  begin return op >= 16#28# and op <= 16#2D#; end function;
+
+  -- SYSTEM / CSR / CACHE: serialising, execute at commit head.
+  function is_serial_op(op : integer) return boolean is
+  begin return op >= 16#40# and op <= 16#47#; end function;
+
+  function mem_size_of(op : integer) return natural is
+  begin
+    case op is
+      when 16#18# | 16#1C# | 16#20# => return 1;
+      when 16#19# | 16#1D# | 16#21# => return 2;
+      when 16#1A# | 16#1E# | 16#22# => return 4;
+      when others => return 8;
+    end case;
+  end function;
+
+  function load_sign_of(op : integer) return boolean is
+  begin
+    return op = 16#18# or op = 16#19# or op = 16#1A# or op = 16#1B#;
+  end function;
 
   function sext32(v : unsigned(31 downto 0)) return u64 is
   begin
@@ -375,596 +332,1005 @@ architecture rtl of f64_core is
         or funct = 38 or funct = 39 or funct = 40;
   end function;
 
-  -- combinational signals
-  signal fetch_ffault : std_logic;
-  signal fetch_fcause : u64;
-  signal fetch_instr1 : std_logic_vector(31 downto 0);  -- pc_fetch+4 word
-  signal fetch1_ffault : std_logic;
-  signal fetch1_fcause : u64;
-  signal fetch_two_ok : std_logic;   -- pc+4 same I-cache line, no fault
 
-  signal id_rs1v, id_rs2v, id_storev, id_rs3v : u64;
-  signal id1_rs1v, id1_rs2v, id1_rs3v : u64;
-  signal pair_ok : std_logic;
 
-  signal opa, opb, op_store, op_rs3 : u64;          -- forwarded EX operands
-  signal opa1, opb1, op_rs3_1 : u64;                -- slot-1 EX operands
-  signal ex1_result : u64;
+  -- Tentative destination-write decode for rename.  An instruction
+  -- that later traps may still have been renamed; its younger
+  -- dependents are flushed at the trap commit, so this is safe.
+  function writes_rd(instr : std_logic_vector(31 downto 0))
+    return boolean is
+    variable op    : integer := op_of(instr);
+    variable funct : integer := to_integer(unsigned(instr(9 downto 0)));
+  begin
+    if instr = x"00000000" then
+      return false;
+    elsif op = 16#00# then
+      return funct <= 40
+             and not (is_unary(funct) and instr(14 downto 10) /= "00000");
+    elsif (op >= 16#01# and op <= 16#06#) or op = 16#0D#
+          or op = 16#0A# or op = 16#0B# or op = 16#0C# then
+      return true;
+    elsif (op >= 16#07# and op <= 16#09#)
+          or (op >= 16#0E# and op <= 16#10#) then
+      return instr(14 downto 6) = "000000000";
+    elsif op = 16#11# then
+      return to_integer(unsigned(instr(4 downto 0))) <= 2;
+    elsif is_load_op(op) or op = 16#2E# or op = 16#2F# then
+      return true;
+    elsif op >= 16#41# and op <= 16#46# then
+      return true;                                   -- CSR ops
+    else
+      return false;
+    end if;
+  end function;
 
-  signal ex_trap     : std_logic;
-  signal ex_cause    : u64;
-  signal ex_tval     : u64;
-  signal ex_halt     : std_logic;
-  signal ex_redirect : std_logic;
-  signal ex_target   : u64;
-  signal ex_result   : u64;
-  signal ex_rd       : std_logic_vector(4 downto 0);
-  signal ex_write_rd : std_logic;
-  signal ex_isload   : std_logic;
-  signal ex_isstore  : std_logic;
-  signal ex_addr     : u64;
-  signal ex_wdata    : u64;
-  signal ex_size     : natural range 1 to 8;
-  signal ex_sign     : std_logic;
-  signal ex_csr_write: std_logic;
-  signal ex_csr_num  : integer range 0 to 32767;
-  signal ex_csr_new  : u64;
-  signal ex_eret     : std_logic;
-  signal ex_wfi      : std_logic;
-  signal ex_wfi_stall: std_logic;
-  signal ex_cache_op : natural range 0 to 3;  -- 0 none 1 clean 2 inv 3 flush
-  signal ex_fence_i  : std_logic;
+  -- Simple-ALU lane (issue lane B) eligibility: same set as the
+  -- Stage 2 slot-1 lane.
+  function is_simple_alu(instr : std_logic_vector(31 downto 0))
+    return boolean is
+    variable op : integer := op_of(instr);
+  begin
+    if not writes_rd(instr) then
+      return false;
+    end if;
+    return op = 16#00# or (op >= 16#01# and op <= 16#11#);
+  end function;
 
-  -- cache lookup / miss control (combinational)
-  signal ic_set    : natural range 0 to 127;
-  signal ic_hit    : std_logic;
-  signal ic_way    : natural range 0 to 1;
-  signal ic_victim : natural range 0 to 1;
-  signal fetch_instr : std_logic_vector(31 downto 0);
-  signal i_miss_req  : std_logic;
-  signal dc_set    : natural range 0 to 127;
-  signal dc_hit    : std_logic;
-  signal dc_way    : natural range 0 to 1;
-  signal dc_victim : natural range 0 to 1;
-  signal dc_ram    : std_logic;   -- MEM load/store to RAM (cacheable)
-  signal d_miss_req  : std_logic;
-  signal cache_wb_req: std_logic; -- CACHE clean/flush of a dirty line
-  signal cache_stall : std_logic;
-
-  signal load_use_stall : std_logic;
-
-  signal pending_vec : u64;
-  signal irq_take    : std_logic;
-  signal irq_num     : integer range 0 to 15;
-
-  signal mem_result : u64;
+  -- Source needs: bit0 rs1, bit1 rs2/store-data(rd slot), bit2 rs3.
+  function src_mask(instr : std_logic_vector(31 downto 0))
+    return std_logic_vector is
+    variable op    : integer := op_of(instr);
+    variable funct : integer := to_integer(unsigned(instr(9 downto 0)));
+  begin
+    if instr = x"00000000" then
+      return "000";
+    elsif op = 16#00# then
+      if is_unary(funct) then return "001"; else return "011"; end if;
+    elsif op = 16#11# then
+      return "111";
+    elsif (op >= 16#01# and op <= 16#0D#)
+          or (op >= 16#0E# and op <= 16#10#)
+          or is_load_op(op) or op = 16#2F# then
+      -- imm ALU / shifts / ADDIW / LUI / AUIPC / LI20 / loads / JALR.
+      -- LUI/AUIPC/LI20 do not read rs1 architecturally, but waiting on
+      -- the field is only a false dependence on an immediate field;
+      -- exclude them properly:
+      if op = 16#0A# or op = 16#0B# or op = 16#0C# then
+        return "000";
+      end if;
+      return "001";
+    elsif is_store_op(op) or is_branch_op(op) then
+      return "011";
+    else
+      return "000";   -- JAL, PREFETCH, serialising, illegal
+    end if;
+  end function;
 
 begin
 
-  ------------------------------------------------------------------ fetch
-  -- Backing port serves I-cache fills while the FSM runs, else presents
-  -- the fetch PC (data is only consumed by the fill FSM; fetches proper
-  -- read the I-cache).
-  imem_addr <= std_logic_vector(fsm_addr_r + to_unsigned(beat_r * 4, 64))
-               when cstate_r = C_IFILL
-               else std_logic_vector(pc_fetch_r);
+  imem_addr  <= imem_addr_r;
+  dmem_addr  <= dmem_addr_r;
+  dmem_wdata <= dmem_wdata_r;
+  dmem_we    <= dmem_we_r;
+  dmem_re    <= dmem_re_r;
+  dmem_size  <= dmem_size_r;
+  dbg_pc     <= dbg_pc_r;
+  dbg_halted <= dbg_halted_r;
+  dbg_cause  <= dbg_cause_r;
+  dbg_icache_hits   <= std_logic_vector(ic_hits_r);
+  dbg_icache_misses <= std_logic_vector(ic_misses_r);
+  dbg_dcache_hits   <= std_logic_vector(dc_hits_r);
+  dbg_dcache_misses <= std_logic_vector(dc_misses_r);
+  dbg_reg_data <= (others => '0') when dbg_reg_addr = "00000"
+                  else std_logic_vector(
+                         regs_sig(to_integer(unsigned(dbg_reg_addr))));
 
-  ic_lookup : process(all)
-    variable set_v : natural range 0 to 127;
-    variable line_v : line_t;
-    variable off_v : natural range 0 to 7;
-  begin
-    set_v := to_integer(pc_fetch_r(11 downto 5));
-    ic_set <= set_v;
-    if ic_valid_r(set_v, 0) = '1'
-       and ic_tag_r(set_v, 0) = pc_fetch_r(63 downto 12) then
-      ic_hit <= '1'; ic_way <= 0;
-    elsif ic_valid_r(set_v, 1) = '1'
-          and ic_tag_r(set_v, 1) = pc_fetch_r(63 downto 12) then
-      ic_hit <= '1'; ic_way <= 1;
-    else
-      ic_hit <= '0'; ic_way <= 0;
-    end if;
-    if ic_valid_r(set_v, 0) = '0' then
-      ic_victim <= 0;
-    elsif ic_valid_r(set_v, 1) = '0' then
-      ic_victim <= 1;
-    elsif ic_lru_r(set_v) = '0' then
-      ic_victim <= 0;
-    else
-      ic_victim <= 1;
-    end if;
-    line_v := ic_data_r(set_v, 0);
-    if ic_valid_r(set_v, 1) = '1'
-       and ic_tag_r(set_v, 1) = pc_fetch_r(63 downto 12) then
-      line_v := ic_data_r(set_v, 1);
-    end if;
-    off_v := to_integer(pc_fetch_r(4 downto 2));
-    for i in 0 to 3 loop
-      fetch_instr(i * 8 + 7 downto i * 8)
-        <= line_v(off_v * 32 + i * 8 + 7 downto off_v * 32 + i * 8);
-      if off_v < 7 then
-        fetch_instr1(i * 8 + 7 downto i * 8)
-          <= line_v((off_v + 1) * 32 + i * 8 + 7
-                    downto (off_v + 1) * 32 + i * 8);
-      else
-        fetch_instr1(i * 8 + 7 downto i * 8) <= (others => '0');
-      end if;
-    end loop;
-  end process;
+  ----------------------------------------------------------------------
+  -- The whole machine.  State lives in process variables; each rising
+  -- edge steps one cycle through the phases described in the header.
+  -- Memory-port outputs are registered: an address driven at the end
+  -- of cycle N is answered combinationally by the SoC during cycle
+  -- N+1 and captured at the edge that ends N+1 (cache fill beats and
+  -- the serialised MMIO access at commit both work this way).
+  ----------------------------------------------------------------------
+  core : process(clk)
+    -- ROB entry.  done = ready to commit (result/trap known);
+    -- result_ready = result value available for rename capture /
+    -- wakeup (an MMIO load is done before its result exists).
+    type rob_entry_t is record
+      valid        : boolean;
+      seq          : natural;
+      pc           : u64;
+      instr        : std_logic_vector(31 downto 0);
+      ffault       : boolean;
+      rd           : natural range 0 to 31;
+      write_rd     : boolean;
+      done         : boolean;
+      result_ready : boolean;
+      result       : u64;
+      trap         : boolean;
+      cause        : u64;
+      tval         : u64;
+      serial       : boolean;
+      is_load      : boolean;
+      is_store     : boolean;
+      lsq          : integer range -1 to LSQ_N - 1;
+      src_val      : u64;        -- serialising operand (CSR/CACHE rs1)
+      mmio         : boolean;    -- load/store to UART, acts at commit
+      addr         : u64;
+      size         : natural range 1 to 8;
+      sign         : boolean;
+      mem_missed   : boolean;    -- a fill was already counted for it
+      pred_next    : u64;
+      pred_ghr     : natural range 0 to PHT_N - 1;
+      is_cond      : boolean;
+    end record;
+    type rob_t is array (0 to ROB_N - 1) of rob_entry_t;
+    constant ROB_EMPTY : rob_entry_t :=
+      (valid => false, seq => 0, pc => (others => '0'),
+       instr => (others => '0'), ffault => false, rd => 0,
+       write_rd => false, done => false, result_ready => false,
+       result => (others => '0'), trap => false,
+       cause => (others => '0'), tval => (others => '0'),
+       serial => false, is_load => false, is_store => false, lsq => -1,
+       src_val => (others => '0'), mmio => false,
+       addr => (others => '0'), size => 8, sign => false,
+       mem_missed => false, pred_next => (others => '0'),
+       pred_ghr => 0, is_cond => false);
 
-  fetch_check : process(all)
-  begin
-    if pc_fetch_r(1 downto 0) /= "00" then
-      fetch_ffault <= '1'; fetch_fcause <= to_unsigned(0, 64);
-    elsif pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, pc_fetch_r, 2)
-          or pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, pc_fetch_r + 3, 2) then
-      fetch_ffault <= '1'; fetch_fcause <= to_unsigned(1, 64);
-    elsif pc_fetch_r >= to_unsigned(RAM_SIZE, 64) then
-      fetch_ffault <= '1'; fetch_fcause <= to_unsigned(1, 64);
-    else
-      fetch_ffault <= '0'; fetch_fcause <= (others => '0');
-    end if;
-  end process;
+    type iq_entry_t is record
+      valid   : boolean;
+      rob_idx : natural range 0 to ROB_N - 1;
+      seq     : natural;
+      rdy1    : boolean; val1 : u64; tag1 : integer range -1 to ROB_N - 1;
+      rdy2    : boolean; val2 : u64; tag2 : integer range -1 to ROB_N - 1;
+      rdy3    : boolean; val3 : u64; tag3 : integer range -1 to ROB_N - 1;
+    end record;
+    type iq_t is array (0 to IQ_N - 1) of iq_entry_t;
+    constant IQ_EMPTY : iq_entry_t :=
+      (valid => false, rob_idx => 0, seq => 0,
+       rdy1 => true, val1 => (others => '0'), tag1 => -1,
+       rdy2 => true, val2 => (others => '0'), tag2 => -1,
+       rdy3 => true, val3 => (others => '0'), tag3 => -1);
 
-  -- Second fetch word (pc+4): only paired into the queue when it is
-  -- in the same I-cache line and itself fault-free; otherwise it is
-  -- fetched next cycle as slot 0 and faults there if it must.
-  fetch1_check : process(all)
-    variable pc1 : u64;
-  begin
-    pc1 := pc_fetch_r + 4;
-    if pc1(1 downto 0) /= "00" then
-      fetch1_ffault <= '1'; fetch1_fcause <= to_unsigned(0, 64);
-    elsif pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, pc1, 2)
-          or pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, pc1 + 3, 2) then
-      fetch1_ffault <= '1'; fetch1_fcause <= to_unsigned(1, 64);
-    elsif pc1 >= to_unsigned(RAM_SIZE, 64) then
-      fetch1_ffault <= '1'; fetch1_fcause <= to_unsigned(1, 64);
-    else
-      fetch1_ffault <= '0'; fetch1_fcause <= (others => '0');
-    end if;
-    if pc_fetch_r(4 downto 2) /= "111" and fetch_ffault = '0'
-       and fetch1_ffault = '0' then
-      fetch_two_ok <= '1';
-    else
-      fetch_two_ok <= '0';
-    end if;
-  end process;
+    type lsq_entry_t is record
+      valid      : boolean;
+      seq        : natural;
+      rob_idx    : natural range 0 to ROB_N - 1;
+      is_store   : boolean;
+      addr_known : boolean;
+      addr       : u64;
+      data       : u64;          -- store data (known with the address)
+      size       : natural range 1 to 8;
+    end record;
+    type lsq_t is array (0 to LSQ_N - 1) of lsq_entry_t;
+    constant LSQ_EMPTY : lsq_entry_t :=
+      (valid => false, seq => 0, rob_idx => 0, is_store => false,
+       addr_known => false, addr => (others => '0'),
+       data => (others => '0'), size => 8);
 
-  -- Miss requests.  A fetch miss is suppressed when the EX instruction
-  -- is about to redirect/trap/halt (the fetch is wrong-path and will be
-  -- flushed) and while draining after a halt.  D-side requests come
-  -- from the MEM instruction, which always completes, so they are
-  -- never suppressed.  Priority at FSM start: D miss, CACHE writeback,
-  -- I miss (oldest first).
-  miss_req : process(all)
-  begin
-    if fetch_ffault = '0' and ic_hit = '0' and halted_r = '0'
-       and halt_pend_r = '0' and fq_count_r < 2
-       and not (idex_valid_r = '1' and (ex_trap = '1' or ex_halt = '1'
-                                        or irq_take = '1'
-                                        or ex_redirect = '1')) then
-      i_miss_req <= '1';
-    else
-      i_miss_req <= '0';
-    end if;
-    if dc_ram = '1' and dc_hit = '0' and halted_r = '0' then
-      d_miss_req <= '1';
-    else
-      d_miss_req <= '0';
-    end if;
-    if exmem_valid_r = '1' and (exmem_cache_op_r = 1
-                                or exmem_cache_op_r = 3)
-       and exmem_addr_r < to_unsigned(RAM_SIZE, 64)
-       and dc_hit = '1' and dc_dirty_r(dc_set, dc_way) = '1'
-       and halted_r = '0' then
-      cache_wb_req <= '1';
-    else
-      cache_wb_req <= '0';
-    end if;
-    if cstate_r /= C_IDLE or d_miss_req = '1' or cache_wb_req = '1'
-       or i_miss_req = '1' then
-      cache_stall <= '1';
-    else
-      cache_stall <= '0';
-    end if;
-  end process;
+    type fq_entry_t is record
+      pc        : u64;
+      instr     : std_logic_vector(31 downto 0);
+      ffault    : boolean;
+      fcause    : u64;
+      pred_next : u64;
+      pred_ghr  : natural range 0 to PHT_N - 1;
+      is_cond   : boolean;
+    end record;
+    type fq_t is array (0 to FQ_N - 1) of fq_entry_t;
 
-  ------------------------------------------------------- ID register read
-  -- WB bypass so a value retiring this cycle is read correctly in ID;
-  -- EX forwarding covers the two younger producers.
-  id_read : process(all)
-    impure function rd_reg(addr : std_logic_vector(4 downto 0)) return u64 is
+    -- caches: 128 sets x 2 ways x 32 B, tag = addr[63:12]
+    subtype tag_t is unsigned(51 downto 0);
+    subtype line_t is std_logic_vector(255 downto 0);
+    type tag_array_t  is array (0 to 127, 0 to 1) of tag_t;
+    type line_array_t is array (0 to 127, 0 to 1) of line_t;
+    type bit_array_t  is array (0 to 127, 0 to 1) of boolean;
+    type lru_array_t  is array (0 to 127) of natural range 0 to 1;
+
+    type btb_entry_t is record
+      valid  : boolean;
+      tag    : u64;
+      target : u64;
+    end record;
+    type btb_t is array (0 to BTB_N - 1) of btb_entry_t;
+    type pht_t is array (0 to PHT_N - 1) of natural range 0 to 3;
+
+    type cache_state_t is (C_IDLE, C_IFILL, C_DWB, C_DFILL, C_CWB);
+
+    -- architectural state
+    variable regs_v     : regfile_t := (others => (others => '0'));
+    variable mode_s_v   : boolean := true;
+    variable fcsr_v     : u64 := (others => '0');
+    variable sstatus_v  : u64 := (others => '0');
+    variable sie_v      : u64 := (others => '0');
+    variable stvec_v    : u64 := (others => '0');
+    variable sscratch_v : u64 := (others => '0');
+    variable sepc_v     : u64 := (others => '0');
+    variable scause_v   : u64 := (others => '0');
+    variable stval_v    : u64 := (others => '0');
+    variable sip_sw_v   : boolean := false;
+    variable stimecmp_v : u64 := (others => '1');
+    variable ptbr_v     : u64 := (others => '0');
+    variable pmpcfg_v   : u64 := (others => '0');
+    variable pmpaddr_v  : pmpaddr_t := (others => (others => '0'));
+    variable cycle_v    : u64 := (others => '0');
+    variable time_v     : u64 := (others => '0');
+    variable instret_v  : u64 := (others => '0');
+    variable halted_v   : boolean := false;
+    variable halt_pc_v  : u64 := (others => '0');
+    variable cause_v    : u64 := (others => '0');
+
+    -- microarchitectural state
+    variable pc_fetch_v    : u64 := (others => '0');
+    variable fq_v          : fq_t;
+    variable fq_count_v    : natural range 0 to FQ_N := 0;
+    variable fetch_stop_v  : boolean := false;  -- serial/fault fetched
+    variable i_missed_v    : boolean := false;
+    variable rob_v         : rob_t := (others => ROB_EMPTY);
+    variable rob_head_v    : natural range 0 to ROB_N - 1 := 0;
+    variable rob_tail_v    : natural range 0 to ROB_N - 1 := 0;
+    variable rob_count_v   : natural range 0 to ROB_N := 0;
+    variable iq_v          : iq_t := (others => IQ_EMPTY);
+    variable lsq_v         : lsq_t := (others => LSQ_EMPTY);
+    type rat_valid_t is array (0 to 31) of boolean;
+    type rat_tag_t is array (0 to 31) of natural range 0 to ROB_N - 1;
+    variable rat_valid_v   : rat_valid_t := (others => false);
+    variable rat_tag_v     : rat_tag_t := (others => 0);
+    variable seq_next_v    : natural := 0;
+    variable serial_in_rob_v : boolean := false;
+
+    variable ic_tag_v   : tag_array_t;
+    variable ic_data_v  : line_array_t;
+    variable ic_valid_v : bit_array_t := (others => (others => false));
+    variable ic_lru_v   : lru_array_t := (others => 0);
+    variable dc_tag_v   : tag_array_t;
+    variable dc_data_v  : line_array_t;
+    variable dc_valid_v : bit_array_t := (others => (others => false));
+    variable dc_dirty_v : bit_array_t := (others => (others => false));
+    variable dc_lru_v   : lru_array_t := (others => 0);
+    variable ic_hits_v, ic_misses_v : u64 := (others => '0');
+    variable dc_hits_v, dc_misses_v : u64 := (others => '0');
+
+    variable cstate_v   : cache_state_t := C_IDLE;
+    variable beat_v     : natural range 0 to 7 := 0;
+    variable fsm_set_v  : natural range 0 to 127 := 0;
+    variable fsm_way_v  : natural range 0 to 1 := 0;
+    variable fsm_tag_v  : tag_t := (others => '0');
+    variable fsm_addr_v : u64 := (others => '0');
+    variable fill_line_v: line_t := (others => '0');
+    variable wb_addr_v  : u64 := (others => '0');
+    variable wb_line_v  : line_t := (others => '0');
+    variable cwb_op_v   : natural range 0 to 3 := 0;
+
+    variable btb_v : btb_t := (others => (valid => false,
+                                           tag => (others => '0'),
+                                           target => (others => '0')));
+    variable pht_v : pht_t := (others => 2);   -- weakly taken (loops)
+    variable ghr_v : natural range 0 to PHT_N - 1 := 0;
+
+    -- serialised MMIO access in flight (port driven last cycle,
+    -- captured and committed at this edge)
+    variable mmio_inflight_v : boolean := false;
+    variable mmio_addr_v  : u64 := (others => '0');
+    variable mmio_wdata_v : u64 := (others => '0');
+    variable mmio_we_v    : boolean := false;
+    variable mmio_size_v  : natural range 1 to 8 := 8;
+
+    ----------------------------------------------------------------
+    -- procedures (access the process variables above)
+    ----------------------------------------------------------------
+    procedure trace_commit(pc : u64; rd : integer; value : u64) is
+      variable l : line;
     begin
-      if addr = "00000" then
-        return (others => '0');
-      elsif memwb_valid_r = '1' and memwb_rd_r = addr then
-        return memwb_result_r;
-      elsif memwb1_valid_r = '1' and memwb1_rd_r = addr then
-        return memwb1_result_r;
-      else
-        return regs_r(to_integer(unsigned(addr)));
-      end if;
-    end function;
-  begin
-    id_rs1v   <= rd_reg(fq_instr_r(0)(19 downto 15));
-    id_rs2v   <= rd_reg(fq_instr_r(0)(14 downto 10));
-    id_storev <= rd_reg(fq_instr_r(0)(24 downto 20));
-    id_rs3v   <= rd_reg(fq_instr_r(0)(9 downto 5));
-    id1_rs1v  <= rd_reg(fq_instr_r(1)(19 downto 15));
-    id1_rs2v  <= rd_reg(fq_instr_r(1)(14 downto 10));
-    id1_rs3v  <= rd_reg(fq_instr_r(1)(9 downto 5));
-  end process;
+      write(l, string'("C ") & hex64(pc) & " "
+               & integer'image(rd) & " " & hex64(value));
+      writeline(trace_f, l);
+    end procedure;
 
-  -- Pairing: slot 1 must be a valid simple-ALU op, slot 0 must not be
-  -- control/SYSTEM/CSR/CACHE/fetch-fault, and no RAW/WAW field match.
-  pair_check : process(all)
-    variable i0, i1 : std_logic_vector(31 downto 0);
-    variable op0, op1, funct1 : integer;
-    variable simple1, alone0 : boolean;
-  begin
-    i0 := fq_instr_r(0); i1 := fq_instr_r(1);
-    op0 := to_integer(unsigned(i0(31 downto 25)));
-    op1 := to_integer(unsigned(i1(31 downto 25)));
-    funct1 := to_integer(unsigned(i1(9 downto 0)));
-    simple1 := false;
-    if i1 /= x"00000000" then
-      if op1 = 16#00# and funct1 <= 40
-         and not (is_unary(funct1) and i1(14 downto 10) /= "00000") then
-        simple1 := true;
-      elsif (op1 >= 16#01# and op1 <= 16#06#) or op1 = 16#0D#
-            or op1 = 16#0A# or op1 = 16#0B# or op1 = 16#0C# then
-        simple1 := true;
-      elsif ((op1 >= 16#07# and op1 <= 16#09#)
-             or (op1 >= 16#0E# and op1 <= 16#10#))
-            and i1(14 downto 6) = "000000000" then
-        simple1 := true;
-      elsif op1 = 16#11#
-            and to_integer(unsigned(i1(4 downto 0))) <= 2 then
-        simple1 := true;
-      end if;
-    end if;
-    alone0 := (op0 >= 16#28# and op0 <= 16#2F#)      -- branch/JAL/JALR
-              or op0 = 16#40#                        -- SYSTEM
-              or (op0 >= 16#41# and op0 <= 16#47#);  -- CSR / CACHE
-    if fq_count_r >= 2 and fq_ffault_r(0) = '0' and fq_ffault_r(1) = '0'
-       and simple1 and not alone0
-       and not (i0(24 downto 20) /= "00000"
-                and (i1(19 downto 15) = i0(24 downto 20)
-                     or i1(14 downto 10) = i0(24 downto 20)
-                     or i1(9 downto 5) = i0(24 downto 20)
-                     or i1(24 downto 20) = i0(24 downto 20))) then
-      pair_ok <= '1';
-    else
-      pair_ok <= '0';
-    end if;
-  end process;
-
-  ------------------------------------------------------------ EX forwarding
-  -- EX/MEM (not loads: load-use stall guarantees no dependent is in EX
-  -- while its producer load is in MEM) has priority over MEM/WB.
-  fwd : process(all)
-    impure function fwd_mux(base : u64; addr : std_logic_vector(4 downto 0))
-      return u64 is
-      variable v : u64 := base;
+    procedure trace_marker(msg : string) is
+      variable l : line;
     begin
-      if addr /= "00000" then
-        if memwb_valid_r = '1' and memwb_rd_r = addr then
-          v := memwb_result_r;
+      write(l, msg);
+      writeline(trace_f, l);
+    end procedure;
+
+    -- Rebuild the RAT from the surviving ROB (oldest to youngest, so
+    -- the youngest writer of each register wins).  Used after a
+    -- mispredict flush; a full flush simply clears it.
+    procedure rebuild_rat is
+      variable idx : natural;
+    begin
+      rat_valid_v := (others => false);
+      for i in 0 to ROB_N - 1 loop
+        if i < rob_count_v then
+          idx := (rob_head_v + i) mod ROB_N;
+          if rob_v(idx).write_rd and rob_v(idx).rd /= 0 then
+            rat_valid_v(rob_v(idx).rd) := true;
+            rat_tag_v(rob_v(idx).rd) := idx;
+          end if;
         end if;
-        if memwb1_valid_r = '1' and memwb1_rd_r = addr then
-          v := memwb1_result_r;
+      end loop;
+    end procedure;
+
+    procedure flush_all is
+    begin
+      rob_count_v := 0;
+      rob_head_v := 0;
+      rob_tail_v := 0;
+      for i in 0 to ROB_N - 1 loop rob_v(i).valid := false; end loop;
+      for i in 0 to IQ_N - 1 loop iq_v(i).valid := false; end loop;
+      for i in 0 to LSQ_N - 1 loop lsq_v(i).valid := false; end loop;
+      fq_count_v := 0;
+      rat_valid_v := (others => false);
+      serial_in_rob_v := false;
+      fetch_stop_v := false;
+      i_missed_v := false;
+    end procedure;
+
+    -- Flush everything younger than the ROB entry at keep_idx (the
+    -- resolving branch/jump itself survives), restore rename state,
+    -- and redirect fetch.  Younger stores never wrote memory, younger
+    -- MMIO/CSR/CACHE never acted (serialised at commit), so this is
+    -- architecturally invisible.
+    procedure flush_younger(keep_idx : natural; redirect : u64) is
+      variable keep_seq : natural := rob_v(keep_idx).seq;
+      variable n : natural := 0;
+    begin
+      for i in 0 to ROB_N - 1 loop
+        if i < rob_count_v
+           and rob_v((rob_head_v + i) mod ROB_N).seq <= keep_seq then
+          n := i + 1;
         end if;
-        if exmem_valid_r = '1' and exmem_isload_r = '0'
-           and exmem_rd_r = addr then
-          v := exmem_result_r;
+      end loop;
+      rob_count_v := n;
+      rob_tail_v := (rob_head_v + n) mod ROB_N;
+      for i in 0 to IQ_N - 1 loop
+        if iq_v(i).valid and iq_v(i).seq > keep_seq then
+          iq_v(i).valid := false;
         end if;
-        if exmem1_valid_r = '1' and exmem1_rd_r = addr then
-          v := exmem1_result_r;
+      end loop;
+      for i in 0 to LSQ_N - 1 loop
+        if lsq_v(i).valid and lsq_v(i).seq > keep_seq then
+          lsq_v(i).valid := false;
         end if;
+      end loop;
+      fq_count_v := 0;
+      fetch_stop_v := false;
+      i_missed_v := false;
+      serial_in_rob_v := false;
+      for i in 0 to ROB_N - 1 loop
+        if i < rob_count_v
+           and rob_v((rob_head_v + i) mod ROB_N).serial then
+          serial_in_rob_v := true;
+        end if;
+      end loop;
+      rebuild_rat;
+      pc_fetch_v := redirect;
+    end procedure;
+
+    -- Result broadcast: wake every IQ source waiting on this tag.
+    procedure wakeup(tag : natural; value : u64) is
+    begin
+      for i in 0 to IQ_N - 1 loop
+        if iq_v(i).valid then
+          if not iq_v(i).rdy1 and iq_v(i).tag1 = tag then
+            iq_v(i).rdy1 := true; iq_v(i).val1 := value;
+          end if;
+          if not iq_v(i).rdy2 and iq_v(i).tag2 = tag then
+            iq_v(i).rdy2 := true; iq_v(i).val2 := value;
+          end if;
+          if not iq_v(i).rdy3 and iq_v(i).tag3 = tag then
+            iq_v(i).rdy3 := true; iq_v(i).val3 := value;
+          end if;
+        end if;
+      end loop;
+    end procedure;
+
+    -- Cache lookup shared shape for I and D (which = 0 I, 1 D).
+    procedure cache_lookup(which : integer; addr : u64;
+                           hit : out boolean; way : out natural;
+                           victim : out natural; set : out natural) is
+      variable s : natural := to_integer(addr(11 downto 5));
+    begin
+      set := s;
+      hit := false; way := 0;
+      if which = 0 then
+        if ic_valid_v(s, 0) and ic_tag_v(s, 0) = addr(63 downto 12) then
+          hit := true; way := 0;
+        elsif ic_valid_v(s, 1) and ic_tag_v(s, 1) = addr(63 downto 12) then
+          hit := true; way := 1;
+        end if;
+        if not ic_valid_v(s, 0) then victim := 0;
+        elsif not ic_valid_v(s, 1) then victim := 1;
+        else victim := ic_lru_v(s); end if;
       else
-        v := (others => '0');
+        if dc_valid_v(s, 0) and dc_tag_v(s, 0) = addr(63 downto 12) then
+          hit := true; way := 0;
+        elsif dc_valid_v(s, 1) and dc_tag_v(s, 1) = addr(63 downto 12) then
+          hit := true; way := 1;
+        end if;
+        if not dc_valid_v(s, 0) then victim := 0;
+        elsif not dc_valid_v(s, 1) then victim := 1;
+        else victim := dc_lru_v(s); end if;
       end if;
+    end procedure;
+
+    -- Start a D-cache fill (dirty victim written back first).
+    procedure start_dfill(addr : u64; set : natural; victim : natural) is
+    begin
+      fsm_set_v := set;
+      fsm_way_v := victim;
+      fsm_tag_v := addr(63 downto 12);
+      fsm_addr_v := shift_left(shift_right(addr, 5), 5);
+      beat_v := 0;
+      if dc_valid_v(set, victim) and dc_dirty_v(set, victim) then
+        wb_addr_v := dc_tag_v(set, victim)
+                     & to_unsigned(set, 7) & "00000";
+        wb_line_v := dc_data_v(set, victim);
+        cstate_v := C_DWB;
+      else
+        cstate_v := C_DFILL;
+      end if;
+    end procedure;
+
+    impure function pending_vec return u64 is
+      variable v : u64 := (others => '0');
+    begin
+      if irq_software = '1' or sip_sw_v then v(1) := '1'; end if;
+      if irq_timer = '1' or time_v >= stimecmp_v then v(5) := '1'; end if;
+      if irq_external = '1' then v(9) := '1'; end if;
       return v;
     end function;
-  begin
-    opa      <= fwd_mux(idex_rs1v_r,   idex_instr_r(19 downto 15));
-    opb      <= fwd_mux(idex_rs2v_r,   idex_instr_r(14 downto 10));
-    op_store <= fwd_mux(idex_storev_r, idex_instr_r(24 downto 20));
-    op_rs3   <= fwd_mux(idex_rs3v_r,   idex_instr_r(9 downto 5));
-    opa1     <= fwd_mux(idex1_rs1v_r,  idex1_instr_r(19 downto 15));
-    opb1     <= fwd_mux(idex1_rs2v_r,  idex1_instr_r(14 downto 10));
-    op_rs3_1 <= fwd_mux(idex1_rs3v_r,  idex1_instr_r(9 downto 5));
-  end process;
 
-  -- Slot-1 EX: simple ALU only (pair_check guarantees the encoding).
-  ex1_decode : process(all)
-    variable instr  : std_logic_vector(31 downto 0);
-    variable op     : integer;
-    variable funct  : integer;
-    variable imm15  : integer;
-    variable imm15u : u64;
-    variable imm20  : unsigned(19 downto 0);
-  begin
-    instr  := idex1_instr_r;
-    op     := to_integer(unsigned(instr(31 downto 25)));
-    funct  := to_integer(unsigned(instr(9 downto 0)));
-    imm15  := to_integer(signed(instr(14 downto 0)));
-    imm15u := unsigned(resize(signed(instr(14 downto 0)), 64));
-    imm20  := unsigned(instr(19 downto 0));
-    ex1_result <= (others => '0');
-    if idex1_valid_r = '1' then
-      if op = 16#00# then
-        ex1_result <= alu_r(funct, opa1, opb1);
-      elsif op >= 16#01# and op <= 16#06# then
-        case op is
-          when 16#01# => ex1_result <= opa1 + imm15u;
-          when 16#02# => ex1_result <= opa1 and imm15u;
-          when 16#03# => ex1_result <= opa1 or imm15u;
-          when 16#04# => ex1_result <= opa1 xor imm15u;
-          when 16#05# =>
-            if signed(opa1) < imm15 then
-              ex1_result <= to_unsigned(1, 64);
-            end if;
-          when others =>
-            if opa1 < imm15u then ex1_result <= to_unsigned(1, 64); end if;
-        end case;
-      elsif op = 16#0D# then
-        ex1_result <= sext32(opa1(31 downto 0)
-                             + unsigned(to_signed(imm15, 32)));
-      elsif (op >= 16#07# and op <= 16#09#)
-            or (op >= 16#0E# and op <= 16#10#) then
-        case op is
-          when 16#07# => ex1_result <= shift_left(opa1, to_integer(unsigned(instr(5 downto 0))));
-          when 16#08# => ex1_result <= shift_right(opa1, to_integer(unsigned(instr(5 downto 0))));
-          when 16#09# => ex1_result <= unsigned(shift_right(signed(opa1), to_integer(unsigned(instr(5 downto 0)))));
-          when 16#0E# => ex1_result <= sext32(shift_left(opa1(31 downto 0), to_integer(unsigned(instr(4 downto 0)))));
-          when 16#0F# => ex1_result <= sext32(shift_right(opa1(31 downto 0), to_integer(unsigned(instr(4 downto 0)))));
-          when others => ex1_result <= sext32(unsigned(shift_right(signed(opa1(31 downto 0)), to_integer(unsigned(instr(4 downto 0))))));
-        end case;
-      elsif op = 16#0A# then
-        ex1_result <= sext32(imm20 & x"000");
-      elsif op = 16#0B# then
-        ex1_result <= idex1_pc_r + sext32(imm20 & x"000");
-      elsif op = 16#0C# then
-        ex1_result <= unsigned(resize(signed(imm20), 64));
-      elsif op = 16#11# then
-        case to_integer(unsigned(instr(4 downto 0))) is
-          when 0 =>
-            if op_rs3_1(0) = '1' then ex1_result <= opa1 + opb1 + 1;
-            else ex1_result <= opa1 + opb1; end if;
-          when 1 =>
-            if op_rs3_1(0) = '1' then ex1_result <= opa1 - opb1 - 1;
-            else ex1_result <= opa1 - opb1; end if;
-          when others => ex1_result <= resize(opa1 * opb1, 64) + op_rs3_1;
-        end case;
-      end if;
-    end if;
-  end process;
-
-  ------------------------------------------------------------- interrupts
-  pending : process(all)
-    variable v : u64 := (others => '0');
-  begin
-    v := (others => '0');
-    v(1) := irq_software or sip_sw_r;
-    if irq_timer = '1' or time_r >= stimecmp_r then v(5) := '1'; end if;
-    v(9) := irq_external;
-    pending_vec <= v;
-  end process;
-
-  irq_sel : process(all)
-    variable act : u64;
-  begin
-    act := sie_r and pending_vec;
-    irq_num <= 0;
-    if act(9) = '1' then irq_num <= 9;
-    elsif act(5) = '1' then irq_num <= 5;
-    elsif act(1) = '1' then irq_num <= 1;
-    end if;
-    -- Taken at the EX boundary, pre-empting the EX instruction (sepc = its
-    -- PC, it re-executes after ERET).  Traps/halt in EX win; WFI wakes and
-    -- retires first, the next instruction is interrupted.
-    if idex_valid_r = '1' and ex_trap = '0' and ex_halt = '0'
-       and ex_wfi = '0' and sstatus_r(0) = '1' and act /= 0 then
-      irq_take <= '1';
-    else
-      irq_take <= '0';
-    end if;
-  end process;
-
-  load_use : process(all)
-    variable rd : std_logic_vector(4 downto 0);
-  begin
-    rd := idex_instr_r(24 downto 20);
-    -- Conservative source check (rs1/rs2/rd-slot/rs3 fields): false stalls
-    -- on immediate bits are harmless, one bubble at most.
-    if idex_valid_r = '1' and ex_isload = '1' and ex_trap = '0'
-       and fq_count_r >= 1 and rd /= "00000"
-       and (fq_instr_r(0)(19 downto 15) = rd
-            or fq_instr_r(0)(14 downto 10) = rd
-            or fq_instr_r(0)(24 downto 20) = rd
-            or fq_instr_r(0)(9 downto 5) = rd
-            or (pair_ok = '1'
-                and (fq_instr_r(1)(19 downto 15) = rd
-                     or fq_instr_r(1)(14 downto 10) = rd
-                     or fq_instr_r(1)(24 downto 20) = rd
-                     or fq_instr_r(1)(9 downto 5) = rd))) then
-      load_use_stall <= '1';
-    else
-      load_use_stall <= '0';
-    end if;
-  end process;
-
-  --------------------------------------------------------------------- EX
-  ex_decode : process(all)
-    variable instr   : std_logic_vector(31 downto 0);
-    variable op      : integer;
-    variable funct   : integer;
-    variable imm15   : integer;
-    variable imm15u  : u64;
-    variable imm20   : unsigned(19 downto 0);
-    variable b_imm   : integer;
-    variable addr    : u64;
-    variable size    : integer;
-    variable csr_num : integer;
-    variable csr_old : u64;
-    variable csr_known, csr_ro, csr_sup : boolean;
-    variable csr_src : u64;
-    variable csr_writes : boolean;
-    variable taken   : boolean;
-    variable bus_ok  : boolean;
-
-    procedure illegal is
+    -- Precise trap/interrupt dispatch at the commit boundary: the
+    -- whole ROB is flushed, nothing younger has acted architecturally.
+    -- SPP polarity per ISA/model: SPP = 1 iff previous mode was U.
+    procedure trap_dispatch(cause : u64; tval : u64; epc : u64;
+                            vector_index : natural) is
     begin
-      ex_trap <= '1';
-      ex_cause <= to_unsigned(2, 64);
-      ex_tval <= resize(unsigned(instr), 64);
+      sepc_v := epc;
+      scause_v := cause;
+      stval_v := tval;
+      cause_v := cause;
+      if mode_s_v then sstatus_v(2) := '0'; else sstatus_v(2) := '1'; end if;
+      sstatus_v(1) := sstatus_v(0);          -- SPIE <- SIE
+      sstatus_v(0) := '0';                   -- SIE <- 0
+      mode_s_v := true;
+      if stvec_v(1 downto 0) = "01" then
+        pc_fetch_v := (stvec_v and x"FFFFFFFFFFFFFFFC")
+                      + to_unsigned(4 * vector_index, 64);
+      else
+        pc_fetch_v := stvec_v and x"FFFFFFFFFFFFFFFC";
+      end if;
+      flush_all;
     end procedure;
-  begin
-    instr  := idex_instr_r;
-    op     := to_integer(unsigned(instr(31 downto 25)));
-    funct  := to_integer(unsigned(instr(9 downto 0)));
-    imm15  := to_integer(signed(instr(14 downto 0)));
-    imm15u := unsigned(resize(signed(instr(14 downto 0)), 64));
-    imm20  := unsigned(instr(19 downto 0));
-    b_imm  := to_integer(signed(std_logic_vector'(instr(24 downto 20) & instr(9 downto 0))));
 
-    ex_trap <= '0'; ex_cause <= (others => '0'); ex_tval <= (others => '0');
-    ex_halt <= '0'; ex_redirect <= '0'; ex_target <= (others => '0');
-    ex_result <= (others => '0'); ex_rd <= instr(24 downto 20);
-    ex_write_rd <= '0'; ex_isload <= '0'; ex_isstore <= '0';
-    ex_addr <= (others => '0'); ex_wdata <= op_store;
-    ex_size <= 8; ex_sign <= '0';
-    ex_csr_write <= '0'; ex_csr_num <= 0; ex_csr_new <= (others => '0');
-    ex_eret <= '0'; ex_wfi <= '0'; ex_wfi_stall <= '0';
-    ex_cache_op <= 0; ex_fence_i <= '0';
+    -- Pop the ROB head after a commit: architectural register write,
+    -- RAT release, LSQ release, instret and the trace line.
+    procedure commit_pop is
+      variable e : rob_entry_t := rob_v(rob_head_v);
+    begin
+      if e.write_rd and e.rd /= 0 then
+        regs_v(e.rd) := e.result;
+      end if;
+      if e.write_rd then
+        if e.rd /= 0 then
+          trace_commit(e.pc, e.rd, e.result);
+        else
+          trace_commit(e.pc, 0, (others => '0'));
+        end if;
+      else
+        trace_commit(e.pc, -1, (others => '0'));
+      end if;
+      if e.write_rd and e.rd /= 0 and rat_valid_v(e.rd)
+         and rat_tag_v(e.rd) = rob_head_v then
+        rat_valid_v(e.rd) := false;
+      end if;
+      if e.lsq >= 0 then
+        lsq_v(e.lsq).valid := false;
+      end if;
+      rob_v(rob_head_v).valid := false;
+      rob_head_v := (rob_head_v + 1) mod ROB_N;
+      rob_count_v := rob_count_v - 1;
+      instret_v := instret_v + 1;
+    end procedure;
 
-    if idex_valid_r = '1' then
-      if idex_ffault_r = '1' then
-        ex_trap <= '1'; ex_cause <= idex_fcause_r; ex_tval <= idex_pc_r;
-      elsif instr = x"00000000" then
-        illegal;
+    procedure apply_csr_write(num : integer; new_val : u64) is
+      variable cfg_v : u64;
+      variable byte_v : unsigned(7 downto 0);
+    begin
+      case num is
+        when 16#003# => fcsr_v := resize(new_val(8 downto 0), 64);
+        when 16#100# => sstatus_v := resize(new_val(9 downto 0), 64);
+        when 16#104# => sie_v := new_val and x"0000000000000222";
+        when 16#105# => stvec_v := new_val;
+        when 16#140# => sscratch_v := new_val;
+        when 16#141# => sepc_v := new_val;
+        when 16#142# => scause_v := new_val;
+        when 16#143# => stval_v := new_val;
+        when 16#144# => sip_sw_v := new_val(1) = '1';
+        when 16#14D# => stimecmp_v := new_val;
+        when 16#180# => ptbr_v := new_val;
+        when 16#3A0# =>
+          cfg_v := pmpcfg_v;
+          for i in 0 to 7 loop
+            if cfg_v(i * 8 + 7) = '0' then
+              byte_v := resize(shift_right(new_val, i * 8), 8) and x"9F";
+              cfg_v(i * 8 + 7 downto i * 8) := byte_v;
+            end if;
+          end loop;
+          pmpcfg_v := cfg_v;
+        when 16#3B0# to 16#3B7# =>
+          if pmpcfg_v((num - 16#3B0#) * 8 + 7) = '0' then
+            pmpaddr_v(num - 16#3B0#) := new_val;
+          end if;
+        when others => null;
+      end case;
+    end procedure;
+
+    -- Predictor update at branch/jump execute.
+    procedure predictor_update(pc : u64; is_cond : boolean;
+                               taken : boolean; target : u64;
+                               pred_ghr : natural) is
+      variable idx : natural;
+    begin
+      if is_cond then
+        idx := to_integer(unsigned(pc(11 downto 3))
+                          xor to_unsigned(pred_ghr, 9));
+        if taken then
+          if pht_v(idx) < 3 then pht_v(idx) := pht_v(idx) + 1; end if;
+        else
+          if pht_v(idx) > 0 then pht_v(idx) := pht_v(idx) - 1; end if;
+        end if;
+      end if;
+      if taken then
+        idx := to_integer(pc(7 downto 2));
+        btb_v(idx).valid := true;
+        btb_v(idx).tag := pc;
+        btb_v(idx).target := target;
+      end if;
+    end procedure;
+
+    impure function mode_sl return std_logic is
+    begin
+      if mode_s_v then return '1'; else return '0'; end if;
+    end function;
+
+    -- Serialising instruction at the ROB head: execute and commit it
+    -- now (action 0), stall commit (1: WFI waiting, CACHE writeback
+    -- in flight), or trap/halt (2: already dispatched/frozen).
+    -- Younger instructions were never dispatched behind it, so CSR,
+    -- mode, PMP and cache state seen here are exactly program-order.
+    procedure exec_serial_head(action : out integer) is
+      variable e : rob_entry_t := rob_v(rob_head_v);
+      variable op : integer := op_of(e.instr);
+      variable funct15 : integer :=
+        to_integer(unsigned(e.instr(14 downto 0)));
+      variable csr_num : integer := funct15;
+      variable csr_old : u64 := (others => '0');
+      variable csr_known, csr_ro, csr_sup, csr_writes : boolean;
+      variable csr_src, csr_new : u64;
+      variable hit : boolean;
+      variable way, victim, set : natural;
+      procedure resume_commit is
+      begin
+        commit_pop;
+        serial_in_rob_v := false;
+        fetch_stop_v := false;
+        fq_count_v := 0;
+        pc_fetch_v := e.pc + 4;
+        action := 0;
+      end procedure;
+      procedure do_trap(cause : u64; tval : u64) is
+      begin
+        trap_dispatch(cause, tval, e.pc,
+                      to_integer(cause(15 downto 0)));
+        action := 2;
+      end procedure;
+      procedure do_illegal is
+      begin
+        do_trap(to_unsigned(2, 64), resize(unsigned(e.instr), 64));
+      end procedure;
+    begin
+      action := 1;
+      if op = 16#40# then                                    -- SYSTEM
+        if e.instr(24 downto 15) /= "0000000000" then
+          do_illegal;
+        else
+          case funct15 is
+            when 0 =>                                        -- ECALL
+              if mode_s_v then
+                do_trap(to_unsigned(9, 64), (others => '0'));
+              else
+                do_trap(to_unsigned(8, 64), (others => '0'));
+              end if;
+            when 1 =>                                        -- EBREAK
+              if stvec_v = 0 then
+                halted_v := true;
+                halt_pc_v := e.pc;
+                cause_v := to_unsigned(3, 64);
+                action := 2;
+              else
+                do_trap(to_unsigned(3, 64), (others => '0'));
+              end if;
+            when 2 =>                                        -- WFI
+              if not mode_s_v then
+                do_illegal;
+              elsif (sie_v and pending_vec) = 0 then
+                action := 1;                                 -- wait
+              else
+                resume_commit;   -- wakes, retires; irq on next instr
+              end if;
+            when 3 =>                                        -- ERET
+              if not mode_s_v then
+                do_illegal;
+              else
+                -- SPP = 1 -> U, SPP = 0 -> S (ISA polarity)
+                mode_s_v := sstatus_v(2) = '0';
+                sstatus_v(0) := sstatus_v(1);                -- SIE<-SPIE
+                sstatus_v(1) := '1';                         -- SPIE<-1
+                resume_commit;
+                pc_fetch_v := sepc_v;
+              end if;
+            when 4 => resume_commit;                         -- FENCE
+            when 5 =>                                        -- FENCE.I
+              for si in 0 to 127 loop
+                ic_valid_v(si, 0) := false;
+                ic_valid_v(si, 1) := false;
+              end loop;
+              resume_commit;
+            when 6 => resume_commit;                         -- SFENCE.VMA
+            when others => do_illegal;
+          end case;
+        end if;
+      elsif op >= 16#41# and op <= 16#46# then               -- CSR ops
+        csr_known := true; csr_ro := false; csr_sup := true;
+        case csr_num is
+          when 16#003# => csr_old := fcsr_v; csr_sup := false;
+          when 16#100# => csr_old := sstatus_v;
+          when 16#104# => csr_old := sie_v;
+          when 16#105# => csr_old := stvec_v;
+          when 16#140# => csr_old := sscratch_v;
+          when 16#141# => csr_old := sepc_v;
+          when 16#142# => csr_old := scause_v;
+          when 16#143# => csr_old := stval_v;
+          when 16#144# => csr_old := pending_vec;
+          when 16#14D# => csr_old := stimecmp_v;
+          when 16#180# => csr_old := ptbr_v;
+          when 16#3A0# => csr_old := pmpcfg_v;
+          when 16#3B0# to 16#3B7# =>
+            csr_old := pmpaddr_v(csr_num - 16#3B0#);
+          when 16#C00# => csr_old := cycle_v; csr_ro := true; csr_sup := false;
+          when 16#C01# => csr_old := time_v; csr_ro := true; csr_sup := false;
+          when 16#C02# => csr_old := instret_v; csr_ro := true; csr_sup := false;
+          when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
+          when 16#F15# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
+          when others => csr_known := false;
+        end case;
+        if op >= 16#44# then
+          csr_src := resize(unsigned(e.instr(19 downto 15)), 64);
+        else
+          csr_src := e.src_val;
+        end if;
+        csr_writes := not ((op = 16#42# or op = 16#43#
+                            or op = 16#45# or op = 16#46#)
+                           and e.instr(19 downto 15) = "00000");
+        if not csr_known then
+          do_illegal;
+        elsif csr_sup and not mode_s_v then
+          do_illegal;
+        elsif csr_writes and csr_ro then
+          do_illegal;
+        else
+          if csr_writes then
+            case op is
+              when 16#41# | 16#44# => csr_new := csr_src;
+              when 16#42# | 16#45# => csr_new := csr_old or csr_src;
+              when others          => csr_new := csr_old and not csr_src;
+            end case;
+            apply_csr_write(csr_num, csr_new);
+          end if;
+          rob_v(rob_head_v).result := csr_old;
+          rob_v(rob_head_v).result_ready := true;
+          resume_commit;
+        end if;
+      else                                                   -- CACHE
+        if funct15 > 2 then
+          resume_commit;                    -- other selectors: NOP
+        elsif pmp_fault(pmpcfg_v, pmpaddr_v,
+                        mode_sl, e.src_val, 1) then
+          -- PMP-checked like a store (DECISIONS #12)
+          do_trap(to_unsigned(7, 64), e.src_val);
+        elsif e.src_val >= to_unsigned(RAM_SIZE, 64) then
+          resume_commit;                    -- non-RAM: NOP
+        else
+          cache_lookup(1, e.src_val, hit, way, victim, set);
+          if hit and dc_dirty_v(set, way) and funct15 /= 1 then
+            -- clean/flush of a dirty line: write back first, then
+            -- this same head entry commits on a later cycle.
+            if cstate_v = C_IDLE then
+              fsm_set_v := set;
+              fsm_way_v := way;
+              cwb_op_v := funct15 + 1;
+              wb_addr_v := shift_left(shift_right(e.src_val, 5), 5);
+              wb_line_v := dc_data_v(set, way);
+              beat_v := 0;
+              cstate_v := C_CWB;
+            end if;
+            action := 1;
+          else
+            if hit and funct15 /= 0 then   -- invalidate / flush
+              dc_valid_v(set, way) := false;
+              dc_dirty_v(set, way) := false;
+            end if;
+            resume_commit;
+          end if;
+        end if;
+      end if;
+    end procedure;
+
+    -- Execute one issued IQ entry (single-cycle execute; multiply /
+    -- divide combinational, as in earlier stages).  On a D-cache miss
+    -- the load stays in the IQ and re-issues after the fill; every
+    -- other outcome frees the IQ entry, marks the ROB entry done and
+    -- broadcasts the result tag for wakeup.  A branch/jump mispredict
+    -- flushes all younger state and redirects fetch.
+    procedure execute_iq(iq_idx : natural) is
+      variable q : iq_entry_t := iq_v(iq_idx);
+      variable ri : natural := q.rob_idx;
+      variable e : rob_entry_t := rob_v(ri);
+      variable instr : std_logic_vector(31 downto 0) := e.instr;
+      variable op : integer := op_of(instr);
+      variable funct : integer := to_integer(unsigned(instr(9 downto 0)));
+      variable imm15 : integer := to_integer(signed(instr(14 downto 0)));
+      variable imm15u : u64 :=
+        unsigned(resize(signed(instr(14 downto 0)), 64));
+      variable imm20 : unsigned(19 downto 0) := unsigned(instr(19 downto 0));
+      variable b_imm : integer := to_integer(signed(
+        std_logic_vector'(instr(24 downto 20) & instr(9 downto 0))));
+      variable opa : u64 := q.val1;
+      variable opb : u64 := q.val2;
+      variable addr : u64;
+      variable size : natural;
+      variable bus_ok : boolean;
+      variable taken : boolean;
+      variable next_pc : u64;
+      variable hit : boolean;
+      variable way, victim, set : natural;
+      variable line_v : line_t;
+      variable chunk, raw : u64;
+      variable keep_iq : boolean := false;
+      procedure set_result(v : u64) is
+      begin
+        rob_v(ri).result := v;
+        rob_v(ri).result_ready := true;
+        rob_v(ri).done := true;
+        wakeup(ri, v);
+      end procedure;
+      procedure set_trap(cause : u64; tval : u64) is
+      begin
+        rob_v(ri).trap := true;
+        rob_v(ri).cause := cause;
+        rob_v(ri).tval := tval;
+        rob_v(ri).done := true;
+      end procedure;
+      procedure set_illegal is
+      begin
+        set_trap(to_unsigned(2, 64), resize(unsigned(instr), 64));
+      end procedure;
+      procedure resolve_control(actual_next : u64; was_taken : boolean;
+                                target : u64) is
+      begin
+        predictor_update(e.pc, e.is_cond, was_taken, target, e.pred_ghr);
+        rob_v(ri).done := true;
+        if actual_next /= e.pred_next then
+          trace_marker("# mispredict pc=" & hex64(e.pc));
+          if e.is_cond then
+            ghr_v := ((e.pred_ghr mod 256) * 2)
+                     + boolean'pos(was_taken);
+          else
+            ghr_v := e.pred_ghr;
+          end if;
+          flush_younger(ri, actual_next);
+        end if;
+      end procedure;
+    begin
+      if instr = x"00000000" then
+        set_illegal;
       elsif op = 16#00# then                                   -- ALU_R
         if funct > 40 then
-          illegal;
+          set_illegal;
         elsif is_unary(funct) and instr(14 downto 10) /= "00000" then
-          illegal;
+          set_illegal;
         else
-          ex_result <= alu_r(funct, opa, opb);
-          ex_write_rd <= '1';
+          set_result(alu_r(funct, opa, opb));
         end if;
       elsif op >= 16#01# and op <= 16#06# then                 -- imm ALU
-        ex_write_rd <= '1';
         case op is
-          when 16#01# => ex_result <= opa + imm15u;            -- ADDI
-          when 16#02# => ex_result <= opa and imm15u;          -- ANDI
-          when 16#03# => ex_result <= opa or imm15u;           -- ORI
-          when 16#04# => ex_result <= opa xor imm15u;          -- XORI
-          when 16#05# =>                                       -- SLTI
-            if signed(opa) < imm15 then ex_result <= to_unsigned(1, 64);
-            else ex_result <= (others => '0'); end if;
-          when others =>                                       -- SLTIU
-            if opa < imm15u then ex_result <= to_unsigned(1, 64);
-            else ex_result <= (others => '0'); end if;
+          when 16#01# => set_result(opa + imm15u);
+          when 16#02# => set_result(opa and imm15u);
+          when 16#03# => set_result(opa or imm15u);
+          when 16#04# => set_result(opa xor imm15u);
+          when 16#05# =>
+            if signed(opa) < imm15 then set_result(to_unsigned(1, 64));
+            else set_result((others => '0')); end if;
+          when others =>
+            if opa < imm15u then set_result(to_unsigned(1, 64));
+            else set_result((others => '0')); end if;
         end case;
       elsif op = 16#0D# then                                   -- ADDIW
-        ex_write_rd <= '1';
-        ex_result <= sext32(opa(31 downto 0)
-                            + unsigned(to_signed(imm15, 32)));
+        set_result(sext32(opa(31 downto 0)
+                          + unsigned(to_signed(imm15, 32))));
       elsif (op >= 16#07# and op <= 16#09#)
             or (op >= 16#0E# and op <= 16#10#) then            -- shift-imm
         if instr(14 downto 6) /= "000000000" then
-          illegal;
+          set_illegal;
         else
-          ex_write_rd <= '1';
           case op is
-            when 16#07# => ex_result <= shift_left(opa, to_integer(unsigned(instr(5 downto 0))));
-            when 16#08# => ex_result <= shift_right(opa, to_integer(unsigned(instr(5 downto 0))));
-            when 16#09# => ex_result <= unsigned(shift_right(signed(opa), to_integer(unsigned(instr(5 downto 0)))));
-            when 16#0E# => ex_result <= sext32(shift_left(opa(31 downto 0), to_integer(unsigned(instr(4 downto 0)))));
-            when 16#0F# => ex_result <= sext32(shift_right(opa(31 downto 0), to_integer(unsigned(instr(4 downto 0)))));
-            when others => ex_result <= sext32(unsigned(shift_right(signed(opa(31 downto 0)), to_integer(unsigned(instr(4 downto 0))))));
+            when 16#07# => set_result(shift_left(opa,
+              to_integer(unsigned(instr(5 downto 0)))));
+            when 16#08# => set_result(shift_right(opa,
+              to_integer(unsigned(instr(5 downto 0)))));
+            when 16#09# => set_result(unsigned(shift_right(signed(opa),
+              to_integer(unsigned(instr(5 downto 0))))));
+            when 16#0E# => set_result(sext32(shift_left(opa(31 downto 0),
+              to_integer(unsigned(instr(4 downto 0))))));
+            when 16#0F# => set_result(sext32(shift_right(opa(31 downto 0),
+              to_integer(unsigned(instr(4 downto 0))))));
+            when others => set_result(sext32(unsigned(shift_right(
+              signed(opa(31 downto 0)),
+              to_integer(unsigned(instr(4 downto 0)))))));
           end case;
         end if;
       elsif op = 16#0A# then                                   -- LUI
-        ex_write_rd <= '1';
-        ex_result <= sext32(imm20 & x"000");
+        set_result(sext32(imm20 & x"000"));
       elsif op = 16#0B# then                                   -- AUIPC
-        ex_write_rd <= '1';
-        ex_result <= idex_pc_r + sext32(imm20 & x"000");
+        set_result(e.pc + sext32(imm20 & x"000"));
       elsif op = 16#0C# then                                   -- LI20
-        ex_write_rd <= '1';
-        ex_result <= unsigned(resize(signed(imm20), 64));
+        set_result(unsigned(resize(signed(imm20), 64)));
       elsif op = 16#11# then                                   -- ALU_R3
-        ex_write_rd <= '1';
         case to_integer(unsigned(instr(4 downto 0))) is
-          when 0 =>                                            -- ADDC
-            if op_rs3(0) = '1' then ex_result <= opa + opb + 1;
-            else ex_result <= opa + opb; end if;
-          when 1 =>                                            -- SUBB
-            if op_rs3(0) = '1' then ex_result <= opa - opb - 1;
-            else ex_result <= opa - opb; end if;
-          when 2 => ex_result <= resize(opa * opb, 64) + op_rs3;  -- MADD
-          when others => illegal; ex_write_rd <= '0';
+          when 0 =>
+            if q.val3(0) = '1' then set_result(opa + opb + 1);
+            else set_result(opa + opb); end if;
+          when 1 =>
+            if q.val3(0) = '1' then set_result(opa - opb - 1);
+            else set_result(opa - opb); end if;
+          when 2 => set_result(resize(opa * opb, 64) + q.val3);
+          when others => set_illegal;
         end case;
-      elsif op >= 16#18# and op <= 16#1E# then                 -- loads
-        case op is
-          when 16#18# | 16#1C# => size := 1;
-          when 16#19# | 16#1D# => size := 2;
-          when 16#1A# | 16#1E# => size := 4;
-          when others          => size := 8;
-        end case;
+      elsif is_load_op(op) then                                -- loads
+        size := mem_size_of(op);
         addr := opa + imm15u;
-        ex_addr <= addr; ex_size <= size;
-        if op = 16#18# or op = 16#19# or op = 16#1A# or op = 16#1B# then
-          ex_sign <= '1';
-        end if;
+        rob_v(ri).addr := addr;
+        rob_v(ri).size := size;
+        rob_v(ri).sign := load_sign_of(op);
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
         if (size = 2 and addr(0) = '1')
            or (size = 4 and addr(1 downto 0) /= "00")
            or (size = 8 and addr(2 downto 0) /= "000") then
-          ex_trap <= '1'; ex_cause <= to_unsigned(4, 64); ex_tval <= addr;
-        elsif pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, addr, 0)
-              or pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r,
+          set_trap(to_unsigned(4, 64), addr);
+        elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 0)
+              or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
                            addr + to_unsigned(size - 1, 64), 0) then
-          ex_trap <= '1'; ex_cause <= to_unsigned(5, 64); ex_tval <= addr;
+          set_trap(to_unsigned(5, 64), addr);
         elsif not bus_ok then
-          ex_trap <= '1'; ex_cause <= to_unsigned(5, 64); ex_tval <= addr;
+          set_trap(to_unsigned(5, 64), addr);
+        elsif addr >= to_unsigned(RAM_SIZE, 64) then
+          -- MMIO load: address known, side effect serialised at
+          -- commit; result (and wakeup) only exist then.
+          rob_v(ri).mmio := true;
+          rob_v(ri).done := true;
         else
-          ex_isload <= '1'; ex_write_rd <= '1';
+          cache_lookup(1, addr, hit, way, victim, set);
+          if not hit then
+            -- Blocking fill for the memory port; this load waits in
+            -- the IQ, younger ALU work continues around it.
+            if cstate_v = C_IDLE then
+              dc_misses_v := dc_misses_v + 1;
+              rob_v(ri).mem_missed := true;
+              start_dfill(addr, set, victim);
+            end if;
+            keep_iq := true;
+          else
+            if not e.mem_missed then
+              dc_hits_v := dc_hits_v + 1;
+            end if;
+            if way = 0 then dc_lru_v(set) := 1;
+            else dc_lru_v(set) := 0; end if;
+            line_v := dc_data_v(set, way);
+            chunk := (others => '0');
+            for i in 0 to 7 loop
+              chunk(i * 8 + 7 downto i * 8) := unsigned(line_v(
+                to_integer(addr(4 downto 3)) * 64 + i * 8 + 7
+                downto to_integer(addr(4 downto 3)) * 64 + i * 8));
+            end loop;
+            raw := shift_right(chunk, to_integer(addr(2 downto 0)) * 8);
+            -- Store-to-load forwarding: merge bytes from every older
+            -- uncommitted store (oldest first, youngest wins).  Issue
+            -- selection guaranteed all older store addresses are
+            -- known, so overlap is decidable here.
+            for oi in 0 to ROB_N - 1 loop
+              if oi < rob_count_v
+                 and rob_v((rob_head_v + oi) mod ROB_N).seq < e.seq
+                 and rob_v((rob_head_v + oi) mod ROB_N).is_store
+                 and rob_v((rob_head_v + oi) mod ROB_N).lsq >= 0 then
+                for i in 0 to 7 loop
+                  if i < size then
+                    for j in 0 to 7 loop
+                      if j < lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).size
+                         and addr + to_unsigned(i, 64)
+                             = lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).addr + to_unsigned(j, 64) then
+                        raw(i * 8 + 7 downto i * 8) :=
+                          lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq).data(j * 8 + 7 downto j * 8);
+                      end if;
+                    end loop;
+                  end if;
+                end loop;
+              end if;
+            end loop;
+            case size is
+              when 1 =>
+                if load_sign_of(op) then
+                  set_result(unsigned(resize(signed(raw(7 downto 0)), 64)));
+                else
+                  set_result(resize(raw(7 downto 0), 64));
+                end if;
+              when 2 =>
+                if load_sign_of(op) then
+                  set_result(unsigned(resize(signed(raw(15 downto 0)), 64)));
+                else
+                  set_result(resize(raw(15 downto 0), 64));
+                end if;
+              when 4 =>
+                if load_sign_of(op) then
+                  set_result(sext32(raw(31 downto 0)));
+                else
+                  set_result(resize(raw(31 downto 0), 64));
+                end if;
+              when others =>
+                set_result(raw);
+            end case;
+          end if;
         end if;
       elsif op = 16#1F# then                                   -- PREFETCH
-        null;                                                  -- hint, no trap
-      elsif op >= 16#20# and op <= 16#23# then                 -- stores
-        case op is
-          when 16#20# => size := 1;
-          when 16#21# => size := 2;
-          when 16#22# => size := 4;
-          when others => size := 8;
-        end case;
+        rob_v(ri).done := true;               -- hint, never traps
+      elsif is_store_op(op) then                               -- stores
+        size := mem_size_of(op);
         addr := opa + imm15u;
-        ex_addr <= addr; ex_size <= size;
+        rob_v(ri).addr := addr;
+        rob_v(ri).size := size;
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
         if (size = 2 and addr(0) = '1')
            or (size = 4 and addr(1 downto 0) /= "00")
            or (size = 8 and addr(2 downto 0) /= "000") then
-          ex_trap <= '1'; ex_cause <= to_unsigned(6, 64); ex_tval <= addr;
-        elsif pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, addr, 1)
-              or pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r,
+          set_trap(to_unsigned(6, 64), addr);
+        elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 1)
+              or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
                            addr + to_unsigned(size - 1, 64), 1) then
-          ex_trap <= '1'; ex_cause <= to_unsigned(7, 64); ex_tval <= addr;
+          set_trap(to_unsigned(7, 64), addr);
         elsif not bus_ok then
-          ex_trap <= '1'; ex_cause <= to_unsigned(7, 64); ex_tval <= addr;
+          set_trap(to_unsigned(7, 64), addr);
         else
-          ex_isstore <= '1';
+          -- Address/data known for forwarding; the cache/memory write
+          -- itself happens only at commit (precise stores).
+          if e.lsq >= 0 then
+            lsq_v(e.lsq).addr_known := true;
+            lsq_v(e.lsq).addr := addr;
+            lsq_v(e.lsq).data := opb;
+            lsq_v(e.lsq).size := size;
+          end if;
+          if addr >= to_unsigned(RAM_SIZE, 64) then
+            rob_v(ri).mmio := true;
+          end if;
+          rob_v(ri).done := true;
         end if;
-      elsif op >= 16#28# and op <= 16#2D# then                 -- branches
+      elsif is_branch_op(op) then                              -- branches
         case op is
           when 16#28# => taken := opa = opb;
           when 16#29# => taken := opa /= opb;
@@ -974,710 +1340,733 @@ begin
           when others => taken := opa >= opb;
         end case;
         if taken then
-          ex_redirect <= '1';
-          ex_target <= idex_pc_r
-            + unsigned(shift_left(to_signed(b_imm, 64), 2));
+          next_pc := e.pc + unsigned(shift_left(to_signed(b_imm, 64), 2));
+        else
+          next_pc := e.pc + 4;
         end if;
+        resolve_control(next_pc, taken, next_pc);
       elsif op = 16#2E# then                                   -- JAL
-        ex_write_rd <= '1';
-        ex_result <= idex_pc_r + 4;
-        ex_redirect <= '1';
-        ex_target <= idex_pc_r
+        set_result(e.pc + 4);
+        next_pc := e.pc
           + unsigned(shift_left(resize(signed(imm20), 64), 2));
+        resolve_control(next_pc, true, next_pc);
       elsif op = 16#2F# then                                   -- JALR
-        ex_write_rd <= '1';
-        ex_result <= idex_pc_r + 4;
-        ex_redirect <= '1';
-        ex_target <= opa + imm15u;                             -- no bit clear
-      elsif op = 16#40# then                                   -- SYSTEM
-        if instr(24 downto 15) /= "0000000000" then
-          illegal;
-        else
-          case to_integer(unsigned(instr(14 downto 0))) is
-            when 0 =>                                          -- ECALL
-              ex_trap <= '1'; ex_tval <= (others => '0');
-              if mode_s_r = '1' then ex_cause <= to_unsigned(9, 64);
-              else ex_cause <= to_unsigned(8, 64); end if;
-            when 1 =>                                          -- EBREAK
-              if stvec_r = 0 then
-                ex_halt <= '1'; ex_cause <= to_unsigned(3, 64);
-              else
-                ex_trap <= '1'; ex_cause <= to_unsigned(3, 64);
-                ex_tval <= (others => '0');
-              end if;
-            when 2 =>                                          -- WFI
-              if mode_s_r = '0' then
-                illegal;
-              else
-                ex_wfi <= '1';
-                if (sie_r and pending_vec) = 0 then
-                  ex_wfi_stall <= '1';
-                end if;
-              end if;
-            when 3 =>                                          -- ERET
-              if mode_s_r = '0' then
-                illegal;
-              else
-                ex_eret <= '1';
-                ex_redirect <= '1';
-                ex_target <= sepc_r;
-              end if;
-            when 4 => null;                                    -- FENCE
-            when 5 =>                                          -- FENCE.I
-              ex_fence_i <= '1';        -- invalidate I-cache (below)
-              ex_redirect <= '1';                              -- serialise
-              ex_target <= idex_pc_r + 4;
-            when 6 =>                                          -- SFENCE.VMA
-              ex_redirect <= '1';        -- no TLB yet; serialise only
-              ex_target <= idex_pc_r + 4;
-            when others => illegal;
-          end case;
-        end if;
-      elsif op >= 16#41# and op <= 16#46# then                 -- CSR ops
-        csr_num := to_integer(unsigned(instr(14 downto 0)));
-        csr_old := (others => '0');
-        csr_known := true; csr_ro := false; csr_sup := true;
-        case csr_num is
-          when 16#003# => csr_old := fcsr_r; csr_sup := false;
-          when 16#100# => csr_old := sstatus_r;
-          when 16#104# => csr_old := sie_r;
-          when 16#105# => csr_old := stvec_r;
-          when 16#140# => csr_old := sscratch_r;
-          when 16#141# => csr_old := sepc_r;
-          when 16#142# => csr_old := scause_r;
-          when 16#143# => csr_old := stval_r;
-          when 16#144# => csr_old := pending_vec;
-          when 16#14D# => csr_old := stimecmp_r;
-          when 16#180# => csr_old := ptbr_r;
-          when 16#3A0# => csr_old := pmpcfg_r;
-          when 16#3B0# to 16#3B7# =>
-            csr_old := pmpaddr_r(csr_num - 16#3B0#);
-          when 16#C00# => csr_old := cycle_r; csr_ro := true; csr_sup := false;
-          when 16#C01# => csr_old := time_r; csr_ro := true; csr_sup := false;
-          when 16#C02# => csr_old := instret_r; csr_ro := true; csr_sup := false;
-          when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
-          when 16#F15# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
-          when others => csr_known := false;
-        end case;
-        if op >= 16#44# then
-          csr_src := resize(unsigned(instr(19 downto 15)), 64);
-        else
-          csr_src := opa;
-        end if;
-        csr_writes := not ((op = 16#42# or op = 16#43#
-                            or op = 16#45# or op = 16#46#)
-                           and instr(19 downto 15) = "00000");
-        if not csr_known then
-          illegal;
-        elsif csr_sup and mode_s_r = '0' then
-          illegal;
-        elsif csr_writes and csr_ro then
-          illegal;
-        else
-          ex_write_rd <= '1';
-          ex_result <= csr_old;
-          if csr_writes then
-            ex_csr_write <= '1';
-            ex_csr_num <= csr_num;
-            case op is
-              when 16#41# | 16#44# => ex_csr_new <= csr_src;
-              when 16#42# | 16#45# => ex_csr_new <= csr_old or csr_src;
-              when others          => ex_csr_new <= csr_old and not csr_src;
-            end case;
-            ex_redirect <= '1';                                -- serialise
-            ex_target <= idex_pc_r + 4;
-          end if;
-        end if;
-      elsif op = 16#47# then                                   -- CACHE
-        -- imm15: 0 clean / 1 invalidate / 2 clean+invalidate, by rs1
-        -- address (F64-ISA.md section 11).  The operation itself runs
-        -- in MEM (in order against older stores); younger fetches are
-        -- flushed and refetched.  Other selectors and non-RAM addresses
-        -- are NOPs, matching the golden model.  PMP-checked like a
-        -- store (DECISIONS #12, Jeff 18 Dec 2026): U mode may only
-        -- maintain lines inside its PMP regions; violation traps
-        -- precisely with cause 7 (store access fault), tval = address.
-        if imm15 >= 0 and imm15 <= 2 then
-          if pmp_fault(pmpcfg_r, pmpaddr_r, mode_s_r, opa, 1) then
-            ex_trap <= '1'; ex_cause <= to_unsigned(7, 64);
-            ex_tval <= opa;
-          else
-            ex_cache_op <= imm15 + 1;
-            ex_addr <= opa;
-            ex_redirect <= '1';
-            ex_target <= idex_pc_r + 4;
-          end if;
-        end if;
+        set_result(e.pc + 4);
+        next_pc := opa + imm15u;              -- no bit-clearing
+        resolve_control(next_pc, true, next_pc);
       else
-        -- FP/SIMD/atomics/crypto/reserved: illegal in Stage 1.
-        illegal;
+        -- FP/SIMD/atomics/crypto/reserved: illegal until Stage 4.
+        set_illegal;
       end if;
-    end if;
-  end process;
-
-  -------------------------------------------------------------------- MEM
-  -- D-cache lookup for the MEM instruction (load/store, or CACHE op:
-  -- the set/tag compare is shared, dc_ram marks cacheable accesses).
-  dc_lookup : process(all)
-    variable set_v : natural range 0 to 127;
-  begin
-    set_v := to_integer(exmem_addr_r(11 downto 5));
-    dc_set <= set_v;
-    if dc_valid_r(set_v, 0) = '1'
-       and dc_tag_r(set_v, 0) = exmem_addr_r(63 downto 12) then
-      dc_hit <= '1'; dc_way <= 0;
-    elsif dc_valid_r(set_v, 1) = '1'
-          and dc_tag_r(set_v, 1) = exmem_addr_r(63 downto 12) then
-      dc_hit <= '1'; dc_way <= 1;
-    else
-      dc_hit <= '0'; dc_way <= 0;
-    end if;
-    if dc_valid_r(set_v, 0) = '0' then
-      dc_victim <= 0;
-    elsif dc_valid_r(set_v, 1) = '0' then
-      dc_victim <= 1;
-    elsif dc_lru_r(set_v) = '0' then
-      dc_victim <= 0;
-    else
-      dc_victim <= 1;
-    end if;
-    if exmem_valid_r = '1' and (exmem_isload_r = '1'
-                                or exmem_isstore_r = '1')
-       and exmem_addr_r < to_unsigned(RAM_SIZE, 64) then
-      dc_ram <= '1';
-    else
-      dc_ram <= '0';
-    end if;
-  end process;
-
-  -- Backing data port: FSM writeback/fill beats while they run, else
-  -- the MEM access -- but only MMIO reaches the port now.  RAM loads
-  -- and stores are served by the D-cache (write-back: a store hit
-  -- touches no backing memory).  MMIO side effects are gated with
-  -- not cache_stall so a held MEM instruction fires exactly once, in
-  -- the cycle it completes.
-  dmem_port : process(all)
-    variable chunk : std_logic_vector(63 downto 0);
-  begin
-    chunk := (others => '0');
-    if beat_r <= 3 then               -- beat_r runs to 7 during I-fill
-      for i in 0 to 7 loop
-        chunk(i * 8 + 7 downto i * 8)
-          := wb_line_r(beat_r * 64 + i * 8 + 7 downto beat_r * 64 + i * 8);
-      end loop;
-    end if;
-    if cstate_r = C_DWB or cstate_r = C_CWB then
-      dmem_addr  <= std_logic_vector(wb_addr_r
-                                     + to_unsigned(beat_r * 8, 64));
-      dmem_wdata <= chunk;
-      dmem_we <= '1'; dmem_re <= '0'; dmem_size <= x"8";
-    elsif cstate_r = C_DFILL then
-      dmem_addr  <= std_logic_vector(fsm_addr_r
-                                     + to_unsigned(beat_r * 8, 64));
-      dmem_wdata <= (others => '0');
-      dmem_we <= '0'; dmem_re <= '0'; dmem_size <= x"8";
-    else
-      dmem_addr  <= std_logic_vector(exmem_addr_r);
-      dmem_wdata <= std_logic_vector(exmem_wdata_r);
-      dmem_size  <= std_logic_vector(to_unsigned(exmem_size_r, 4));
-      if exmem_valid_r = '1' and cache_stall = '0'
-         and exmem_addr_r >= to_unsigned(RAM_SIZE, 64) then
-        dmem_we <= exmem_isstore_r;
-        dmem_re <= exmem_isload_r;
-      else
-        dmem_we <= '0'; dmem_re <= '0';
+      if not keep_iq then
+        iq_v(iq_idx).valid := false;
       end if;
-    end if;
-  end process;
+    end procedure;
 
-  mem_extract : process(all)
-    variable raw : u64;
+    ----------------------------------------------------------------
+    -- cycle-local variables
+    ----------------------------------------------------------------
+    variable e_v : rob_entry_t;
+    variable committed_v : natural range 0 to 2;
+    variable action_v : integer;
+    variable act_v : u64;
+    variable irq_num_v : natural range 0 to 15;
+    variable hit_v : boolean;
+    variable way_v, victim_v, set_v : natural;
     variable line_v : line_t;
-    variable chunk : u64;
-  begin
-    if dc_ram = '1' and exmem_isload_r = '1' and dc_hit = '1' then
-      -- bytes from the cached line, shifted so the addressed byte is low
-      line_v := dc_data_r(dc_set, dc_way);
-      chunk := (others => '0');
-      for i in 0 to 7 loop
-        chunk(i * 8 + 7 downto i * 8) := unsigned(line_v(
-          to_integer(exmem_addr_r(4 downto 3)) * 64 + i * 8 + 7
-          downto to_integer(exmem_addr_r(4 downto 3)) * 64 + i * 8));
-      end loop;
-      raw := shift_right(chunk,
-                         to_integer(exmem_addr_r(2 downto 0)) * 8);
-    else
-      raw := unsigned(dmem_rdata);      -- MMIO (or don't-care on a miss)
-    end if;
-    if exmem_isload_r = '1' then
-      case exmem_size_r is
-        when 1 =>
-          if exmem_sign_r = '1' then
-            mem_result <= unsigned(resize(signed(raw(7 downto 0)), 64));
-          else mem_result <= resize(raw(7 downto 0), 64); end if;
-        when 2 =>
-          if exmem_sign_r = '1' then
-            mem_result <= unsigned(resize(signed(raw(15 downto 0)), 64));
-          else mem_result <= resize(raw(15 downto 0), 64); end if;
-        when 4 =>
-          if exmem_sign_r = '1' then
-            mem_result <= sext32(raw(31 downto 0));
-          else mem_result <= resize(raw(31 downto 0), 64); end if;
-        when others =>
-          mem_result <= raw;
-      end case;
-    else
-      mem_result <= exmem_result_r;
-    end if;
-  end process;
+    variable raw_v : u64;
+    variable lane_a_v, lane_b_v : integer range -1 to IQ_N - 1;
+    variable lane_a_seq_v, lane_b_seq_v : natural;
+    variable ready_v : boolean;
+    variable addr_v : u64;
+    variable dispatched_v : natural range 0 to 2;
+    variable fetched_v : natural range 0 to 2;
+    variable fq_e_v : fq_entry_t;
+    variable op_v : integer;
+    variable iq_free_v, lsq_free_v : integer;
+    variable mask_v : std_logic_vector(2 downto 0);
+    variable src_reg_v : natural range 0 to 31;
+    variable pred_next_v : u64;
+    variable pred_taken_v : boolean;
+    variable btb_idx_v : natural;
+    variable instr_v : std_logic_vector(31 downto 0);
+    variable ffault_v : boolean;
+    variable fcause_v : u64;
+    variable chunk_v : std_logic_vector(63 downto 0);
 
-  dbg_pc <= std_logic_vector(halt_pc_r) when halt_pend_r = '1' or halted_r = '1'
-            else std_logic_vector(pc_fetch_r);
-  dbg_halted <= halted_r;
-  dbg_cause <= std_logic_vector(cause_r);
-  dbg_icache_hits   <= std_logic_vector(ic_hits_r);
-  dbg_icache_misses <= std_logic_vector(ic_misses_r);
-  dbg_dcache_hits   <= std_logic_vector(dc_hits_r);
-  dbg_dcache_misses <= std_logic_vector(dc_misses_r);
-  dbg_reg_data <= (others => '0') when dbg_reg_addr = "00000"
-                  else std_logic_vector(
-                         regs_r(to_integer(unsigned(dbg_reg_addr))));
-
-  ------------------------------------------------------------- clocked core
-  clocked : process(clk)
-    variable trap_target : u64;
-    variable cause_val   : u64;
-    variable cfg_v       : u64;
-    variable byte_v      : unsigned(7 downto 0);
-    variable line_v      : line_t;
-    variable fq_n        : natural range 0 to 4;
-    variable fq_pc_v     : fq_pc_t;
-    variable fq_instr_v  : fq_instr_t;
-    variable fq_ff_v     : std_logic_vector(3 downto 0);
-    variable fq_fc_v     : fq_cause_t;
-    variable pop_n       : natural range 0 to 2;
-    variable push_n      : natural range 0 to 2;
   begin
     if rising_edge(clk) then
       if rst = '1' then
-        regs_r <= (others => (others => '0'));
-        mode_s_r <= '1';
-        fcsr_r <= (others => '0'); sstatus_r <= (others => '0');
-        sie_r <= (others => '0'); stvec_r <= (others => '0');
-        sscratch_r <= (others => '0'); sepc_r <= (others => '0');
-        scause_r <= (others => '0'); stval_r <= (others => '0');
-        sip_sw_r <= '0'; stimecmp_r <= (others => '1');
-        ptbr_r <= (others => '0'); pmpcfg_r <= (others => '0');
-        pmpaddr_r <= (others => (others => '0'));
-        cycle_r <= (others => '0'); time_r <= (others => '0');
-        instret_r <= (others => '0');
-        halted_r <= '0'; halt_pend_r <= '0';
-        halt_pc_r <= (others => '0'); cause_r <= (others => '0');
-        pc_fetch_r <= (others => '0');
-        fq_count_r <= 0; idex_valid_r <= '0'; idex1_valid_r <= '0';
-        exmem_valid_r <= '0'; memwb_valid_r <= '0';
-        exmem1_valid_r <= '0'; memwb1_valid_r <= '0';
-        exmem_rd_r <= (others => '0'); memwb_rd_r <= (others => '0');
-        exmem_isload_r <= '0'; exmem_isstore_r <= '0';
-        exmem_cache_op_r <= 0;
-        ic_valid_r <= (others => (others => '0'));
-        dc_valid_r <= (others => (others => '0'));
-        dc_dirty_r <= (others => (others => '0'));
+        regs_v := (others => (others => '0'));
+        mode_s_v := true;
+        fcsr_v := (others => '0'); sstatus_v := (others => '0');
+        sie_v := (others => '0'); stvec_v := (others => '0');
+        sscratch_v := (others => '0'); sepc_v := (others => '0');
+        scause_v := (others => '0'); stval_v := (others => '0');
+        sip_sw_v := false; stimecmp_v := (others => '1');
+        ptbr_v := (others => '0'); pmpcfg_v := (others => '0');
+        pmpaddr_v := (others => (others => '0'));
+        cycle_v := (others => '0'); time_v := (others => '0');
+        instret_v := (others => '0');
+        halted_v := false; halt_pc_v := (others => '0');
+        cause_v := (others => '0');
+        pc_fetch_v := (others => '0');
+        fq_count_v := 0; fetch_stop_v := false; i_missed_v := false;
+        rob_head_v := 0; rob_tail_v := 0; rob_count_v := 0;
+        for i in 0 to ROB_N - 1 loop rob_v(i) := ROB_EMPTY; end loop;
+        for i in 0 to IQ_N - 1 loop iq_v(i) := IQ_EMPTY; end loop;
+        for i in 0 to LSQ_N - 1 loop lsq_v(i) := LSQ_EMPTY; end loop;
+        rat_valid_v := (others => false);
+        seq_next_v := 0;
+        serial_in_rob_v := false;
+        ic_valid_v := (others => (others => false));
+        dc_valid_v := (others => (others => false));
+        dc_dirty_v := (others => (others => false));
+        ic_hits_v := (others => '0'); ic_misses_v := (others => '0');
+        dc_hits_v := (others => '0'); dc_misses_v := (others => '0');
+        cstate_v := C_IDLE; beat_v := 0;
+        btb_v := (others => (valid => false, tag => (others => '0'),
+                             target => (others => '0')));
+        pht_v := (others => 2);
+        ghr_v := 0;
+        mmio_inflight_v := false;
+        imem_addr_r <= (others => '0');
+        dmem_addr_r <= (others => '0');
+        dmem_wdata_r <= (others => '0');
+        dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";
+        dbg_pc_r <= (others => '0');
+        dbg_halted_r <= '0';
+        dbg_cause_r <= (others => '0');
         ic_hits_r <= (others => '0'); ic_misses_r <= (others => '0');
         dc_hits_r <= (others => '0'); dc_misses_r <= (others => '0');
-        i_missed_r <= '0'; d_missed_r <= '0';
-        cstate_r <= C_IDLE; beat_r <= 0;
-      elsif halted_r = '1' then
-        null;                                                  -- frozen
+        regs_sig <= (others => (others => '0'));
+
+      elsif halted_v then
+        dmem_we_r <= '0';
+        dmem_re_r <= '0';
+        dbg_halted_r <= '1';
+        dbg_pc_r <= std_logic_vector(halt_pc_v);
+        dbg_cause_r <= std_logic_vector(cause_v);
+
       else
-        -- counters
-        if sstatus_r(9) = '0' then                             -- CFREEZE
-          cycle_r <= cycle_r + 1;
-          time_r <= time_r + 1;
-        end if;
-
-        if cache_stall = '1' then
-          -- Pipeline frozen: no retire, no MEM side effect (ports gated
-          -- above), EX instruction held -- traps/interrupts are simply
-          -- taken later, still precisely.  Only the cache FSM moves.
-          if cstate_r = C_IDLE then
-            beat_r <= 0;
-            if d_miss_req = '1' then
-              dc_misses_r <= dc_misses_r + 1;
-              d_missed_r <= '1';
-              fsm_set_r <= dc_set;
-              fsm_way_r <= dc_victim;
-              fsm_tag_r <= exmem_addr_r(63 downto 12);
-              fsm_addr_r <= shift_left(shift_right(exmem_addr_r, 5), 5);
-              if dc_valid_r(dc_set, dc_victim) = '1'
-                 and dc_dirty_r(dc_set, dc_victim) = '1' then
-                wb_addr_r <= dc_tag_r(dc_set, dc_victim)
-                             & to_unsigned(dc_set, 7) & "00000";
-                wb_line_r <= dc_data_r(dc_set, dc_victim);
-                cstate_r <= C_DWB;            -- dirty victim first
-              else
-                cstate_r <= C_DFILL;
-              end if;
-            elsif cache_wb_req = '1' then
-              fsm_set_r <= dc_set;
-              fsm_way_r <= dc_way;
-              cwb_op_r <= exmem_cache_op_r;
-              wb_addr_r <= shift_left(shift_right(exmem_addr_r, 5), 5);
-              wb_line_r <= dc_data_r(dc_set, dc_way);
-              cstate_r <= C_CWB;
-            else                              -- i_miss_req
-              ic_misses_r <= ic_misses_r + 1;
-              i_missed_r <= '1';
-              fsm_set_r <= ic_set;
-              fsm_way_r <= ic_victim;
-              fsm_tag_r <= pc_fetch_r(63 downto 12);
-              fsm_addr_r <= shift_left(shift_right(pc_fetch_r, 5), 5);
-              cstate_r <= C_IFILL;
-            end if;
-          elsif cstate_r = C_IFILL then
-            line_v := fill_line_r;
-            for i in 0 to 3 loop
-              line_v(beat_r * 32 + i * 8 + 7 downto beat_r * 32 + i * 8)
-                := imem_data(i * 8 + 7 downto i * 8);
-            end loop;
-            fill_line_r <= line_v;
-            if beat_r = 7 then
-              ic_data_r(fsm_set_r, fsm_way_r) <= line_v;
-              ic_tag_r(fsm_set_r, fsm_way_r) <= fsm_tag_r;
-              ic_valid_r(fsm_set_r, fsm_way_r) <= '1';
-              if fsm_way_r = 0 then ic_lru_r(fsm_set_r) <= '1';
-              else ic_lru_r(fsm_set_r) <= '0'; end if;
-              cstate_r <= C_IDLE; beat_r <= 0;
-            else
-              beat_r <= beat_r + 1;
-            end if;
-          elsif cstate_r = C_DFILL then
-            line_v := fill_line_r;
-            for i in 0 to 7 loop
-              line_v(beat_r * 64 + i * 8 + 7 downto beat_r * 64 + i * 8)
-                := dmem_rdata(i * 8 + 7 downto i * 8);
-            end loop;
-            fill_line_r <= line_v;
-            if beat_r = 3 then
-              dc_data_r(fsm_set_r, fsm_way_r) <= line_v;
-              dc_tag_r(fsm_set_r, fsm_way_r) <= fsm_tag_r;
-              dc_valid_r(fsm_set_r, fsm_way_r) <= '1';
-              dc_dirty_r(fsm_set_r, fsm_way_r) <= '0';
-              if fsm_way_r = 0 then dc_lru_r(fsm_set_r) <= '1';
-              else dc_lru_r(fsm_set_r) <= '0'; end if;
-              cstate_r <= C_IDLE; beat_r <= 0;
-            else
-              beat_r <= beat_r + 1;
-            end if;
-          elsif cstate_r = C_DWB then
-            if beat_r = 3 then
-              cstate_r <= C_DFILL; beat_r <= 0;
-            else
-              beat_r <= beat_r + 1;
-            end if;
-          else                                -- C_CWB
-            if beat_r = 3 then
-              dc_dirty_r(fsm_set_r, fsm_way_r) <= '0';
-              if cwb_op_r = 3 then            -- flush: clean+invalidate
-                dc_valid_r(fsm_set_r, fsm_way_r) <= '0';
-              end if;
-              cstate_r <= C_IDLE; beat_r <= 0;
-            else
-              beat_r <= beat_r + 1;
-            end if;
-          end if;
-
-        else
-        -- WB: retire (both slots; pair WAW was prevented at issue)
-        if memwb_valid_r = '1' and memwb1_valid_r = '1' then
-          instret_r <= instret_r + 2;
-        elsif memwb_valid_r = '1' or memwb1_valid_r = '1' then
-          instret_r <= instret_r + 1;
-        end if;
-        if memwb_valid_r = '1' and memwb_rd_r /= "00000" then
-          regs_r(to_integer(unsigned(memwb_rd_r))) <= memwb_result_r;
-        end if;
-        if memwb1_valid_r = '1' and memwb1_rd_r /= "00000" then
-          regs_r(to_integer(unsigned(memwb1_rd_r))) <= memwb1_result_r;
-        end if;
-
-        -- MEM -> WB (always advances; MEM instructions cannot trap,
-        -- all faults were detected in EX)
-        memwb_valid_r <= exmem_valid_r;
-        memwb_rd_r <= exmem_rd_r;
-        memwb_result_r <= mem_result;
-        memwb1_valid_r <= exmem1_valid_r;
-        memwb1_rd_r <= exmem1_rd_r;
-        memwb1_result_r <= exmem1_result_r;
-
-        -- MEM instruction completes this cycle (every non-stall cycle,
-        -- including drain/WFI/load-use/trap cycles): apply its D-cache
-        -- effects exactly once.
-        if dc_ram = '1' then
-          if d_missed_r = '0' then
-            dc_hits_r <= dc_hits_r + 1;
-          end if;
-          d_missed_r <= '0';
-          if dc_way = 0 then dc_lru_r(dc_set) <= '1';
-          else dc_lru_r(dc_set) <= '0'; end if;
-          if exmem_isstore_r = '1' then       -- write-back store hit
-            line_v := dc_data_r(dc_set, dc_way);
-            for i in 0 to 7 loop
-              if i < exmem_size_r then
-                line_v((to_integer(exmem_addr_r(4 downto 0)) + i) * 8 + 7
-                       downto
-                       (to_integer(exmem_addr_r(4 downto 0)) + i) * 8)
-                  := std_logic_vector(
-                       exmem_wdata_r(i * 8 + 7 downto i * 8));
-              end if;
-            end loop;
-            dc_data_r(dc_set, dc_way) <= line_v;
-            dc_dirty_r(dc_set, dc_way) <= '1';
-          end if;
-        end if;
-        if exmem_valid_r = '1' and exmem_cache_op_r /= 0
-           and exmem_addr_r < to_unsigned(RAM_SIZE, 64)
-           and dc_hit = '1' then
-          -- clean of a dirty line already went through C_CWB (this is
-          -- the replay, now clean); invalidate drops dirty data by
-          -- design (DMA semantics, F64-ISA.md section 10).
-          if exmem_cache_op_r = 2 or exmem_cache_op_r = 3 then
-            dc_valid_r(dc_set, dc_way) <= '0';
-            dc_dirty_r(dc_set, dc_way) <= '0';
-          end if;
-        end if;
-
-        if halt_pend_r = '1' then
-          -- draining older instructions after EBREAK halt
-          exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
-          exmem_cache_op_r <= 0; i_missed_r <= '0';
-          exmem1_valid_r <= '0';
-          idex_valid_r <= '0'; idex1_valid_r <= '0'; fq_count_r <= 0;
-          if exmem_valid_r = '0' and memwb_valid_r = '0' then
-            halted_r <= '1';
-          end if;
-
-        elsif ex_wfi_stall = '1' and idex_valid_r = '1' then
-          -- WFI waits in EX; IF/ID frozen, MEM/WB drain
-          exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
-          exmem_cache_op_r <= 0;
-          exmem_rd_r <= (others => '0');
-          exmem1_valid_r <= '0'; idex1_valid_r <= '0';
-
-        elsif load_use_stall = '1' then
-          -- dependent held in ID, bubble into EX, load advances to MEM
-          exmem_valid_r <= '1';
-          exmem_rd_r <= idex_instr_r(24 downto 20);
-          exmem_result_r <= ex_result;
-          exmem_isload_r <= '1'; exmem_isstore_r <= '0';
-          exmem_cache_op_r <= 0;
-          exmem_addr_r <= ex_addr; exmem_wdata_r <= ex_wdata;
-          exmem_size_r <= ex_size; exmem_sign_r <= ex_sign;
-          exmem1_valid_r <= idex1_valid_r;
-          exmem1_rd_r <= idex1_instr_r(24 downto 20);
-          exmem1_result_r <= ex1_result;
-          idex_valid_r <= '0'; idex1_valid_r <= '0';
-          -- pc_fetch_r and fetch queue frozen
-
-        elsif idex_valid_r = '1'
-              and (ex_trap = '1' or irq_take = '1' or ex_halt = '1') then
-          -- precise trap / interrupt / halt at EX boundary
-          exmem_valid_r <= '0'; exmem_isload_r <= '0'; exmem_isstore_r <= '0';
-          exmem_cache_op_r <= 0; i_missed_r <= '0';
-          exmem_rd_r <= (others => '0');
-          exmem1_valid_r <= '0';
-          idex_valid_r <= '0'; idex1_valid_r <= '0'; fq_count_r <= 0;
-          if ex_halt = '1' then
-            halt_pend_r <= '1';
-            halt_pc_r <= idex_pc_r;
-            cause_r <= to_unsigned(3, 64);
+        ----------------------------------------------------------
+        -- Phase A: cache miss/writeback FSM beat.  The address for
+        -- this beat was driven at the end of last cycle, so the
+        -- combinational backing data is valid now.  Other phases
+        -- below still run: a fill blocks only the memory port.
+        ----------------------------------------------------------
+        if cstate_v = C_IFILL then
+          line_v := fill_line_v;
+          for i in 0 to 3 loop
+            line_v(beat_v * 32 + i * 8 + 7 downto beat_v * 32 + i * 8)
+              := imem_data(i * 8 + 7 downto i * 8);
+          end loop;
+          fill_line_v := line_v;
+          if beat_v = 7 then
+            ic_data_v(fsm_set_v, fsm_way_v) := line_v;
+            ic_tag_v(fsm_set_v, fsm_way_v) := fsm_tag_v;
+            ic_valid_v(fsm_set_v, fsm_way_v) := true;
+            if fsm_way_v = 0 then ic_lru_v(fsm_set_v) := 1;
+            else ic_lru_v(fsm_set_v) := 0; end if;
+            cstate_v := C_IDLE; beat_v := 0;
           else
-            if irq_take = '1' then
-              cause_val := (others => '0');
-              cause_val(63) := '1';
-              cause_val(3 downto 0) := to_unsigned(irq_num, 4);
-              stval_r <= (others => '0');
-              if stvec_r(1 downto 0) = "01" then
-                trap_target := (stvec_r and x"FFFFFFFFFFFFFFFC")
-                               + to_unsigned(4 * irq_num, 64);
+            beat_v := beat_v + 1;
+          end if;
+        elsif cstate_v = C_DFILL then
+          line_v := fill_line_v;
+          for i in 0 to 7 loop
+            line_v(beat_v * 64 + i * 8 + 7 downto beat_v * 64 + i * 8)
+              := dmem_rdata(i * 8 + 7 downto i * 8);
+          end loop;
+          fill_line_v := line_v;
+          if beat_v = 3 then
+            dc_data_v(fsm_set_v, fsm_way_v) := line_v;
+            dc_tag_v(fsm_set_v, fsm_way_v) := fsm_tag_v;
+            dc_valid_v(fsm_set_v, fsm_way_v) := true;
+            dc_dirty_v(fsm_set_v, fsm_way_v) := false;
+            if fsm_way_v = 0 then dc_lru_v(fsm_set_v) := 1;
+            else dc_lru_v(fsm_set_v) := 0; end if;
+            cstate_v := C_IDLE; beat_v := 0;
+          else
+            beat_v := beat_v + 1;
+          end if;
+        elsif cstate_v = C_DWB then
+          -- beat written by the SoC at this edge
+          if beat_v = 3 then
+            cstate_v := C_DFILL; beat_v := 0;
+          else
+            beat_v := beat_v + 1;
+          end if;
+        elsif cstate_v = C_CWB then
+          if beat_v = 3 then
+            dc_dirty_v(fsm_set_v, fsm_way_v) := false;
+            if cwb_op_v = 3 then          -- flush: clean+invalidate
+              dc_valid_v(fsm_set_v, fsm_way_v) := false;
+            end if;
+            cstate_v := C_IDLE; beat_v := 0;
+          else
+            beat_v := beat_v + 1;
+          end if;
+        end if;
+
+        committed_v := 0;
+
+        ----------------------------------------------------------
+        -- Phase B: complete a serialised MMIO access driven last
+        -- cycle.  The UART side effect happens at this edge in the
+        -- SoC; the load result is captured and broadcast now.
+        ----------------------------------------------------------
+        if mmio_inflight_v then
+          e_v := rob_v(rob_head_v);
+          if e_v.is_load then
+            raw_v := unsigned(dmem_rdata);
+            case e_v.size is
+              when 1 =>
+                if e_v.sign then
+                  rob_v(rob_head_v).result :=
+                    unsigned(resize(signed(raw_v(7 downto 0)), 64));
+                else
+                  rob_v(rob_head_v).result := resize(raw_v(7 downto 0), 64);
+                end if;
+              when 2 =>
+                if e_v.sign then
+                  rob_v(rob_head_v).result :=
+                    unsigned(resize(signed(raw_v(15 downto 0)), 64));
+                else
+                  rob_v(rob_head_v).result :=
+                    resize(raw_v(15 downto 0), 64);
+                end if;
+              when 4 =>
+                if e_v.sign then
+                  rob_v(rob_head_v).result := sext32(raw_v(31 downto 0));
+                else
+                  rob_v(rob_head_v).result :=
+                    resize(raw_v(31 downto 0), 64);
+                end if;
+              when others =>
+                rob_v(rob_head_v).result := raw_v;
+            end case;
+            rob_v(rob_head_v).result_ready := true;
+            wakeup(rob_head_v, rob_v(rob_head_v).result);
+          end if;
+          commit_pop;
+          committed_v := 1;
+          mmio_inflight_v := false;
+        end if;
+
+        ----------------------------------------------------------
+        -- Phase C: interrupt at the commit boundary.  Taken before
+        -- the head instruction commits (sepc = its PC, it re-executes
+        -- after ERET); a trapping head traps first, WFI wakes and
+        -- retires first.  Everything in flight is flushed; nothing
+        -- younger has acted architecturally.
+        ----------------------------------------------------------
+        act_v := sie_v and pending_vec;
+        irq_num_v := 0;
+        if act_v(9) = '1' then irq_num_v := 9;
+        elsif act_v(5) = '1' then irq_num_v := 5;
+        elsif act_v(1) = '1' then irq_num_v := 1;
+        end if;
+        if sstatus_v(0) = '1' and act_v /= 0 and rob_count_v > 0
+           and not rob_v(rob_head_v).trap
+           and not (rob_v(rob_head_v).serial
+                    and op_of(rob_v(rob_head_v).instr) = 16#40#
+                    and to_integer(unsigned(
+                          rob_v(rob_head_v).instr(14 downto 0))) = 2
+                    and rob_v(rob_head_v).instr(24 downto 15)
+                        = "0000000000") then
+          raw_v := (others => '0');
+          raw_v(63) := '1';
+          raw_v(3 downto 0) := to_unsigned(irq_num_v, 4);
+          trap_dispatch(raw_v, (others => '0'),
+                        rob_v(rob_head_v).pc, irq_num_v);
+        else
+          --------------------------------------------------------
+          -- Phase D: in-order commit, up to 2 per cycle.  Stores
+          -- write the D-cache here (fill first on a miss), MMIO
+          -- starts its serialised port cycle here, serialising
+          -- instructions execute here, traps dispatch here.
+          --------------------------------------------------------
+          while committed_v < 2 and rob_count_v > 0 loop
+            e_v := rob_v(rob_head_v);
+            if e_v.trap then
+              trap_dispatch(e_v.cause, e_v.tval, e_v.pc,
+                            to_integer(e_v.cause(15 downto 0)));
+              exit;
+            elsif e_v.serial then
+              exec_serial_head(action_v);
+              if action_v = 0 then
+                committed_v := committed_v + 1;
+              end if;
+              exit;   -- serialising ops commit alone / stall / trap
+            elsif not e_v.done then
+              exit;
+            elsif e_v.mmio then
+              -- drive the port for next cycle; commit completes in
+              -- phase B of that cycle, exactly one side effect.
+              mmio_inflight_v := true;
+              mmio_addr_v := e_v.addr;
+              mmio_size_v := e_v.size;
+              mmio_we_v := e_v.is_store;
+              if e_v.is_store and e_v.lsq >= 0 then
+                mmio_wdata_v := lsq_v(e_v.lsq).data;
               else
-                trap_target := stvec_r and x"FFFFFFFFFFFFFFFC";
+                mmio_wdata_v := (others => '0');
+              end if;
+              exit;
+            elsif e_v.is_store then
+              cache_lookup(1, e_v.addr, hit_v, way_v, victim_v, set_v);
+              if hit_v then
+                if not e_v.mem_missed then
+                  dc_hits_v := dc_hits_v + 1;
+                end if;
+                if way_v = 0 then dc_lru_v(set_v) := 1;
+                else dc_lru_v(set_v) := 0; end if;
+                line_v := dc_data_v(set_v, way_v);
+                for i in 0 to 7 loop
+                  if i < e_v.size and e_v.lsq >= 0 then
+                    line_v((to_integer(e_v.addr(4 downto 0)) + i) * 8 + 7
+                           downto
+                           (to_integer(e_v.addr(4 downto 0)) + i) * 8)
+                      := std_logic_vector(
+                           lsq_v(e_v.lsq).data(i * 8 + 7 downto i * 8));
+                  end if;
+                end loop;
+                dc_data_v(set_v, way_v) := line_v;
+                dc_dirty_v(set_v, way_v) := true;
+                commit_pop;
+                committed_v := committed_v + 1;
+              elsif cstate_v = C_IDLE then
+                dc_misses_v := dc_misses_v + 1;
+                rob_v(rob_head_v).mem_missed := true;
+                start_dfill(e_v.addr, set_v, victim_v);
+                exit;
+              else
+                exit;   -- memory port busy; ALU work continues
               end if;
             else
-              cause_val := ex_cause;
-              stval_r <= ex_tval;
-              if stvec_r(1 downto 0) = "01" then
-                trap_target := (stvec_r and x"FFFFFFFFFFFFFFFC")
-                  + shift_left(resize(ex_cause(15 downto 0), 64), 2);
-              else
-                trap_target := stvec_r and x"FFFFFFFFFFFFFFFC";
+              commit_pop;
+              committed_v := committed_v + 1;
+            end if;
+          end loop;
+        end if;
+
+        ----------------------------------------------------------
+        -- Phase E: issue select + execute, 2-wide.  Lane A takes the
+        -- oldest ready non-simple instruction if any (else the oldest
+        -- ready), lane B the oldest ready simple-ALU instruction.
+        -- Ready = all renamed sources woken.  A RAM load also needs
+        -- every older store's address known (so forwarding/overlap
+        -- is decidable) and the memory port free.  Wakeup from this
+        -- cycle's executes makes dependents issuable next cycle
+        -- (1-cycle execute latency, no same-cycle bypass chains).
+        ----------------------------------------------------------
+        lane_a_v := -1; lane_b_v := -1;
+        lane_a_seq_v := natural'high; lane_b_seq_v := natural'high;
+        for i in 0 to IQ_N - 1 loop
+          if iq_v(i).valid and iq_v(i).rdy1 and iq_v(i).rdy2
+             and iq_v(i).rdy3 then
+            e_v := rob_v(iq_v(i).rob_idx);
+            ready_v := true;
+            if e_v.is_load then
+              addr_v := iq_v(i).val1
+                + unsigned(resize(signed(e_v.instr(14 downto 0)), 64));
+              for s in 0 to LSQ_N - 1 loop
+                if lsq_v(s).valid and lsq_v(s).is_store
+                   and lsq_v(s).seq < e_v.seq
+                   and not lsq_v(s).addr_known then
+                  ready_v := false;
+                end if;
+              end loop;
+              if addr_v < to_unsigned(RAM_SIZE, 64)
+                 and cstate_v /= C_IDLE then
+                ready_v := false;
               end if;
             end if;
-            sepc_r <= idex_pc_r;
-            scause_r <= cause_val;
-            cause_r <= cause_val;
-            sstatus_r(2) <= mode_s_r;                          -- SPP
-            sstatus_r(1) <= sstatus_r(0);                      -- SPIE <- SIE
-            sstatus_r(0) <= '0';                               -- SIE <- 0
-            mode_s_r <= '1';
-            pc_fetch_r <= trap_target;
+            if ready_v then
+              if is_simple_alu(e_v.instr) then
+                if iq_v(i).seq < lane_b_seq_v then
+                  lane_b_v := i; lane_b_seq_v := iq_v(i).seq;
+                end if;
+              else
+                if iq_v(i).seq < lane_a_seq_v then
+                  lane_a_v := i; lane_a_seq_v := iq_v(i).seq;
+                end if;
+              end if;
+            end if;
           end if;
+        end loop;
+        if lane_a_v = -1 and lane_b_v /= -1 then
+          -- no full-lane work: oldest simple goes to lane A, next
+          -- oldest simple to lane B.
+          lane_a_v := lane_b_v; lane_a_seq_v := lane_b_seq_v;
+          lane_b_v := -1; lane_b_seq_v := natural'high;
+          for i in 0 to IQ_N - 1 loop
+            if iq_v(i).valid and i /= lane_a_v and iq_v(i).rdy1
+               and iq_v(i).rdy2 and iq_v(i).rdy3
+               and is_simple_alu(rob_v(iq_v(i).rob_idx).instr)
+               and iq_v(i).seq < lane_b_seq_v then
+              lane_b_v := i; lane_b_seq_v := iq_v(i).seq;
+            end if;
+          end loop;
+        end if;
+        if lane_a_v /= -1 then
+          execute_iq(lane_a_v);
+        end if;
+        if lane_b_v /= -1 and iq_v(lane_b_v).valid then
+          -- lane B is simple-ALU only; if lane A was a mispredicted
+          -- branch, flush_younger already invalidated younger IQ
+          -- entries, so the valid check is the guard.
+          execute_iq(lane_b_v);
+        end if;
 
-        else
-          -- EX -> MEM (normal completion, incl. taken branches/ERET/CSR)
-          if idex_valid_r = '1' then
-            exmem_valid_r <= '1';
-            if ex_write_rd = '1' then exmem_rd_r <= ex_rd;
-            else exmem_rd_r <= (others => '0'); end if;
-            exmem_result_r <= ex_result;
-            exmem_isload_r <= ex_isload;
-            exmem_isstore_r <= ex_isstore;
-            exmem_cache_op_r <= ex_cache_op;
-            exmem_addr_r <= ex_addr; exmem_wdata_r <= ex_wdata;
-            exmem_size_r <= ex_size; exmem_sign_r <= ex_sign;
-            exmem1_valid_r <= idex1_valid_r;
-            exmem1_rd_r <= idex1_instr_r(24 downto 20);
-            exmem1_result_r <= ex1_result;
-
-            if ex_csr_write = '1' then
-              case ex_csr_num is
-                when 16#003# => fcsr_r <= resize(ex_csr_new(8 downto 0), 64);
-                when 16#100# => sstatus_r <= resize(ex_csr_new(9 downto 0), 64);
-                when 16#104# =>
-                  sie_r <= ex_csr_new and x"0000000000000222";
-                when 16#105# => stvec_r <= ex_csr_new;
-                when 16#140# => sscratch_r <= ex_csr_new;
-                when 16#141# => sepc_r <= ex_csr_new;
-                when 16#142# => scause_r <= ex_csr_new;
-                when 16#143# => stval_r <= ex_csr_new;
-                when 16#144# => sip_sw_r <= ex_csr_new(1);
-                when 16#14D# => stimecmp_r <= ex_csr_new;
-                when 16#180# => ptbr_r <= ex_csr_new;
-                when 16#3A0# =>
-                  cfg_v := pmpcfg_r;
-                  for i in 0 to 7 loop
-                    if cfg_v(i * 8 + 7) = '0' then      -- not locked
-                      byte_v := resize(shift_right(ex_csr_new, i * 8), 8)
-                                and x"9F";  -- R,W,X,mode[4:3],lock
-                      cfg_v(i * 8 + 7 downto i * 8) := byte_v;
+        ----------------------------------------------------------
+        -- Phase F: rename/dispatch, up to 2 per cycle in program
+        -- order.  Sources capture from the architectural file, a
+        -- completed ROB entry, or wait on its tag; the RAT then
+        -- points at this entry for younger readers (WAW/WAR gone).
+        -- Dispatch stalls on ROB/IQ/LSQ full (backpressure, never
+        -- loss) and behind a serialising instruction.
+        ----------------------------------------------------------
+        dispatched_v := 0;
+        while dispatched_v < 2 and fq_count_v > 0 loop
+          fq_e_v := fq_v(0);
+          op_v := op_of(fq_e_v.instr);
+          if rob_count_v = ROB_N then
+            trace_marker("# rob_full");
+            exit;
+          end if;
+          if serial_in_rob_v then
+            exit;
+          end if;
+          -- free IQ / LSQ slots
+          iq_free_v := -1; lsq_free_v := -1;
+          for i in 0 to IQ_N - 1 loop
+            if not iq_v(i).valid and iq_free_v = -1 then
+              iq_free_v := i;
+            end if;
+          end loop;
+          for i in 0 to LSQ_N - 1 loop
+            if not lsq_v(i).valid and lsq_free_v = -1 then
+              lsq_free_v := i;
+            end if;
+          end loop;
+          if not fq_e_v.ffault and not is_serial_op(op_v)
+             and op_v /= 16#1F# and iq_free_v = -1 then
+            exit;
+          end if;
+          if not fq_e_v.ffault
+             and (is_load_op(op_v) or is_store_op(op_v))
+             and lsq_free_v = -1 then
+            exit;
+          end if;
+          -- Serialising operand (CSR register form / CACHE address)
+          -- must be capturable now; dispatch waits for its producer.
+          raw_v := (others => '0');
+          if not fq_e_v.ffault and is_serial_op(op_v)
+             and ((op_v >= 16#41# and op_v <= 16#43#)
+                  or op_v = 16#47#) then
+            src_reg_v := to_integer(unsigned(fq_e_v.instr(19 downto 15)));
+            if src_reg_v = 0 then
+              raw_v := (others => '0');
+            elsif rat_valid_v(src_reg_v) then
+              if rob_v(rat_tag_v(src_reg_v)).result_ready then
+                raw_v := rob_v(rat_tag_v(src_reg_v)).result;
+              else
+                exit;   -- producer not done yet
+              end if;
+            else
+              raw_v := regs_v(src_reg_v);
+            end if;
+          end if;
+          -- allocate ROB entry
+          e_v := ROB_EMPTY;
+          e_v.valid := true;
+          e_v.seq := seq_next_v;
+          seq_next_v := seq_next_v + 1;
+          e_v.pc := fq_e_v.pc;
+          e_v.instr := fq_e_v.instr;
+          e_v.ffault := fq_e_v.ffault;
+          e_v.rd := to_integer(unsigned(fq_e_v.instr(24 downto 20)));
+          e_v.pred_next := fq_e_v.pred_next;
+          e_v.pred_ghr := fq_e_v.pred_ghr;
+          e_v.is_cond := fq_e_v.is_cond;
+          if fq_e_v.ffault then
+            e_v.trap := true;
+            e_v.cause := fq_e_v.fcause;
+            e_v.tval := fq_e_v.pc;
+            e_v.done := true;
+          elsif is_serial_op(op_v) then
+            e_v.serial := true;
+            e_v.done := true;       -- executes at commit head
+            e_v.write_rd := writes_rd(fq_e_v.instr);
+            e_v.src_val := raw_v;
+          else
+            e_v.write_rd := writes_rd(fq_e_v.instr);
+            e_v.is_load := is_load_op(op_v);
+            e_v.is_store := is_store_op(op_v);
+            if op_v = 16#1F# then
+              e_v.done := true;     -- PREFETCH: no IQ entry needed
+            end if;
+            if e_v.is_load or e_v.is_store then
+              e_v.lsq := lsq_free_v;
+              lsq_v(lsq_free_v) := LSQ_EMPTY;
+              lsq_v(lsq_free_v).valid := true;
+              lsq_v(lsq_free_v).seq := e_v.seq;
+              lsq_v(lsq_free_v).rob_idx := rob_tail_v;
+              lsq_v(lsq_free_v).is_store := e_v.is_store;
+              lsq_v(lsq_free_v).size := mem_size_of(op_v);
+            end if;
+            if op_v /= 16#1F# then
+              -- IQ entry with renamed sources
+              iq_v(iq_free_v) := IQ_EMPTY;
+              iq_v(iq_free_v).valid := true;
+              iq_v(iq_free_v).rob_idx := rob_tail_v;
+              iq_v(iq_free_v).seq := e_v.seq;
+              mask_v := src_mask(fq_e_v.instr);
+              for src in 1 to 3 loop
+                if mask_v(src - 1) = '1' then
+                  if src = 1 then
+                    src_reg_v :=
+                      to_integer(unsigned(fq_e_v.instr(19 downto 15)));
+                  elsif src = 2 then
+                    if e_v.is_store then
+                      src_reg_v :=
+                        to_integer(unsigned(fq_e_v.instr(24 downto 20)));
+                    else
+                      src_reg_v :=
+                        to_integer(unsigned(fq_e_v.instr(14 downto 10)));
                     end if;
-                  end loop;
-                  pmpcfg_r <= cfg_v;
-                when 16#3B0# to 16#3B7# =>
-                  if pmpcfg_r((ex_csr_num - 16#3B0#) * 8 + 7) = '0' then
-                    pmpaddr_r(ex_csr_num - 16#3B0#) <= ex_csr_new;
+                  else
+                    src_reg_v :=
+                      to_integer(unsigned(fq_e_v.instr(9 downto 5)));
                   end if;
-                when others => null;
-              end case;
-            end if;
-
-            if ex_eret = '1' then
-              mode_s_r <= sstatus_r(2);                        -- SPP
-              sstatus_r(0) <= sstatus_r(1);                    -- SIE <- SPIE
-              sstatus_r(1) <= '1';                             -- SPIE <- 1
-            end if;
-            if ex_fence_i = '1' then
-              for si in 0 to 127 loop         -- FENCE.I: drop all I lines
-                ic_valid_r(si, 0) <= '0';
-                ic_valid_r(si, 1) <= '0';
+                  if src_reg_v = 0 then
+                    null;           -- rdy, value 0 (IQ_EMPTY)
+                  elsif rat_valid_v(src_reg_v) then
+                    if rob_v(rat_tag_v(src_reg_v)).result_ready then
+                      case src is
+                        when 1 => iq_v(iq_free_v).val1 :=
+                          rob_v(rat_tag_v(src_reg_v)).result;
+                        when 2 => iq_v(iq_free_v).val2 :=
+                          rob_v(rat_tag_v(src_reg_v)).result;
+                        when others => iq_v(iq_free_v).val3 :=
+                          rob_v(rat_tag_v(src_reg_v)).result;
+                      end case;
+                    else
+                      case src is
+                        when 1 =>
+                          iq_v(iq_free_v).rdy1 := false;
+                          iq_v(iq_free_v).tag1 := rat_tag_v(src_reg_v);
+                        when 2 =>
+                          iq_v(iq_free_v).rdy2 := false;
+                          iq_v(iq_free_v).tag2 := rat_tag_v(src_reg_v);
+                        when others =>
+                          iq_v(iq_free_v).rdy3 := false;
+                          iq_v(iq_free_v).tag3 := rat_tag_v(src_reg_v);
+                      end case;
+                    end if;
+                  else
+                    case src is
+                      when 1 => iq_v(iq_free_v).val1 := regs_v(src_reg_v);
+                      when 2 => iq_v(iq_free_v).val2 := regs_v(src_reg_v);
+                      when others =>
+                        iq_v(iq_free_v).val3 := regs_v(src_reg_v);
+                    end case;
+                  end if;
+                end if;
               end loop;
             end if;
-          else
-            exmem_valid_r <= '0'; exmem_isload_r <= '0';
-            exmem_isstore_r <= '0'; exmem_rd_r <= (others => '0');
-            exmem_cache_op_r <= 0; exmem1_valid_r <= '0';
           end if;
+          rob_v(rob_tail_v) := e_v;
+          if e_v.write_rd and e_v.rd /= 0 then
+            rat_valid_v(e_v.rd) := true;
+            rat_tag_v(e_v.rd) := rob_tail_v;
+          end if;
+          rob_tail_v := (rob_tail_v + 1) mod ROB_N;
+          rob_count_v := rob_count_v + 1;
+          -- pop fetch queue head
+          for i in 0 to FQ_N - 2 loop
+            fq_v(i) := fq_v(i + 1);
+          end loop;
+          fq_count_v := fq_count_v - 1;
+          dispatched_v := dispatched_v + 1;
+          if e_v.serial then
+            serial_in_rob_v := true;
+            exit;   -- nothing younger dispatches behind it
+          end if;
+        end loop;
 
-          if idex_valid_r = '1' and ex_redirect = '1' then
-            -- branch/jump/ERET/serialise: flush younger, refetch target
-            pc_fetch_r <= ex_target;
-            fq_count_r <= 0;
-            idex_valid_r <= '0'; idex1_valid_r <= '0';
-            i_missed_r <= '0';
-          else
-            -- Issue queue head(s) to EX; fetch up to two more.
-            fq_n := fq_count_r;
-            fq_pc_v := fq_pc_r; fq_instr_v := fq_instr_r;
-            fq_ff_v := fq_ffault_r; fq_fc_v := fq_fcause_r;
-            pop_n := 0;
-            if fq_n >= 1 then
-              idex_valid_r <= '1';
-              idex_pc_r <= fq_pc_v(0);
-              idex_instr_r <= fq_instr_v(0);
-              idex_ffault_r <= fq_ff_v(0);
-              idex_fcause_r <= fq_fc_v(0);
-              idex_rs1v_r <= id_rs1v;
-              idex_rs2v_r <= id_rs2v;
-              idex_storev_r <= id_storev;
-              idex_rs3v_r <= id_rs3v;
-              if pair_ok = '1' then
-                pop_n := 2;
-                idex1_valid_r <= '1';
-                idex1_pc_r <= fq_pc_v(1);
-                idex1_instr_r <= fq_instr_v(1);
-                idex1_rs1v_r <= id1_rs1v;
-                idex1_rs2v_r <= id1_rs2v;
-                idex1_rs3v_r <= id1_rs3v;
-              else
-                pop_n := 1;
-                idex1_valid_r <= '0';
-              end if;
-            else
-              idex_valid_r <= '0'; idex1_valid_r <= '0';
-            end if;
-            for i in 0 to 3 loop
-              if i + pop_n <= 3 then
-                fq_pc_v(i) := fq_pc_v(i + pop_n);
-                fq_instr_v(i) := fq_instr_v(i + pop_n);
-                fq_ff_v(i) := fq_ff_v(i + pop_n);
-                fq_fc_v(i) := fq_fc_v(i + pop_n);
-              end if;
-            end loop;
-            fq_n := fq_n - pop_n;
-            -- Fetch push: fault words enter alone; a hit pushes two
-            -- when the second word is in-line and fault-free.
-            push_n := 0;
-            if halt_pend_r = '0' and fq_n < 2 then
-              if fetch_ffault = '1' then
-                push_n := 1;
-                fq_pc_v(fq_n) := pc_fetch_r;
-                fq_instr_v(fq_n) := fetch_instr;
-                fq_ff_v(fq_n) := '1';
-                fq_fc_v(fq_n) := fetch_fcause;
-              elsif ic_hit = '1' then
-                push_n := 1;
-                fq_pc_v(fq_n) := pc_fetch_r;
-                fq_instr_v(fq_n) := fetch_instr;
-                fq_ff_v(fq_n) := '0';
-                fq_fc_v(fq_n) := (others => '0');
-                if fetch_two_ok = '1' and fq_n = 0 then
-                  push_n := 2;
-                  fq_pc_v(fq_n + 1) := pc_fetch_r + 4;
-                  fq_instr_v(fq_n + 1) := fetch_instr1;
-                  fq_ff_v(fq_n + 1) := '0';
-                  fq_fc_v(fq_n + 1) := (others => '0');
-                end if;
-              end if;
-            end if;
-            if push_n > 0 then
-              pc_fetch_r <= pc_fetch_r + to_unsigned(push_n * 4, 64);
-              if fetch_ffault = '0' then
-                if i_missed_r = '0' then
-                  ic_hits_r <= ic_hits_r + to_unsigned(push_n, 64);
-                end if;
-                if ic_way = 0 then ic_lru_r(ic_set) <= '1';
-                else ic_lru_r(ic_set) <= '0'; end if;
-              end if;
-              i_missed_r <= '0';
-            end if;
-            fq_count_r <= fq_n + push_n;
-            fq_pc_r <= fq_pc_v; fq_instr_r <= fq_instr_v;
-            fq_ffault_r <= fq_ff_v; fq_fcause_r <= fq_fc_v;
+        ----------------------------------------------------------
+        -- Phase G: fetch, up to 2 per cycle, BTB+gshare predicted.
+        -- Fetch stops after a predicted-taken control transfer, a
+        -- serialising instruction or a fetch fault (the latter two
+        -- resume only after they commit/flush, so no younger fetch
+        -- ever crosses them).  An I-cache miss starts a fill and
+        -- fetch waits; D-side fills do not block fetch hits.
+        ----------------------------------------------------------
+        fetched_v := 0;
+        while fetched_v < 2 and fq_count_v < FQ_N
+              and not fetch_stop_v and not halted_v loop
+          -- fetch fault check (misalign, then PMP, then bus)
+          ffault_v := false;
+          fcause_v := (others => '0');
+          if pc_fetch_v(1 downto 0) /= "00" then
+            ffault_v := true; fcause_v := to_unsigned(0, 64);
+          elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, pc_fetch_v, 2)
+                or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                             pc_fetch_v + 3, 2) then
+            ffault_v := true; fcause_v := to_unsigned(1, 64);
+          elsif pc_fetch_v >= to_unsigned(RAM_SIZE, 64) then
+            ffault_v := true; fcause_v := to_unsigned(1, 64);
           end if;
+          if ffault_v then
+            fq_v(fq_count_v).pc := pc_fetch_v;
+            fq_v(fq_count_v).instr := (others => '0');
+            fq_v(fq_count_v).ffault := true;
+            fq_v(fq_count_v).fcause := fcause_v;
+            fq_v(fq_count_v).pred_next := pc_fetch_v + 4;
+            fq_v(fq_count_v).pred_ghr := ghr_v;
+            fq_v(fq_count_v).is_cond := false;
+            fq_count_v := fq_count_v + 1;
+            pc_fetch_v := pc_fetch_v + 4;
+            fetch_stop_v := true;
+            fetched_v := fetched_v + 1;
+            exit;
+          end if;
+          cache_lookup(0, pc_fetch_v, hit_v, way_v, victim_v, set_v);
+          if not hit_v then
+            if cstate_v = C_IDLE then
+              ic_misses_v := ic_misses_v + 1;
+              i_missed_v := true;
+              fsm_set_v := set_v;
+              fsm_way_v := victim_v;
+              fsm_tag_v := pc_fetch_v(63 downto 12);
+              fsm_addr_v := shift_left(shift_right(pc_fetch_v, 5), 5);
+              beat_v := 0;
+              cstate_v := C_IFILL;
+            end if;
+            exit;
+          end if;
+          line_v := ic_data_v(set_v, way_v);
+          for i in 0 to 3 loop
+            instr_v(i * 8 + 7 downto i * 8) := line_v(
+              to_integer(pc_fetch_v(4 downto 2)) * 32 + i * 8 + 7
+              downto to_integer(pc_fetch_v(4 downto 2)) * 32 + i * 8);
+          end loop;
+          if not i_missed_v then
+            ic_hits_v := ic_hits_v + 1;
+          end if;
+          i_missed_v := false;
+          if way_v = 0 then ic_lru_v(set_v) := 1;
+          else ic_lru_v(set_v) := 0; end if;
+          op_v := op_of(instr_v);
+          -- prediction
+          pred_next_v := pc_fetch_v + 4;
+          pred_taken_v := false;
+          btb_idx_v := to_integer(pc_fetch_v(7 downto 2));
+          if is_branch_op(op_v) then
+            if btb_v(btb_idx_v).valid
+               and btb_v(btb_idx_v).tag = pc_fetch_v
+               and pht_v(to_integer(unsigned(pc_fetch_v(11 downto 3))
+                         xor to_unsigned(ghr_v, 9))) >= 2 then
+              pred_taken_v := true;
+              pred_next_v := btb_v(btb_idx_v).target;
+            end if;
+          elsif op_v = 16#2E# then                          -- JAL
+            pred_taken_v := true;
+            pred_next_v := pc_fetch_v + unsigned(shift_left(
+              resize(signed(unsigned(instr_v(19 downto 0))), 64), 2));
+          elsif op_v = 16#2F# then                          -- JALR
+            if btb_v(btb_idx_v).valid
+               and btb_v(btb_idx_v).tag = pc_fetch_v then
+              pred_taken_v := true;
+              pred_next_v := btb_v(btb_idx_v).target;
+            end if;
+          end if;
+          fq_v(fq_count_v).pc := pc_fetch_v;
+          fq_v(fq_count_v).instr := instr_v;
+          fq_v(fq_count_v).ffault := false;
+          fq_v(fq_count_v).fcause := (others => '0');
+          fq_v(fq_count_v).pred_next := pred_next_v;
+          fq_v(fq_count_v).pred_ghr := ghr_v;
+          fq_v(fq_count_v).is_cond := is_branch_op(op_v);
+          fq_count_v := fq_count_v + 1;
+          fetched_v := fetched_v + 1;
+          if is_branch_op(op_v) then
+            ghr_v := ((ghr_v mod 256) * 2) + boolean'pos(pred_taken_v);
+          end if;
+          pc_fetch_v := pred_next_v;
+          if pred_taken_v then
+            exit;
+          end if;
+          if is_serial_op(op_v) then
+            fetch_stop_v := true;
+            exit;
+          end if;
+        end loop;
+
+        ----------------------------------------------------------
+        -- Phase H: counters, port drive for next cycle, debug.
+        ----------------------------------------------------------
+        if sstatus_v(9) = '0' then                          -- CFREEZE
+          cycle_v := cycle_v + 1;
+          time_v := time_v + 1;
         end if;
-        end if;                               -- cache_stall
+
+        if cstate_v = C_IFILL then
+          imem_addr_r <= std_logic_vector(
+            fsm_addr_v + to_unsigned(beat_v * 4, 64));
+        else
+          imem_addr_r <= std_logic_vector(pc_fetch_v);
+        end if;
+
+        chunk_v := (others => '0');
+        if beat_v <= 3 then
+          for i in 0 to 7 loop
+            chunk_v(i * 8 + 7 downto i * 8) :=
+              wb_line_v(beat_v * 64 + i * 8 + 7
+                        downto beat_v * 64 + i * 8);
+          end loop;
+        end if;
+        if mmio_inflight_v then
+          dmem_addr_r <= std_logic_vector(mmio_addr_v);
+          dmem_wdata_r <= std_logic_vector(mmio_wdata_v);
+          dmem_size_r <= std_logic_vector(to_unsigned(mmio_size_v, 4));
+          if mmio_we_v then
+            dmem_we_r <= '1'; dmem_re_r <= '0';
+          else
+            dmem_we_r <= '0'; dmem_re_r <= '1';
+          end if;
+        elsif cstate_v = C_DWB or cstate_v = C_CWB then
+          dmem_addr_r <= std_logic_vector(
+            wb_addr_v + to_unsigned(beat_v * 8, 64));
+          dmem_wdata_r <= chunk_v;
+          dmem_we_r <= '1'; dmem_re_r <= '0'; dmem_size_r <= x"8";
+        elsif cstate_v = C_DFILL then
+          dmem_addr_r <= std_logic_vector(
+            fsm_addr_v + to_unsigned(beat_v * 8, 64));
+          dmem_wdata_r <= (others => '0');
+          dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";
+        else
+          dmem_addr_r <= (others => '0');
+          dmem_wdata_r <= (others => '0');
+          dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";
+        end if;
+
+        if halted_v then
+          dbg_pc_r <= std_logic_vector(halt_pc_v);
+          dbg_halted_r <= '1';
+        else
+          dbg_pc_r <= std_logic_vector(pc_fetch_v);
+          dbg_halted_r <= '0';
+        end if;
+        dbg_cause_r <= std_logic_vector(cause_v);
+        ic_hits_r <= ic_hits_v; ic_misses_r <= ic_misses_v;
+        dc_hits_r <= dc_hits_v; dc_misses_r <= dc_misses_v;
+        regs_sig <= regs_v;
       end if;
     end if;
-  end process;
+  end process core;
 
 end architecture rtl;

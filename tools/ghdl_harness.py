@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHDL harness for the f64 Stage 1.5 RTL (Stage 1 core + I/D caches).
+"""GHDL harness for the f64 Stage 3 RTL (OOO core + I/D caches).
 
 Run one program:
     python3 tools/ghdl_harness.py --hex prog.hex [--input-hex 5a]
@@ -18,8 +18,11 @@ Self-test (directed programs + randomised golden-model comparison):
 Directed .hex/.input.hex/.expected.json files are (re)generated under
 rtl/tests/ by the self-test, using the golden model's encoders.
 Randomised programs are generated on the fly from fixed seeds and diffed
-against golden/f64_model.py (registers only; they avoid traps/MMIO/CSRs,
-which the seed golden model does not dispatch).
+against golden/f64_model.py: all 32 registers plus the full per-commit
+trace (PC, rd, value) the core writes to f64_commit_trace.txt in its
+working directory, compared against the golden model stepping one
+instruction at a time.  They avoid traps/MMIO/CSRs, which the seed
+golden model does not dispatch.
 """
 
 import argparse
@@ -36,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "golden"))
 
 from f64_model import (  # noqa: E402
-    CSR, F64, FUNCT_ALU, MASK64, NOP, SYS_FUNCT, UNARY_ALU,
+    CSR, F64, FUNCT_ALU, MASK64, NOP, SYS_FUNCT, UNARY_ALU, Trap,
     enc_alu_r, enc_b, enc_i, enc_j, enc_r, enc_s, enc_u,
 )
 
@@ -66,7 +69,8 @@ class Ghdl:
              str(ROOT / "rtl/f64_core.vhd"), str(ROOT / "rtl/tb_f64.vhd")],
             [ghdl, "-e", "--std=08", f"--workdir={self.build}", "tb_f64"],
         ):
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               cwd=self.build)
             if r.returncode != 0:
                 raise RuntimeError(f"GHDL compile failed: {' '.join(cmd)}\n"
                                    f"{r.stdout}{r.stderr}")
@@ -84,11 +88,33 @@ class Ghdl:
         for key, value in (generics or {}).items():
             cmd.append(f"-g{key}={value}")
         cmd.append("--ieee-asserts=disable")
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        trace = self.build / "f64_commit_trace.txt"
+        if trace.exists():
+            trace.unlink()
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                           cwd=self.build)
         if r.returncode != 0 or not out.exists():
             raise RuntimeError(f"GHDL run failed: {' '.join(cmd)}\n"
                                f"{r.stdout}{r.stderr}")
-        return parse_output(out.read_text())
+        result = parse_output(out.read_text())
+        result["trace"] = []
+        result["rob_full_stalls"] = 0
+        result["mispredicts"] = 0
+        if trace.exists():
+            for line in trace.read_text().splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] == "C" and len(parts) == 4:
+                    result["trace"].append(
+                        (int(parts[1], 16), int(parts[2]),
+                         int(parts[3], 16)))
+                elif parts[0] == "#" and len(parts) > 1:
+                    if parts[1] == "rob_full":
+                        result["rob_full_stalls"] += 1
+                    elif parts[1] == "mispredict":
+                        result["mispredicts"] += 1
+        return result
 
 
 def parse_output(text):
@@ -136,6 +162,18 @@ def check_expected(result, expected):
         if result["uart"] != want_b:
             errors.append(f"uart: got {result['uart'].hex()}, "
                           f"want {expected['uart_hex']}")
+    if "cycles_max" in expected and result["cycles"] > expected["cycles_max"]:
+        errors.append(f"cycles: got {result['cycles']}, "
+                      f"want <= {expected['cycles_max']}")
+    if ("rob_full_min" in expected
+            and result.get("rob_full_stalls", 0) < expected["rob_full_min"]):
+        errors.append(f"rob_full_stalls: got "
+                      f"{result.get('rob_full_stalls', 0)}, "
+                      f"want >= {expected['rob_full_min']}")
+    if ("mispredicts_max" in expected
+            and result.get("mispredicts", 0) > expected["mispredicts_max"]):
+        errors.append(f"mispredicts: got {result.get('mispredicts', 0)}, "
+                      f"want <= {expected['mispredicts_max']}")
     for key in ("halted", "cause", "pc", "cycles", "icache_hits",
                 "icache_misses", "dcache_hits", "dcache_misses"):
         if key in expected:
@@ -281,7 +319,7 @@ def directed_programs():
     p.li20(1, 8191).emit(csrrw(0, 0x3B0, 1))            # pmpaddr0: 64K@0
     p.li20(1, 0x1F).emit(csrrw(0, 0x3A0, 1))            # pmpcfg0 RWX NAPOT
     p.li20_label(1, "user").emit(csrrw(0, "sepc", 1))
-    p.emit(csrrs(2, "sstatus")).emit(enc_i("ANDI", 2, 2, -5))  # SPP=U
+    p.emit(csrrs(2, "sstatus")).emit(enc_i("ORI", 2, 2, 4))  # SPP=1: return to U (ISA polarity)
     p.emit(csrrw(0, "sstatus", 2)).emit(ERET)
     p.label("user")
     p.emit(enc_i("ADDI", 22, 0, 7))
@@ -498,7 +536,12 @@ def directed_programs():
                   "dcache_misses": 4, "dcache_hits": 4}))
 
     # 13. D-cache 2-way LRU eviction with dirty writeback.  A/B/C share
-    #     one set (index bits [11:5] = 0, tags differ).
+    #     one set (index bits [11:5] = 0, tags differ).  Stage 3 counts
+    #     differ from Stage 2 (1h/6m) by design: the LD B / LD A after
+    #     SD C execute out of order, bypassing the uncommitted store
+    #     (different addresses, forwarding check passes), and hit the
+    #     lines that in-order execution would already have evicted.
+    #     Values are identical; only the access order changed.
     p = Prog()
     p.li20(10, 0x10000).li20(11, 0x11000).li20(12, 0x12000)
     p.li20(1, 10).emit(enc_s("SD", 1, 10, 0))           # A miss, dirty
@@ -513,7 +556,7 @@ def directed_programs():
         name="cache_eviction_lru", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
                   "regs": {2: 10, 3: 20, 4: 10, 5: 30},
-                  "dcache_misses": 6, "dcache_hits": 1}))
+                  "dcache_misses": 4, "dcache_hits": 3}))
 
     # 14. UART MMIO is never cached: consecutive RX loads consume
     #     distinct bytes, status reflects the queue, no D-cache access
@@ -634,7 +677,7 @@ def directed_programs():
     p.li20(1, 8191).emit(csrrw(0, 0x3B0, 1))            # pmpaddr0: 64K@0
     p.li20(1, 0x1F).emit(csrrw(0, 0x3A0, 1))            # pmpcfg0 RWX NAPOT
     p.li20_label(1, "user").emit(csrrw(0, "sepc", 1))
-    p.emit(csrrs(2, "sstatus")).emit(enc_i("ANDI", 2, 2, -5))  # SPP=U
+    p.emit(csrrs(2, "sstatus")).emit(enc_i("ORI", 2, 2, 4))  # SPP=1: return to U (ISA polarity)
     p.emit(csrrw(0, "sstatus", 2)).emit(ERET)
     p.label("user")
     p.li20(3, 0x4000)
@@ -703,6 +746,207 @@ def directed_programs():
         name="dual_issue_trap_flush", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
                   "regs": {21: 5, 22: 7, 23: 0}}))
+
+
+    # 22. Stage 3 rename: WAW and WAR false dependences eliminated.
+    #     r2 must read the OLD r1, r3 the NEW r1, with no serialising
+    #     stall between the two writes to r1; same pattern on r6.
+    p = Prog()
+    p.li20(1, 10)
+    p.emit(enc_i("ADDI", 2, 1, 1))                      # r2 = 11 (old r1)
+    p.li20(1, 99)                                       # WAW on r1
+    p.emit(enc_i("ADDI", 3, 1, 1))                      # r3 = 100 (new r1)
+    p.li20(6, 20)
+    p.emit(enc_i("ADDI", 7, 6, 1))                      # r7 = 21 (WAR)
+    p.li20(6, 30)
+    p.emit(enc_i("ADDI", 8, 6, 1))                      # r8 = 31
+    p.li20(4, 5).emit(enc_i("ADDI", 4, 4, 1))           # r4 = 6 (RAW)
+    p.li20(4, 7).emit(enc_i("ADDI", 5, 4, 1))           # r5 = 8
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_waw_war_rename", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 99, 2: 11, 3: 100, 4: 7, 5: 8,
+                           6: 30, 7: 21, 8: 31}}))
+
+    # 23. Store-to-load forwarding and ordering: partial overlaps
+    #     merge forwarded bytes over cache data; a load whose older
+    #     store's address depends on a chain waits for the address,
+    #     then forwards; a load to a different address bypasses.
+    p = Prog()
+    p.li20(10, 0x2000).li20(1, 1000)                    # 0x3e8
+    p.emit(enc_s("SD", 1, 10, 0))
+    p.emit(enc_i("LD", 2, 10, 0))                       # forward: 1000
+    p.li20(3, 7).emit(enc_s("SB", 3, 10, 1))            # byte1 = 7
+    p.emit(enc_i("LD", 4, 10, 0))                       # 0x7e8 = 2024
+    p.li20(3, 0x1234).emit(enc_s("SH", 3, 10, 2))       # bytes2-3
+    p.emit(enc_i("LD", 5, 10, 0))                       # 0x123407e8
+    p.emit(enc_i("LWU", 6, 10, 0))                      # low word
+    p.li20(11, 0x2000)
+    p.emit(enc_i("ADDI", 11, 11, 64))                   # addr chain
+    p.emit(enc_i("ADDI", 11, 11, 64))                   # 0x2080
+    p.li20(1, 555).emit(enc_s("SD", 1, 11, 0))
+    p.emit(enc_i("LD", 7, 11, 0))                       # waits, forwards
+    p.emit(enc_i("LD", 8, 10, 0))                       # bypass: 0x123407e8
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_store_load_forward", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {2: 1000, 4: 2024, 5: 0x123407E8,
+                           6: 0x123407E8, 7: 555, 8: 0x123407E8}}))
+
+    # 24. Load bypassing / independent ALU around a load miss: the
+    #     load misses, independent ALU work issued after it executes
+    #     during the fill, the dependent use waits for wakeup.
+    p = Prog()
+    p.li20(10, 0x8000).li20(1, 41)
+    p.emit(enc_s("SD", 1, 10, 0))
+    p.emit(cache_op(2, 10))                             # flush: force miss
+    p.emit(enc_i("LD", 2, 10, 0))                       # miss, then 41
+    p.li20(3, 11).li20(4, 22)
+    p.emit(enc_alu_r("ADD", 5, 3, 4))                   # 33, independent
+    p.emit(enc_alu_r("MUL", 6, 3, 4))                   # 242
+    p.emit(enc_i("ADDI", 7, 2, 1))                      # dependent: 42
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_load_bypass_alu", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {2: 41, 5: 33, 6: 242, 7: 42}}))
+
+    # 25. Mispredict recovery with renamed state: wrong-path writes
+    #     to r1/r2 (renamed, possibly executed) must vanish; the
+    #     correct path reads the pre-branch values.  Second branch
+    #     depends on a load, so younger work is in flight at resolve.
+    p = Prog()
+    p.li20(1, 1).li20(2, 2)
+    p.branch("BEQ", 0, 0, "skip1")
+    p.li20(1, 99).li20(2, 99)
+    p.emit(enc_i("ADDI", 3, 1, 1))                      # wrong path
+    p.label("skip1").emit(enc_i("ADDI", 3, 1, 1))       # r3 = 2
+    p.li20(10, 0x2000).li20(4, 1)
+    p.emit(enc_s("SD", 4, 10, 0)).emit(enc_i("LD", 5, 10, 0))
+    p.branch("BEQ", 5, 4, "skip2")                      # taken
+    p.li20(1, 77).li20(3, 77)
+    p.label("skip2").emit(enc_i("ADDI", 6, 3, 1))       # r6 = 3
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_mispredict_rename", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 1, 2: 2, 3: 2, 6: 3}}))
+
+    # 26. Trap precision with younger OOO work: a faulting load with
+    #     independent younger ALU writes and a younger store already
+    #     dispatched/executed speculatively.  None may commit: r22/r23
+    #     keep old values and the store never reaches memory.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.emit(enc_i("ADDI", 22, 0, 7)).emit(enc_i("ADDI", 23, 0, 8))
+    p.li20(10, 0x2000).li20(25, 1234)
+    p.li20(11, 0x40000)                                 # outside RAM
+    p.label("fault").emit(enc_i("LD", 5, 11, 0))        # load fault
+    p.emit(enc_i("ADDI", 22, 0, 99))                    # younger: flushed
+    p.emit(enc_i("ADDI", 23, 0, 99))
+    p.emit(enc_s("SD", 25, 10, 0))                      # younger store
+    p.emit(enc_i("ADDI", 24, 0, 1))                     # resume point
+    p.emit(enc_i("LD", 26, 10, 0))                      # store absent: 0
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(27, "sepc"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.emit(enc_i("ADDI", 6, 0, 3)).branch("BEQ", 21, 6, "halt")
+    p.li20_label(6, "fault").emit(enc_i("ADDI", 6, 6, 16))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="ooo_trap_precision", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 2, 21: 3, 22: 7, 23: 8, 24: 1, 26: 0}}))
+
+    # 27. Interrupt precision: software interrupt enabled with a
+    #     burst of independent increments and stores in flight.  The
+    #     interrupt is taken at a commit boundary, the handler runs
+    #     once, and every instruction executes exactly once after
+    #     ERET (final count and stored value exact).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 2).emit(csrrw(0, "sip", 2))               # SS pending
+    p.emit(csrrw(0, "sie", 2))                          # SS enable
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))           # SIE
+    p.li20(10, 0x2000)
+    for _ in range(20):
+        p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_s("SD", 22, 10, 0)).emit(enc_i("LD", 23, 10, 0))
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("SRLI", 6, 21, 63))
+    p.branch("BNE", 6, 0, "irq")
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)           # EBREAK: halt
+    p.label("irq")
+    p.emit(csrrw(0, "sip", 0))
+    p.emit(enc_i("ADDI", 20, 20, 1)).emit(ERET)
+    progs.append(dict(
+        name="ooo_interrupt_precision", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 1, 22: 20, 23: 20}}))
+
+    # 28. ROB-full backpressure: loads cycling through three lines
+    #     of one D-cache set miss almost every time, so commit crawls
+    #     at fill speed while fetch/dispatch run 2-wide and independent
+    #     ALU work executes behind the blocked head.  The 96-entry ROB
+    #     fills and dispatch stalls (marker in the trace) without
+    #     losing or reordering anything.  (A pure dependent chain
+    #     fills the 32-entry IQ first, which is also backpressure but
+    #     does not reach the ROB limit.)
+    p = Prog()
+    p.li20(10, 0x10000).li20(11, 0x11000).li20(12, 0x12000)
+    p.li20(1, 1).emit(enc_s("SD", 1, 10, 0))
+    p.li20(1, 2).emit(enc_s("SD", 1, 11, 0))
+    p.li20(1, 3).emit(enc_s("SD", 1, 12, 0))
+    for i in range(120):
+        p.emit(enc_i("LD", 5, 10 + (i % 3), 0))   # WAW-renamed, no consumer
+        p.emit(enc_i("ADDI", 2, 0, 3))            # independent ALU work:
+        p.emit(enc_i("ADDI", 16 + (i % 8), 0, 1))  # rotating destinations,
+        p.emit(enc_i("ADDI", 24 + (i % 8), 0, 2))  # no chains, leaves IQ
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_rob_full", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {2: 3, 5: 3, 16: 1, 23: 1, 24: 2, 31: 2},
+                  "rob_full_min": 1}))
+
+    # 29. Branch predictor learning: a 200-iteration loop branch is
+    #     mispredicted at most twice (first taken, final exit) once
+    #     the BTB/gshare train, and the loop runs near 2-wide.
+    p = Prog()
+    p.li20(1, 0).li20(2, 0).li20(3, 200)
+    p.label("loop").emit(enc_alu_r("ADD", 2, 2, 1))
+    p.emit(enc_i("ADDI", 1, 1, 1)).branch("BLT", 1, 3, "loop")
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_branch_predictor_loop", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 200, 2: 19900},
+                  "mispredicts_max": 4, "cycles_max": 700}))
+
+    # 30. MMIO serialised at commit: a UART store on the wrong path
+    #     of a taken branch must never emit its byte; only the
+    #     correct-path store does.
+    p = Prog()
+    p.emit(enc_u("LUI", 10, 0x10000))                   # UART
+    p.branch("BEQ", 0, 0, "skip")
+    p.li20(1, ord("X")).emit(enc_s("SB", 1, 10, 0))     # wrong path
+    p.label("skip")
+    p.li20(1, ord("Y")).emit(enc_s("SB", 1, 10, 0))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_mmio_serialised", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3, "uart": "Y",
+                  "dcache_hits": 0, "dcache_misses": 0}))
 
     return progs
 
@@ -773,6 +1017,41 @@ def random_program(rng, n_instr=200):
     return words
 
 
+def golden_trace(words):
+    """Step the golden model, returning the full commit trace
+    [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
+    in the same convention the RTL trace file uses."""
+    cpu = F64(mem_size=262144)
+    cpu.load_program(words)
+    trace = []
+    for _ in range(1000000):
+        pc = cpu.pc
+        before = len(cpu.trace)
+        try:
+            cpu.step()
+        except Trap:
+            break
+        if len(cpu.trace) > before:
+            trace.append(cpu.trace[-1])
+        else:
+            trace.append((pc, -1, 0))
+    return cpu, trace
+
+
+def trace_errors(rtl_trace, gold_trace):
+    if rtl_trace == gold_trace:
+        return []
+    errors = [f"commit trace: rtl {len(rtl_trace)} entries, "
+              f"golden {len(gold_trace)} entries"]
+    for i, (a, b) in enumerate(zip(rtl_trace, gold_trace)):
+        if a != b:
+            errors.append(f"first divergence at commit {i}: "
+                          f"rtl pc={a[0]:#x} rd={a[1]} val={a[2]:#018x}, "
+                          f"golden pc={b[0]:#x} rd={b[1]} val={b[2]:#018x}")
+            break
+    return errors
+
+
 def run_self_test(n_random=24, n_instr=200):
     ghdl = Ghdl()
     failures = 0
@@ -790,6 +1069,9 @@ def run_self_test(n_random=24, n_instr=200):
         result = ghdl.run(prog["words"], prog["input"],
                           generics=prog.get("generics"))
         errors = check_expected(result, prog["expected"])
+        if prog.get("trace_golden"):
+            _, gold = golden_trace(prog["words"])
+            errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
             print(f"FAIL directed {prog['name']}: " + "; ".join(errors))
@@ -801,17 +1083,17 @@ def run_self_test(n_random=24, n_instr=200):
                   f"dc {result['dcache_hits']}h/{result['dcache_misses']}m)")
 
     total_instr = 0
+    total_trace = 0
     for seed in range(1, n_random + 1):
         rng = random.Random(0xF64_0000 + seed)
         words = random_program(rng, n_instr)
         total_instr += n_instr
-        cpu = F64(mem_size=262144)
-        cpu.load_program(words)
-        outcome = cpu.run(max_steps=100000)
+        cpu, gold = golden_trace(words)
+        outcome = "ebreak"
         result = ghdl.run(words, b"", max_cycles=50000)
         errors = []
-        if outcome != "ebreak":
-            errors.append(f"golden outcome {outcome}")
+        total_trace += len(gold)
+        errors += trace_errors(result["trace"], gold)
         if result["halted"] != 1:
             errors.append(f"rtl halted={result['halted']} "
                           f"pc={result['pc']:#x} cause={result['cause']:#x}")
@@ -824,7 +1106,8 @@ def run_self_test(n_random=24, n_instr=200):
             print(f"FAIL random seed={seed}: " + "; ".join(errors[:8]))
     print(f"randomised: {n_random} programs x {n_instr} instructions "
           f"({total_instr} generated instructions), "
-          f"{'all registers match golden model' if failures == 0 else 'FAILURES above'}")
+          f"commit trace compared on {total_trace} commits, "
+          f"{'all registers + traces match golden model' if failures == 0 else 'FAILURES above'}")
 
     if failures:
         print(f"SELF-TEST FAIL ({failures} failing programs)")

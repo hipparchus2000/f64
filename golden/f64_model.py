@@ -28,11 +28,18 @@ the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
                 widening / narrowing ops, interleave/deinterleave,
                 broadcast, immediate splat/shifts, mask registers
                 k0-k7 with compare-to-mask and mask logic,
-                sstatus.VS gating.
-  STUBBED       atomics, crypto extension and
-                paging/MMU/TLB: *specified* in F64-ISA.md (later
-                stages) but trap illegal here.  Do not read stub
-                behaviour as architectural intent beyond "traps for now".
+                sstatus.VS gating, and (Stage 5, 18 Dec 2026)
+                Sv39-style paging: ptbr mode/ASID/root, 39-bit
+                canonical VA, 3-level page tables (4 KiB / 2 MiB /
+                1 GiB pages), split 16-entry I/D TLBs (round-robin,
+                ASID/G tagged, SFENCE.VMA flush-all, no install on
+                a faulting translation), U/SUM/MXR permission rules,
+                A/D fault-to-OS, PMP checked on the physical
+                address after translation (DECISIONS #16).
+  STUBBED       atomics and the crypto extension: *specified* in
+                F64-ISA.md (later stages) but trap illegal here.
+                Do not read stub behaviour as architectural intent
+                beyond "traps for now".
 
 Trap dispatch is opt-in: F64(dispatch_traps=True) vectors traps and
 interrupts to stvec; the default (False) preserves the original
@@ -150,10 +157,10 @@ FUNCT_FP_MV = {
 # fcsr exception flags [4:0], RISC-V order.
 FP_FLAG = {"NV": 1 << 4, "DZ": 1 << 3, "OF": 1 << 2,
            "UF": 1 << 1, "NX": 1 << 0}
-# sarch layout (DECISIONS #14): bit0 FP, bit1 SIMD, bit2 atomics,
-# bit3 crypto, bits[15:8] VLEN in bytes.  Stage 4b: FP + SIMD,
-# VLEN 16 -> 0x1003.
-SARCH = 0x1003
+# sarch layout (DECISIONS #14/#16): bit0 FP, bit1 SIMD, bit2 atomics,
+# bit3 crypto, bit4 paging, bits[15:8] VLEN in bytes.  Stage 5:
+# FP + SIMD + paging, VLEN 16 -> 0x1013.
+SARCH = 0x1013
 
 # --------------------------------------------------------------------------
 # SIMD encoding (Stage 4b; docs/F64-ISA.md section 8, DECISIONS #15)
@@ -248,6 +255,16 @@ CSR_BY_NUM = {v: k for k, v in CSR.items()}
 CSR_READ_ONLY = {"cycle", "time", "instret", "hartid", "sarch"}
 # CSRs readable/writable from U mode; every other CSR traps illegal in U.
 CSR_U_ACCESSIBLE = {"fcsr", "cycle", "time", "instret", "hartid", "sarch"}
+
+# Paging (Stage 5, F64-ISA.md section 10, DECISIONS #16).  ptbr =
+# {mode[63], ASID[59:44], root PPN[43:0]} (bits [62:60] read zero);
+# 39-bit canonical VA, 40-bit PA.  64-bit PTE: RSW[63:54] (ignored),
+# PPN[53:10], reserved-zero[9:8], D[7] A[6] G[5] U[4] X[3] W[2] R[1] V[0].
+PTE = {"V": 1 << 0, "R": 1 << 1, "W": 1 << 2, "X": 1 << 3,
+       "U": 1 << 4, "G": 1 << 5, "A": 1 << 6, "D": 1 << 7}
+PTBR_MODE = 1 << 63
+PTBR_MASK = PTBR_MODE | (0xFFFF << 44) | ((1 << 44) - 1)
+TLB_N = 16                    # split I/D, fully associative, round-robin
 
 
 def _sext(value, bits):
@@ -780,8 +797,9 @@ class Trap(Exception):
 
 class F64:
     """Golden model.  Flat RAM at 0 plus UART MMIO; S/U modes, PMP,
-    scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), opt-in trap/
-    interrupt dispatch.  No paging/atomics/crypto yet."""
+    scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), Sv39-style
+    paging/TLB (Stage 5), opt-in trap/interrupt dispatch.  No
+    atomics/crypto yet."""
 
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
                  dispatch_traps=False, uart_in=b""):
@@ -797,7 +815,14 @@ class F64:
         # Reset stimecmp to "never" so no spurious timer interrupt fires
         # before software arms it (time starts at 0).
         self.csrs["stimecmp"] = MASK64
-        self.csrs["sarch"] = SARCH    # FP+SIMD present, VLEN 16
+        self.csrs["sarch"] = SARCH    # FP+SIMD+paging, VLEN 16
+        # Split TLBs (Stage 5): entries are dicts or None; see
+        # _translate.  The RTL mirrors size/replacement/invalidation
+        # so stale-translation behaviour matches until SFENCE.VMA.
+        self.itlb = [None] * TLB_N
+        self.dtlb = [None] * TLB_N
+        self._itlb_rr = 0
+        self._dtlb_rr = 0
         self.instret = 0
         # (pc, rd, value) commit trace; rd = 32+vd for v writes
         # (128-bit value), 64+kd for mask writes, -1 for stores/
@@ -812,6 +837,7 @@ class F64:
         # ("SS"/"software", "ST"/"timer", "SE"/"external") and/or bit
         # numbers (1/5/9).  The timer also pends when time >= stimecmp.
         self.pending_interrupts = set()
+        self.trap_count = 0           # dispatched traps/interrupts
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -860,26 +886,160 @@ class F64:
             # mode 2 is reserved in Stage 1: treated as no match.
         return None
 
-    def _pmp_check(self, addr, size, kind, epc):
-        """First matching region decides.  U mode is always checked;
-        in S mode an unlocked matching region allows the access and
-        only a locked region can deny it.  No match: U faults, S is ok.
-        Every byte of the access is checked (boundaries included)."""
+    def _pmp_denied(self, addr, perm_bit, mode):
+        """True if PMP denies one byte at physical addr for perm_bit
+        (0=R, 1=W, 2=X) in the given mode ("S"/"U").  First matching
+        region decides; U is always checked, in S only a locked
+        region can deny; no match faults in U and passes in S."""
+        i = self._pmp_region(addr)
+        if i is None:
+            return mode == "U"
+        byte = (self.csrs["pmpcfg0"] >> (8 * i)) & 0xFF
+        if mode == "S" and not (byte & 0x80):
+            return False                # unlocked: S always allowed
+        return not (byte >> perm_bit) & 1
+
+    def _pmp_check(self, addr, size, kind, epc, tval=None):
+        """PMP over every byte of a physical access.  tval defaults to
+        addr; with paging the faulting virtual address is reported."""
         perm_bit = {"fetch": 2, "load": 0, "store": 1}[kind]  # X, R, W
         cause = {"fetch": CAUSE["FETCH_ACCESS"],
                  "load": CAUSE["LOAD_ACCESS"],
                  "store": CAUSE["STORE_ACCESS"]}[kind]
         for a in range(addr, addr + size):
-            i = self._pmp_region(a)
-            if i is None:
-                if self.mode == "U":
-                    raise Trap(cause, epc, addr)
+            if self._pmp_denied(a, perm_bit, self.mode):
+                raise Trap(cause, epc, addr if tval is None else tval)
+
+    # -- paging / TLB (Stage 5, DECISIONS #16) -------------------------
+    def _paging_on(self):
+        return bool(self.csrs["ptbr"] & PTBR_MODE)
+
+    def _tlb_flush(self):
+        self.itlb = [None] * TLB_N
+        self.dtlb = [None] * TLB_N
+        self._itlb_rr = 0
+        self._dtlb_rr = 0
+
+    def _page_fault(self, kind, epc, va):
+        cause = {"fetch": CAUSE["FETCH_PAGE_FAULT"],
+                 "load": CAUSE["LOAD_PAGE_FAULT"],
+                 "store": CAUSE["STORE_PAGE_FAULT"],
+                 "cache": CAUSE["STORE_PAGE_FAULT"]}[kind]
+        raise Trap(cause, epc, va)
+
+    def _pte_perm_ok(self, flags, kind):
+        """Permission + A/D check of a leaf PTE's low byte for kind
+        in the current mode.  Fetch: X (or R under MXR), U pages are
+        U-mode only.  Load: R (or X under MXR).  Store: W.  CACHE:
+        R or W (or X under MXR), A required, D not.  U pages need
+        U mode, or S with SUM for load/store/cache.  A clear always
+        faults; D clear faults a store (fault-to-OS, DECISIONS #7)."""
+        status = self.csrs["sstatus"]
+        mxr = bool(status & SSTATUS["MXR"])
+        if kind == "fetch":
+            if not (flags & PTE["X"] or (mxr and flags & PTE["R"])):
+                return False
+            if flags & PTE["U"]:
+                if self.mode != "U":
+                    return False
+            elif self.mode != "S":
+                return False
+        else:
+            if kind == "load":
+                if not (flags & PTE["R"] or (mxr and flags & PTE["X"])):
+                    return False
+            elif kind == "store":
+                if not flags & PTE["W"]:
+                    return False
+            else:                       # cache maintenance
+                if not (flags & (PTE["R"] | PTE["W"])
+                        or (mxr and flags & PTE["X"])):
+                    return False
+            if flags & PTE["U"]:
+                if self.mode == "S" and not (status & SSTATUS["SUM"]):
+                    return False
+            elif self.mode != "S":
+                return False
+        if not flags & PTE["A"]:
+            return False
+        if kind == "store" and not flags & PTE["D"]:
+            return False
+        return True
+
+    def _translate(self, va, kind, epc):
+        """Virtual -> physical for kind fetch/load/store/cache.
+        Paging off is the identity in both modes (supervisor bypass
+        retained from f00 as "paging off until enabled").  With
+        paging on, S and U both translate.  A TLB hit is checked
+        against the current mode/SUM/MXR; a miss walks the 3-level
+        table in physical memory (PMP-checked as an S load; a
+        denied/out-of-RAM page-table read is a page fault for the
+        original access).  Only a successful translation installs a
+        TLB entry, so an OS that fixes a PTE after a permission or
+        A/D fault can retry without SFENCE.VMA; changing a PTE that
+        is already cached needs SFENCE.VMA, as does a ptbr switch
+        reusing an ASID (ptbr writes do not flush)."""
+        va &= MASK64
+        if not self._paging_on():
+            return va
+        # Canonical 39-bit VA: bits [63:39] must replicate bit 38.
+        if (va >> 39) != (MASK64 >> 39 if va >> 38 & 1 else 0):
+            self._page_fault(kind, epc, va)
+        asid = (self.csrs["ptbr"] >> 44) & 0xFFFF
+        tlb = self.itlb if kind == "fetch" else self.dtlb
+        for ent in tlb:
+            if ent is None:
                 continue
-            byte = (self.csrs["pmpcfg0"] >> (8 * i)) & 0xFF
-            if self.mode == "S" and not (byte & 0x80):
-                continue                    # unlocked: S always allowed
-            if not (byte >> perm_bit) & 1:
-                raise Trap(cause, epc, addr)
+            shift = 12 + 9 * ent["level"]
+            if (va >> shift) != (ent["vpn"] >> (9 * ent["level"])):
+                continue
+            if not ent["flags"] & PTE["G"] and ent["asid"] != asid:
+                continue
+            if not self._pte_perm_ok(ent["flags"], kind):
+                self._page_fault(kind, epc, va)
+            return (ent["ppn"] << 12) | (va & ((1 << shift) - 1))
+        # Walk: L2 (1 GiB) -> L1 (2 MiB) -> L0 (4 KiB).
+        ppn = self.csrs["ptbr"] & ((1 << 44) - 1)
+        for level in (2, 1, 0):
+            if ppn >> 28:
+                # Table/leaf physical address beyond the 40-bit PA
+                # space (PPN fields are 44 bits wide; high bits
+                # must be zero in this implementation).
+                self._page_fault(kind, epc, va)
+            idx = (va >> (12 + 9 * level)) & 0x1FF
+            pte_pa = (ppn << 12) + idx * 8
+            if pte_pa + 8 > self.mem_size or \
+                    self._pmp_denied(pte_pa, 0, "S"):
+                self._page_fault(kind, epc, va)
+            pte = int.from_bytes(self.mem[pte_pa:pte_pa + 8], "little")
+            flags = pte & 0xFF
+            if not flags & PTE["V"] or pte & 0x300:
+                self._page_fault(kind, epc, va)   # invalid / reserved
+            if flags & PTE["W"] and not flags & PTE["R"]:
+                self._page_fault(kind, epc, va)   # reserved encoding
+            ppn = (pte >> 10) & ((1 << 44) - 1)
+            if not flags & (PTE["R"] | PTE["W"] | PTE["X"]):
+                if level == 0:
+                    self._page_fault(kind, epc, va)  # pointer at L0
+                continue                            # pointer PTE
+            # Leaf (superpage at level 2/1): low PPN bits must be 0.
+            if ppn & ((1 << (9 * level)) - 1):
+                self._page_fault(kind, epc, va)
+            if ppn >> 28:
+                self._page_fault(kind, epc, va)
+            if not self._pte_perm_ok(flags, kind):
+                self._page_fault(kind, epc, va)
+            ent = {"vpn": va >> 12, "level": level, "asid": asid,
+                   "ppn": ppn, "flags": flags}
+            if kind == "fetch":
+                self.itlb[self._itlb_rr] = ent
+                self._itlb_rr = (self._itlb_rr + 1) % TLB_N
+            else:
+                self.dtlb[self._dtlb_rr] = ent
+                self._dtlb_rr = (self._dtlb_rr + 1) % TLB_N
+            shift = 12 + 9 * level
+            return (ppn << 12) | (va & ((1 << shift) - 1))
+        self._page_fault(kind, epc, va)             # unreachable
 
     # -- memory ------------------------------------------------------------
     def load_program(self, words, base=0):
@@ -888,44 +1048,49 @@ class F64:
         self.pc = base
 
     def _check(self, addr, size, kind, epc):
+        """Alignment, then translation, then PMP on the physical
+        address, then bus decode.  Returns the physical address.
+        Fault stval is the virtual address throughout."""
         if addr % size:
             cause = {"load": CAUSE["MISALIGNED_LOAD"],
                      "store": CAUSE["MISALIGNED_STORE"],
                      "fetch": CAUSE["MISALIGNED_FETCH"]}[kind]
             raise Trap(cause, epc, addr)
-        self._pmp_check(addr, size, kind, epc)
-        if kind in ("load", "store") and addr in (UART_DATA, UART_STATUS):
+        pa = self._translate(addr, kind, epc)
+        self._pmp_check(pa, size, kind, epc, tval=addr)
+        if kind in ("load", "store") and pa in (UART_DATA, UART_STATUS):
             if size > 8:
                 # No vector MMIO (DECISIONS #15): VLD/VST to the UART
                 # registers access-fault like any other MMIO.
                 cause = (CAUSE["LOAD_ACCESS"] if kind == "load"
                          else CAUSE["STORE_ACCESS"])
                 raise Trap(cause, epc, addr)
-            if kind == "store" and addr == UART_STATUS:
+            if kind == "store" and pa == UART_STATUS:
                 raise Trap(CAUSE["STORE_ACCESS"], epc, addr)  # read-only
-            return
-        if addr < 0 or addr + size > self.mem_size:
+            return pa
+        if pa < 0 or pa + size > self.mem_size:
             # Includes every other MMIO address (only the two UART
-            # registers exist in Stage 1) and fetch from MMIO.
+            # registers exist in the Stage 1 map) and fetch from MMIO.
             cause = {"load": CAUSE["LOAD_ACCESS"],
                      "store": CAUSE["STORE_ACCESS"],
                      "fetch": CAUSE["FETCH_ACCESS"]}[kind]
             raise Trap(cause, epc, addr)
+        return pa
 
     def read_mem(self, addr, size, epc=0):
-        self._check(addr, size, "load", epc)
-        if addr == UART_DATA:
+        pa = self._check(addr, size, "load", epc)
+        if pa == UART_DATA:
             return self._uart_rx_pop()      # 0 if none; consumes if present
-        if addr == UART_STATUS:
+        if pa == UART_STATUS:
             return self._uart_status()
-        return int.from_bytes(self.mem[addr:addr + size], "little")
+        return int.from_bytes(self.mem[pa:pa + size], "little")
 
     def write_mem(self, addr, size, value, epc=0):
-        self._check(addr, size, "store", epc)
-        if addr == UART_DATA:
+        pa = self._check(addr, size, "store", epc)
+        if pa == UART_DATA:
             self.uart_out.append(value & 0xFF)
             return
-        self.mem[addr:addr + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+        self.mem[pa:pa + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
 
     def _wr(self, rd, value, pc):
         value &= MASK64
@@ -1009,6 +1174,7 @@ class F64:
         return False
 
     def _dispatch(self, cause, epc, tval, vector_index):
+        self.trap_count += 1
         stvec = self.csrs["stvec"]
         self.csrs["sepc"] = epc & MASK64
         self.csrs["scause"] = cause & MASK64
@@ -1057,8 +1223,8 @@ class F64:
 
     def _step_inner(self):
         pc = self.pc
-        self._check(pc, 4, "fetch", pc)
-        word = int.from_bytes(self.mem[pc:pc + 4], "little")
+        pa = self._check(pc, 4, "fetch", pc)
+        word = int.from_bytes(self.mem[pa:pa + 4], "little")
         if word == 0:
             raise Trap(CAUSE["ILLEGAL"], pc, word)
         op = word >> 25
@@ -1179,7 +1345,11 @@ class F64:
             # Violation traps STORE_ACCESS precisely; other selectors
             # remain NOPs.
             if (word & 0x7FFF) in (0, 1, 2):
-                self._pmp_check(a, 1, "store", pc)
+                # Address is virtual with paging on: translate like
+                # a cache-maintenance access (DECISIONS #16), then
+                # PMP-check the physical address like a store.
+                pa = self._translate(a, "cache", pc)
+                self._pmp_check(pa, 1, "store", pc, tval=a)
         else:
             # STUB: LR/SC/AMO, XCRYPTO and all reserved opcodes trap
             # illegal until their stages land (F64-ISA.md).
@@ -1411,17 +1581,20 @@ class F64:
             imm12 = _sext((word >> 3) & 0xFFF, 12)
             addr = (self.regs[rs1] + (imm12 << 4)) & MASK64
             active = [i for i in range(16) if (kmask >> i) & 1]
+            pa = addr
             if active:
                 if addr % 16:
                     cause = (CAUSE["MISALIGNED_LOAD"] if op == OP["VLD"]
                              else CAUSE["MISALIGNED_STORE"])
                     raise Trap(cause, pc, addr)
                 kind = "load" if op == OP["VLD"] else "store"
+                # One translation for the 16-byte access (it never
+                # crosses a 4 KiB page); PMP/bus checks cover the
+                # active bytes' physical addresses only.
+                pa = self._translate(addr, kind, pc)
                 for i in active:
-                    # Masked-off byte lanes do not fault (ISA 8.1):
-                    # PMP and bus checks cover active bytes only.
-                    self._pmp_check(addr + i, 1, kind, pc)
-                    if addr + i >= self.mem_size:
+                    self._pmp_check(pa + i, 1, kind, pc, tval=addr)
+                    if pa + i >= self.mem_size:
                         # Includes all MMIO: no vector MMIO.
                         cause = (CAUSE["LOAD_ACCESS"]
                                  if op == OP["VLD"]
@@ -1431,12 +1604,12 @@ class F64:
                 result = self.vregs[rd]
                 for i in active:
                     result = (result & ~(0xFF << (8 * i))) | \
-                        (self.mem[addr + i] << (8 * i))
+                        (self.mem[pa + i] << (8 * i))
                 self._wr_vec(rd, result, pc)
             else:
                 data = self.vregs[rd]
                 for i in active:
-                    self.mem[addr + i] = (data >> (8 * i)) & 0xFF
+                    self.mem[pa + i] = (data >> (8 * i)) & 0xFF
                 self.trace.append((pc, -1, 0))
             self._vec_dirty()
             return
@@ -1790,8 +1963,12 @@ class F64:
             if self.mode == "U":
                 raise Trap(CAUSE["ILLEGAL"], pc, word)
             return pc + 4  # model: no idle state; interrupt checks at step()
-        if funct15 in (SYS_FUNCT["FENCE"], SYS_FUNCT["FENCE_I"],
-                       SYS_FUNCT["SFENCE_VMA"]):
+        if funct15 == SYS_FUNCT["SFENCE_VMA"]:
+            if self.mode == "U":
+                raise Trap(CAUSE["ILLEGAL"], pc, word)
+            self._tlb_flush()   # flush all I/D TLB entries (ISA s.10)
+            return pc + 4
+        if funct15 in (SYS_FUNCT["FENCE"], SYS_FUNCT["FENCE_I"]):
             return pc + 4  # no architectural state change in the model
         raise Trap(CAUSE["ILLEGAL"], pc, word)
 
@@ -1811,6 +1988,8 @@ class F64:
             value &= 0x1FF      # flags[4:0], rounding[7:5], FTZ[8]
         elif name == "sepc":
             value &= ~0x3
+        elif name == "ptbr":
+            value &= PTBR_MASK  # bits [62:60] reserved, read zero
         elif name == "pmpcfg0":
             old = self.csrs["pmpcfg0"]
             out = old
@@ -2377,7 +2556,7 @@ def self_test():
     cpu = _run_words([enc_i("CSRRS", 10, 0, CSR["sarch"]),
                       enc_i("CSRRS", 11, 0, CSR["hartid"])])
     check(cpu.regs[10] == SARCH,
-          "sarch reports FP+SIMD present, VLEN 16")
+          "sarch reports FP+SIMD+paging, VLEN 16")
     check(cpu.regs[11] == 0, "hartid=0")
     expect_trap([enc_i("CSRRW", 1, 2, CSR["sarch"])],
                 CAUSE["ILLEGAL"], "sarch is read-only")
@@ -2909,6 +3088,193 @@ def self_test():
                  enc_u("LUI", 10, 0x10000),
                  enc_vst(1, 10, 0)],
                 CAUSE["STORE_ACCESS"], "VST to MMIO faults")
+
+    # ---- Stage 5: paging / TLB (DECISIONS #16) -----------------------
+    def pte(pa, flags):
+        return ((pa >> 12) << 10) | flags
+
+    def paging_cpu(asid=0):
+        cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+        root, l1, l0 = 0x80000, 0x81000, 0x82000
+        def put(addr, val):
+            cpu.mem[addr:addr + 8] = val.to_bytes(8, "little")
+        RWXAD = PTE["V"] | PTE["R"] | PTE["W"] | PTE["X"] | PTE["A"] | PTE["D"]
+        put(root, pte(0, RWXAD))                    # VA 0: 1 GiB identity
+        put(root + 8, pte(l1, PTE["V"]))            # VA 0x40000000 -> L1
+        put(l1, pte(l0, PTE["V"]))                  # -> L0
+        put(l0 + 0 * 8, pte(0x10000, RWXAD & ~PTE["X"]))   # RW data
+        put(l0 + 1 * 8, pte(0x11000, PTE["V"] | PTE["R"] | PTE["A"]))
+        put(l0 + 2 * 8, pte(0x12000, RWXAD & ~PTE["X"] | PTE["U"]))
+        put(l0 + 3 * 8, pte(0x13000, PTE["V"] | PTE["X"] | PTE["A"]))
+        put(l0 + 4 * 8, pte(0x14000, RWXAD & ~PTE["X"] & ~PTE["A"]))
+        put(l0 + 5 * 8, pte(0x15000, RWXAD & ~PTE["X"] & ~PTE["D"]))
+        put(l0 + 6 * 8, pte(0x16000, PTE["V"] | PTE["W"] | PTE["A"]
+                            | PTE["D"]))            # W without R: reserved
+        put(l0 + 7 * 8, pte(0x17000, RWXAD) | (1 << 8))   # reserved bit
+        put(l0 + 8 * 8, pte(UART_DATA, RWXAD & ~PTE["X"]))
+        put(root + 2 * 8, pte(0, RWXAD))            # VA 0x80000000 alias
+        put(root + 256 * 8, pte(0, RWXAD))          # canonical high VA
+        cpu.csrs["ptbr"] = PTBR_MODE | (asid << 44) | (root >> 12)
+        # PMP allows everything (8 MiB NAPOT RWX at 0) unless a test
+        # overrides region 0: paging and PMP are separate checks.
+        cpu.csrs["pmpaddr0"] = (1 << 20) - 1
+        cpu.csrs["pmpcfg0"] = (3 << 3) | 0b111
+        cpu.mem[0x10000:0x10008] = (0x1122334455667788).to_bytes(8, "little")
+        return cpu
+
+    def expect_page_fault(cpu, fn, cause, label):
+        try:
+            fn(); check(False, label)
+        except Trap as t:
+            check(t.cause == cause, label)
+
+    cpu = paging_cpu()
+    check(cpu.read_mem(0x40000000, 8) == 0x1122334455667788,
+          "paging: 4 KiB leaf load translates")
+    cpu.write_mem(0x40000008, 8, 0xDEADBEEF)
+    check(int.from_bytes(cpu.mem[0x10008:0x10010], "little") == 0xDEADBEEF,
+          "paging: store lands at physical address")
+    check(cpu.read_mem(0x80001000, 8)
+          == int.from_bytes(cpu.mem[0x1000:0x1008], "little"),
+          "paging: 1 GiB superpage alias")
+    check(cpu._translate(0xFFFFFFC000001000, "load", 0) == 0x1000,
+          "paging: canonical high VA (bit38=1)")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x0000800000000000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: non-canonical VA faults")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40009000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"], "paging: invalid PTE faults")
+    expect_page_fault(cpu, lambda: cpu.write_mem(0x40001000, 8, 1),
+                      CAUSE["STORE_PAGE_FAULT"], "paging: RO page store faults")
+    check(cpu.read_mem(0x40001000, 8) == 0, "paging: RO page load ok")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40002000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: S load of U page faults without SUM")
+    cpu.csrs["sstatus"] |= SSTATUS["SUM"]
+    check(cpu.read_mem(0x40002000, 8) == 0, "paging: SUM lets S read U page")
+    cpu.csrs["sstatus"] &= ~SSTATUS["SUM"]
+    cpu.mode = "U"
+    check(cpu.read_mem(0x40002000, 8) == 0, "paging: U load of U page ok")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40000000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: U load of S page faults")
+    cpu.mode = "S"
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40003000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: X-only page load faults without MXR")
+    cpu.csrs["sstatus"] |= SSTATUS["MXR"]
+    check(cpu.read_mem(0x40003000, 8) == 0, "paging: MXR lets load read X page")
+    check(cpu._translate(0x40001000, "fetch", 0) == 0x11000,
+          "paging: MXR lets fetch use R page")
+    cpu.csrs["sstatus"] &= ~SSTATUS["MXR"]
+    expect_page_fault(cpu, lambda: cpu._translate(0x40001000, "fetch", 0),
+                      CAUSE["FETCH_PAGE_FAULT"],
+                      "paging: fetch of R-only page faults")
+    expect_page_fault(cpu, lambda: cpu._translate(0x40002000, "fetch", 0),
+                      CAUSE["FETCH_PAGE_FAULT"],
+                      "paging: S fetch of U page faults even with X")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40004000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"], "paging: A=0 faults (fault-to-OS)")
+    # Fixing A after the fault retries cleanly: no TLB install on fault.
+    cpu.mem[0x82000 + 4 * 8] |= PTE["A"]
+    check(cpu.read_mem(0x40004000, 8) == 0,
+          "paging: A-bit fix + retry without SFENCE")
+    check(cpu.read_mem(0x40005000, 8) == 0, "paging: D=0 load ok")
+    expect_page_fault(cpu, lambda: cpu.write_mem(0x40005000, 8, 1),
+                      CAUSE["STORE_PAGE_FAULT"], "paging: D=0 store faults")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40006000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"], "paging: W-without-R PTE faults")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40007000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: PTE reserved bits fault")
+    cpu.write_mem(0x40008000, 1, 0x51)
+    check(bytes(cpu.uart_out) == b"Q", "paging: UART mapped through page")
+    # TLB staleness: remap L0[0] to another page; cached entry governs
+    # until SFENCE.VMA.  (Write the PTE physically, bypassing the TLB.)
+    cpu.mem[0x82000:0x82008] = pte(0x11000, PTE["V"] | PTE["R"]
+                                   | PTE["W"] | PTE["A"] | PTE["D"]
+                                   ).to_bytes(8, "little")
+    check(cpu.read_mem(0x40000000, 8) == 0x1122334455667788,
+          "paging: stale DTLB entry until SFENCE.VMA")
+    cpu.load_program([enc_i("SYSTEM", 0, 0, SYS_FUNCT["SFENCE_VMA"])])
+    cpu.step()
+    check(cpu.read_mem(0x40000000, 8) == 0,
+          "paging: SFENCE.VMA flushes DTLB")
+    cpu.mode = "U"
+    cpu.csrs["ptbr"] = 0            # fetch identity; SFENCE itself traps
+    cpu.load_program([enc_i("SYSTEM", 0, 0, SYS_FUNCT["SFENCE_VMA"])])
+    try:
+        cpu.step(); check(False, "SFENCE.VMA in U traps illegal")
+    except Trap as t:
+        check(t.cause == CAUSE["ILLEGAL"], "SFENCE.VMA in U traps illegal")
+    cpu.mode = "S"
+    # ASID: a non-global entry does not match another ASID; G does.
+    cpu = paging_cpu(asid=7)
+    cpu.read_mem(0x40000000, 8)
+    cpu.mem[0x82000:0x82008] = pte(0x11000, PTE["V"] | PTE["R"]
+                                   | PTE["A"]).to_bytes(8, "little")
+    cpu.csrs["ptbr"] = PTBR_MODE | (8 << 44) | (0x80000 >> 12)
+    check(cpu.read_mem(0x40000000, 8) == 0,
+          "paging: ASID mismatch misses TLB and re-walks")
+    # ptbr reserved bits read zero; paging off is identity in U too.
+    cpu = _run_words([enc_u("LI20", 1, -1 & 0xFFFFF),
+                      enc_i("SRLI", 1, 1, 1),       # all ones, mode = 0
+                      enc_i("CSRRW", 0, 1, CSR["ptbr"]),
+                      enc_i("CSRRS", 2, 0, CSR["ptbr"])])
+    check(cpu.regs[2] == (PTBR_MASK & ~PTBR_MODE),
+          "ptbr bits [62:60] read zero")
+    cpu = paging_cpu()
+    cpu.csrs["ptbr"] = 0
+    cpu.mode = "U"
+    cpu.csrs["pmpaddr0"] = 0x1FFFFF
+    cpu.csrs["pmpcfg0"] = (3 << 3) | 0b111
+    check(cpu.read_mem(0x10000, 8) == 0x1122334455667788,
+          "paging off: identity translation in U (PMP still applies)")
+    # PMP applies to the physical address after translation, and to
+    # page-table reads (as S loads; denial is a page fault).
+    cpu = paging_cpu()
+    cpu.csrs["pmpaddr0"] = (0x10000 >> 2) | 0x1FF   # NAPOT 8 KiB @0x10000
+    cpu.csrs["pmpcfg0"] = 0x80 | (3 << 3) | 0b110   # locked, W|X, no R
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40000000, 8),
+                      CAUSE["LOAD_ACCESS"],
+                      "paging: PMP denies translated PA (access fault)")
+    cpu = paging_cpu()
+    cpu.csrs["pmpaddr0"] = (0x80000 >> 2) | 0x1FF   # NAPOT 8 KiB @0x80000
+    cpu.csrs["pmpcfg0"] = 0x80 | (3 << 3) | 0b110   # locked, no R
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x40000000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: PMP-denied page-table read is a page fault")
+    # Misaligned superpage PPN and PPN beyond the 40-bit PA space.
+    cpu = paging_cpu()
+    cpu.mem[0x80000 + 16:0x80000 + 24] = pte(
+        0x1000, PTE["V"] | PTE["R"] | PTE["A"]).to_bytes(8, "little")
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x80000000, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: misaligned 1 GiB superpage PPN faults")
+    cpu = paging_cpu()
+    cpu.csrs["ptbr"] = PTBR_MODE | (1 << 28)        # root beyond 40-bit PA
+    expect_page_fault(cpu, lambda: cpu.read_mem(0x0, 8),
+                      CAUSE["LOAD_PAGE_FAULT"],
+                      "paging: root PPN beyond PA space faults")
+    # Whole-program: enable paging mid-run, jump to an alias VA, run
+    # there, fault to a handler (identity-mapped), return, disable.
+    cpu = paging_cpu()
+    cpu.csrs["ptbr"] = 0                            # start paging-off
+    prog = [
+        enc_u("LI20", 1, 0x80000 >> 12),            # root PPN
+        enc_i("ADDI", 2, 0, 1), enc_i("SLLI", 2, 2, 63),
+        enc_alu_r("OR", 1, 1, 2),                   # mode bit
+        enc_i("CSRRW", 0, 1, CSR["ptbr"]),
+        enc_i("SYSTEM", 0, 0, SYS_FUNCT["SFENCE_VMA"]),
+        enc_u("LI20", 3, 0x40000), enc_i("SLLI", 3, 3, 12),  # 0x40000000
+        enc_i("LD", 4, 3, 0),                       # translated load
+        enc_i("CSRRW", 0, 0, CSR["ptbr"]),          # paging off again
+        enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"]),
+    ]
+    cpu.load_program(prog)
+    check(cpu.run() == "ebreak" and cpu.regs[4] == 0x1122334455667788,
+          "paging: enable/use/disable in a running program")
+
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

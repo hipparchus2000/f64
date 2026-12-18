@@ -8,7 +8,8 @@ ECALL-ERET round trip / interrupts / UART.
 
 Coverage denominator: base mnemonics defined in docs/F64-ISA.md.
 Implemented = integer + R3 + system/CSR + hints + scalar FP
-(Stage 4a) + 128-bit SIMD (Stage 4b).
+(Stage 4a) + 128-bit SIMD (Stage 4b) + paging/TLB (Stage 5;
+SFENCE.VMA/ptbr counted under system/CSR).
 Defined-not-implemented = atomics / crypto base mnemonics
 (later stages; width/format/size variants such as fadd.s, vadd.i8, amoadd.w
 count once, under their base mnemonic).  Pseudo-instructions (li, mv,
@@ -276,7 +277,7 @@ def system_csr_cases():
     for m in ("EBREAK", "WFI", "FENCE", "FENCE.I", "SFENCE.VMA", "CACHE"):
         covered.add(m)
     check(result == "ebreak" and cpu.regs[12] == 3,
-          "WFI/FENCE/FENCE.I/SFENCE.VMA/CACHE are model NOPs, EBREAK halts")
+          "WFI/FENCE/FENCE.I/SFENCE.VMA (paging off)/CACHE ok, EBREAK halts")
 
     # All six CSR forms on sscratch.
     cpu, _ = run_src("""
@@ -899,6 +900,62 @@ rx:     lbu   a1, 8(a0)
     check(cpu.regs[12] == ord("Q"), "UART RX via MMIO")
 
 
+def paging_cases():
+    # Stage 5: build a 3-level table in assembly, enable paging,
+    # load through a 4 KiB alias, take a load page fault to the
+    # handler, disable paging again.  Root at 0x80000: entry 0 is a
+    # 1 GiB identity superpage (code/handler), entry 1 -> L1 0x81000
+    # -> L0 0x82000 -> VA 0x40000000 maps PA 0x10000 RW.
+    src = """
+        la     t0, handler
+        csrw   stvec, t0
+        li     a0, 0x10000
+        li     a1, 0x1234
+        sd     a1, 0(a0)
+        li     t0, 0x80000
+        li     t1, 0xCF              ; leaf PPN 0, V|R|W|X|A|D
+        sd     t1, 0(t0)
+        li     t1, 0x20401           ; pointer to 0x81000, V
+        sd     t1, 8(t0)
+        li     t0, 0x81000
+        li     t1, 0x20801           ; pointer to 0x82000, V
+        sd     t1, 0(t0)
+        li     t0, 0x82000
+        li     t1, 0x40C7            ; leaf PA 0x10000, V|R|W|A|D
+        sd     t1, 0(t0)
+        li     t0, 0x8000000000000080
+        csrw   ptbr, t0
+        sfence.vma
+        li     a0, 0x40000000
+        ld     a2, 0(a0)             ; translated: 0x1234
+        li     a0, 0x40001000
+        ld     a3, 0(a0)             ; invalid PTE: load page fault
+        addi   a4, zero, 7
+        csrw   ptbr, zero
+        sfence.vma
+        ebreak
+handler:
+        csrr   s2, scause
+        csrr   s4, stval
+        addi   s3, s3, 1
+        li     t0, 3
+        beq    s2, t0, halt
+        csrr   t0, sepc
+        addi   t0, t0, 4
+        csrw   sepc, t0
+        eret
+halt:   csrw   stvec, zero
+        ebreak
+    """
+    cpu, result = run_src(src, dispatch=True)
+    covered.add("SFENCE.VMA")
+    check(result == "ebreak", "paging program halts")
+    check(cpu.regs[12] == 0x1234, "paging: aliased load in suite")
+    check(cpu.regs[13] == 0 and cpu.regs[14] == 7,
+          "paging: faulting load skipped, execution resumes")
+    check(cpu.regs[19] == 2, "paging: handler saw page fault + ebreak")
+
+
 def main():
     alu_r_cases()
     imm_cases()
@@ -908,6 +965,7 @@ def main():
     fp_cases()
     vec_cases()
     trap_cases()
+    paging_cases()
 
     missing = [m for m in IMPLEMENTED if m not in covered]
     check(not missing, f"all implemented mnemonics covered (missing {missing})")

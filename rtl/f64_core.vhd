@@ -50,8 +50,12 @@
 -- VSHUFFLE, VFMA, mask registers k0-k7; DECISIONS #15): the ROB /
 -- IQ / LSQ datapath widens to 128 bits, a third RAT renames the
 -- mask file, and vector ops issue on the full lane like FP.
--- Honest scope: atomics/crypto trap illegal (later stages),
--- paging (ptbr) is storage only, PMP/misalign/bus checks as Stage 2.
+-- Stage 5 (18 Dec 2026) adds Sv39-style paging: ptbr mode/ASID/root,
+-- 39-bit canonical VA, 3-level page tables (4 KiB/2 MiB/1 GiB),
+-- split 16-entry I/D TLBs with a hardware walker reading PTEs
+-- through the D-cache, SFENCE.VMA flush-all, U/SUM/MXR rules, A/D
+-- fault-to-OS, PMP on the physical address (DECISIONS #16).
+-- Honest scope: atomics/crypto trap illegal (later stages).
 -- Stage-1 SoC map decoded in-core: RAM [0, 256 KiB), UART data
 -- 0x10000000, UART status 0x10000008; everything else faults.
 
@@ -240,6 +244,46 @@ architecture rtl of f64_core is
       end if;
     end loop;
     return mode_s = '0';                              -- no match
+  end function;
+
+  -- Page-table permission check (Stage 5, DECISIONS #16), mirroring
+  -- golden/f64_model.py:_pte_perm_ok.  flags = PTE[7:0]
+  -- (D A G U X W R V); kind 0=fetch 1=load 2=store 3=cache.
+  function pte_perm_ok(flags : unsigned(7 downto 0); kind : integer;
+                       mode_s : boolean; sum : boolean; mxr : boolean)
+    return boolean is
+  begin
+    if kind = 0 then                                   -- fetch
+      if not (flags(3) = '1' or (mxr and flags(1) = '1')) then
+        return false;
+      end if;
+      if flags(4) = '1' then
+        if mode_s then return false; end if;           -- U page: U only
+      elsif not mode_s then
+        return false;                                  -- S page: S only
+      end if;
+    else
+      if kind = 1 then                                 -- load
+        if not (flags(1) = '1' or (mxr and flags(3) = '1')) then
+          return false;
+        end if;
+      elsif kind = 2 then                              -- store
+        if flags(2) = '0' then return false; end if;
+      else                                             -- CACHE
+        if not (flags(1) = '1' or flags(2) = '1'
+                or (mxr and flags(3) = '1')) then
+          return false;
+        end if;
+      end if;
+      if flags(4) = '1' then
+        if mode_s and not sum then return false; end if;
+      elsif not mode_s then
+        return false;
+      end if;
+    end if;
+    if flags(6) = '0' then return false; end if;       -- A: fault-to-OS
+    if kind = 2 and flags(7) = '0' then return false; end if;  -- D
+    return true;
   end function;
 
   -- Integer ALU_R (funct 0..40). Caller checks funct range / unary rs2=0.
@@ -1912,6 +1956,24 @@ begin
 
     type cache_state_t is (C_IDLE, C_IFILL, C_DWB, C_DFILL, C_CWB);
 
+    -- Stage 5 TLBs: split I/D, 16 entries each, fully associative,
+    -- round-robin replacement (mirrored in the golden model so
+    -- stale-translation behaviour matches until SFENCE.VMA).
+    constant TLB_N : natural := 16;
+    type tlb_entry_t is record
+      valid : boolean;
+      vpn   : unsigned(26 downto 0);   -- VA[38:12]
+      level : natural range 0 to 2;    -- 0=4 KiB 1=2 MiB 2=1 GiB
+      asid  : unsigned(15 downto 0);
+      ppn   : unsigned(27 downto 0);   -- PA[39:12]
+      flags : unsigned(7 downto 0);    -- PTE[7:0]
+    end record;
+    type tlb_t is array (0 to TLB_N - 1) of tlb_entry_t;
+    constant TLB_EMPTY : tlb_entry_t :=
+      (valid => false, vpn => (others => '0'), level => 0,
+       asid => (others => '0'), ppn => (others => '0'),
+       flags => (others => '0'));
+
     -- architectural state
     variable regs_v     : regfile_t := (others => (others => '0'));
     variable vregs_v    : vregfile_t := (others => (others => '0'));
@@ -2005,6 +2067,23 @@ begin
     variable mmio_we_v    : boolean := false;
     variable mmio_size_v  : natural range 1 to 16 := 8;
 
+    -- Stage 5 paging state.  One hardware walk at a time; the
+    -- requester (fetch / load-store execute / serial CACHE) stalls
+    -- and retries, consuming walk_done_v.  Flushes cancel the walk.
+    variable itlb_v : tlb_t := (others => TLB_EMPTY);
+    variable dtlb_v : tlb_t := (others => TLB_EMPTY);
+    variable itlb_rr_v : natural range 0 to TLB_N - 1 := 0;
+    variable dtlb_rr_v : natural range 0 to TLB_N - 1 := 0;
+    variable walk_active_v : boolean := false;
+    variable walk_done_v   : boolean := false;
+    variable walk_fault_v  : boolean := false;
+    variable walk_kind_v   : natural range 0 to 3 := 0;
+    variable walk_va_v     : u64 := (others => '0');
+    variable walk_pa_v     : u64 := (others => '0');
+    variable walk_level_v  : natural range 0 to 2 := 2;
+    variable walk_table_v  : u64 := (others => '0');  -- table PA
+    variable walk_asid_v   : unsigned(15 downto 0) := (others => '0');
+
     ----------------------------------------------------------------
     -- procedures (access the process variables above)
     ----------------------------------------------------------------
@@ -2074,6 +2153,8 @@ begin
       serial_in_rob_v := false;
       fetch_stop_v := false;
       i_missed_v := false;
+      walk_active_v := false;
+      walk_done_v := false;
     end procedure;
 
     -- Flush everything younger than the ROB entry at keep_idx (the
@@ -2106,6 +2187,8 @@ begin
       fq_count_v := 0;
       fetch_stop_v := false;
       i_missed_v := false;
+      walk_active_v := false;
+      walk_done_v := false;
       serial_in_rob_v := false;
       for i in 0 to ROB_N - 1 loop
         if i < rob_count_v
@@ -2183,6 +2266,178 @@ begin
       else
         cstate_v := C_DFILL;
       end if;
+    end procedure;
+
+    procedure tlb_flush is
+    begin
+      itlb_v := (others => TLB_EMPTY);
+      dtlb_v := (others => TLB_EMPTY);
+      itlb_rr_v := 0;
+      dtlb_rr_v := 0;
+      walk_active_v := false;
+      walk_done_v := false;
+    end procedure;
+
+    -- Translation request (Stage 5).  status: 0 = pa valid,
+    -- 1 = page fault, 2 = stall (walk started / in flight / done
+    -- for another requester; retry next cycle).  Paging off is the
+    -- identity in both modes.  Only a successful walk installs a
+    -- TLB entry, so fixing a PTE after a permission/A/D fault
+    -- retries cleanly without SFENCE.VMA (DECISIONS #16).
+    procedure translate_req(kind : integer; va : u64;
+                            status : out integer; pa : out u64) is
+      variable ent : tlb_entry_t;
+      variable shift : natural;
+    begin
+      status := 0;
+      pa := va;
+      if ptbr_v(63) = '0' then
+        return;                                        -- identity
+      end if;
+      -- Canonical 39-bit VA: bits [63:39] replicate bit 38.
+      if (va(38) = '0' and va(63 downto 39) /= 0)
+         or (va(38) = '1'
+             and va(63 downto 39) /= (63 downto 39 => '1')) then
+        status := 1;
+        return;
+      end if;
+      -- Consume a completed walk for this request first: on success
+      -- the entry is in the TLB and the lookup below hits; clearing
+      -- walk_done here is what unblocks the next walker user.
+      if walk_done_v and walk_va_v = va and walk_kind_v = kind then
+        walk_done_v := false;
+        if walk_fault_v then
+          status := 1;
+          return;
+        end if;
+      end if;
+      for i in 0 to TLB_N - 1 loop
+        if kind = 0 then ent := itlb_v(i); else ent := dtlb_v(i); end if;
+        if ent.valid
+           and (ent.flags(5) = '1'
+                or ent.asid = ptbr_v(59 downto 44))
+           and shift_right(va, 12 + 9 * ent.level)
+               = resize(shift_right(ent.vpn, 9 * ent.level), 64) then
+          if pte_perm_ok(ent.flags, kind, mode_s_v,
+                         sstatus_v(3) = '1', sstatus_v(4) = '1') then
+            shift := 12 + 9 * ent.level;
+            pa := shift_left(resize(ent.ppn, 64), 12)
+                  or (va and (shift_left(to_unsigned(1, 64), shift) - 1));
+            status := 0;
+          else
+            status := 1;
+          end if;
+          return;
+        end if;
+      end loop;
+      -- TLB miss.
+      if walk_active_v or walk_done_v then
+        status := 2;            -- walker busy with another request
+        return;
+      end if;
+      walk_active_v := true;
+      walk_done_v := false;
+      walk_fault_v := false;
+      walk_kind_v := kind;
+      walk_va_v := va;
+      walk_level_v := 2;
+      walk_table_v := shift_left(resize(ptbr_v(43 downto 0), 64), 12);
+      walk_asid_v := ptbr_v(59 downto 44);
+      status := 2;
+    end procedure;
+
+    -- One walker step, called once per cycle when the cache FSM is
+    -- idle.  PTEs are read through the D-cache (so committed stores
+    -- to page tables are seen, dirty lines included); a miss starts
+    -- the usual blocking D fill and the walker retries after it.
+    -- Page-table reads are PMP-checked as S loads; a denied or
+    -- out-of-RAM PTE read is a page fault for the original access.
+    procedure walk_step is
+      variable idx : natural;
+      variable pte_pa : u64;
+      variable hit : boolean;
+      variable way, victim, set : natural;
+      variable line_v : line_t;
+      variable pte : u64;
+      variable ppn : unsigned(43 downto 0);
+      variable shift : natural;
+      procedure walk_fault is
+      begin
+        walk_active_v := false;
+        walk_done_v := true;
+        walk_fault_v := true;
+      end procedure;
+    begin
+      if not walk_active_v or cstate_v /= C_IDLE then
+        return;
+      end if;
+      idx := to_integer(resize(
+        shift_right(walk_va_v, 12 + 9 * walk_level_v), 9));
+      pte_pa := walk_table_v + to_unsigned(idx * 8, 64);
+      if walk_table_v >= shift_left(to_unsigned(1, 64), 40)
+         or pte_pa + 8 > to_unsigned(RAM_SIZE, 64)
+         or pmp_fault(pmpcfg_v, pmpaddr_v, '1', pte_pa, 0)
+         or pmp_fault(pmpcfg_v, pmpaddr_v, '1', pte_pa + 7, 0) then
+        walk_fault;
+        return;
+      end if;
+      cache_lookup(1, pte_pa, hit, way, victim, set);
+      if not hit then
+        dc_misses_v := dc_misses_v + 1;
+        start_dfill(pte_pa, set, victim);
+        return;
+      end if;
+      if way = 0 then dc_lru_v(set) := 1;
+      else dc_lru_v(set) := 0; end if;
+      line_v := dc_data_v(set, way);
+      for i in 0 to 7 loop
+        pte(i * 8 + 7 downto i * 8) := unsigned(line_v(
+          to_integer(pte_pa(4 downto 3)) * 64 + i * 8 + 7
+          downto to_integer(pte_pa(4 downto 3)) * 64 + i * 8));
+      end loop;
+      ppn := pte(53 downto 10);
+      if pte(0) = '0' or pte(9 downto 8) /= "00"
+         or (pte(2) = '1' and pte(1) = '0') then
+        walk_fault;             -- invalid / reserved / W-without-R
+        return;
+      end if;
+      if pte(3 downto 1) = "000" then
+        if walk_level_v = 0 then
+          walk_fault;           -- pointer PTE at L0
+        else
+          walk_level_v := walk_level_v - 1;
+          walk_table_v := shift_left(resize(ppn, 64), 12);
+        end if;
+        return;
+      end if;
+      -- Leaf: superpage PPN alignment, 40-bit PA range, permissions.
+      if (walk_level_v = 1 and ppn(8 downto 0) /= 0)
+         or (walk_level_v = 2 and ppn(17 downto 0) /= 0)
+         or ppn(43 downto 28) /= 0
+         or not pte_perm_ok(pte(7 downto 0), walk_kind_v, mode_s_v,
+                            sstatus_v(3) = '1', sstatus_v(4) = '1') then
+        walk_fault;
+        return;
+      end if;
+      shift := 12 + 9 * walk_level_v;
+      walk_pa_v := shift_left(resize(ppn(27 downto 0), 64), 12)
+        or (walk_va_v and (shift_left(to_unsigned(1, 64), shift) - 1));
+      if walk_kind_v = 0 then
+        itlb_v(itlb_rr_v) := (valid => true,
+          vpn => walk_va_v(38 downto 12), level => walk_level_v,
+          asid => walk_asid_v, ppn => ppn(27 downto 0),
+          flags => pte(7 downto 0));
+        itlb_rr_v := (itlb_rr_v + 1) mod TLB_N;
+      else
+        dtlb_v(dtlb_rr_v) := (valid => true,
+          vpn => walk_va_v(38 downto 12), level => walk_level_v,
+          asid => walk_asid_v, ppn => ppn(27 downto 0),
+          flags => pte(7 downto 0));
+        dtlb_rr_v := (dtlb_rr_v + 1) mod TLB_N;
+      end if;
+      walk_active_v := false;
+      walk_done_v := true;
+      walk_fault_v := false;
     end procedure;
 
     impure function pending_vec return u64 is
@@ -2299,7 +2554,10 @@ begin
         when 16#143# => stval_v := new_val;
         when 16#144# => sip_sw_v := new_val(1) = '1';
         when 16#14D# => stimecmp_v := new_val;
-        when 16#180# => ptbr_v := new_val;
+        when 16#180# =>
+          -- mode[63], ASID[59:44], root PPN[43:0]; [62:60] read zero.
+          -- A ptbr write does not flush the TLBs (SFENCE.VMA does).
+          ptbr_v := new_val and x"8FFFFFFFFFFFFFFF";
         when 16#3A0# =>
           cfg_v := pmpcfg_v;
           for i in 0 to 7 loop
@@ -2361,6 +2619,8 @@ begin
       variable csr_src, csr_new : u64;
       variable hit : boolean;
       variable way, victim, set : natural;
+      variable tstatus : integer;
+      variable tpa : u64;
       procedure resume_commit is
       begin
         commit_pop;
@@ -2428,7 +2688,13 @@ begin
                 ic_valid_v(si, 1) := false;
               end loop;
               resume_commit;
-            when 6 => resume_commit;                         -- SFENCE.VMA
+            when 6 =>                                        -- SFENCE.VMA
+              if not mode_s_v then
+                do_illegal;
+              else
+                tlb_flush;          -- flush all I/D TLB entries
+                resume_commit;
+              end if;
             when others => do_illegal;
           end case;
         end if;
@@ -2453,8 +2719,8 @@ begin
           when 16#C01# => csr_old := time_v; csr_ro := true; csr_sup := false;
           when 16#C02# => csr_old := instret_v; csr_ro := true; csr_sup := false;
           when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
-          when 16#F15# => csr_old := to_unsigned(16#1003#, 64); csr_ro := true; csr_sup := false;
-            -- sarch: FP+SIMD present, VLEN 16 (Stage 4b)
+          when 16#F15# => csr_old := to_unsigned(16#1013#, 64); csr_ro := true; csr_sup := false;
+            -- sarch: FP+SIMD+paging present, VLEN 16 (Stage 5)
           when others => csr_known := false;
         end case;
         if op >= 16#44# then
@@ -2492,14 +2758,22 @@ begin
       else                                                   -- CACHE
         if funct15 > 2 then
           resume_commit;                    -- other selectors: NOP
-        elsif pmp_fault(pmpcfg_v, pmpaddr_v,
-                        mode_sl, e.src_val, 1) then
-          -- PMP-checked like a store (DECISIONS #12)
-          do_trap(to_unsigned(7, 64), e.src_val);
-        elsif e.src_val >= to_unsigned(RAM_SIZE, 64) then
-          resume_commit;                    -- non-RAM: NOP
         else
-          cache_lookup(1, e.src_val, hit, way, victim, set);
+          -- Address is virtual with paging on: translate (kind 3),
+          -- then PMP-check the physical address like a store
+          -- (DECISIONS #12/#16).  A walk stalls the serial head.
+          translate_req(3, e.src_val, tstatus, tpa);
+          if tstatus = 2 then
+            action := 1;                    -- walk in flight
+          elsif tstatus = 1 then
+            do_trap(to_unsigned(15, 64), e.src_val);
+          elsif pmp_fault(pmpcfg_v, pmpaddr_v,
+                          mode_sl, tpa, 1) then
+            do_trap(to_unsigned(7, 64), e.src_val);
+          elsif tpa >= to_unsigned(RAM_SIZE, 64) then
+            resume_commit;                  -- non-RAM: NOP
+          else
+          cache_lookup(1, tpa, hit, way, victim, set);
           if hit and dc_dirty_v(set, way) and funct15 /= 1 then
             -- clean/flush of a dirty line: write back first, then
             -- this same head entry commits on a later cycle.
@@ -2507,7 +2781,7 @@ begin
               fsm_set_v := set;
               fsm_way_v := way;
               cwb_op_v := funct15 + 1;
-              wb_addr_v := shift_left(shift_right(e.src_val, 5), 5);
+              wb_addr_v := shift_left(shift_right(tpa, 5), 5);
               wb_line_v := dc_data_v(set, way);
               beat_v := 0;
               cstate_v := C_CWB;
@@ -2519,6 +2793,7 @@ begin
               dc_dirty_v(set, way) := false;
             end if;
             resume_commit;
+          end if;
           end if;
         end if;
       end if;
@@ -2563,6 +2838,9 @@ begin
       variable kmask_v : unsigned(15 downto 0) :=
         q.val4(15 downto 0);
       variable pmp_bad : boolean;
+      variable va : u64;
+      variable tstatus : integer;
+      variable tpa : u64;
       procedure set_result(v : u64) is
       begin
         rob_v(ri).result := resize(v, 128);
@@ -2678,9 +2956,24 @@ begin
         else
           addr := opa + imm15u;
         end if;
-        rob_v(ri).addr := addr;
         rob_v(ri).size := size;
         rob_v(ri).sign := load_sign_of(op);
+        -- Translate (Stage 5) unless an earlier trap (FS/VS gate,
+        -- mask=0, misalignment) already decides; addr becomes the
+        -- physical address, va is kept for trap tval.
+        va := addr; tstatus := 0; tpa := addr;
+        if not (((op = 16#30# or op = 16#31#)
+                 and sstatus_v(6 downto 5) = "00")
+                or (op = 16#38# and sstatus_v(8 downto 7) = "00")
+                or (op = 16#38# and kmask_v = 0)
+                or (size = 2 and addr(0) = '1')
+                or (size = 4 and addr(1 downto 0) /= "00")
+                or (size = 8 and addr(2 downto 0) /= "000")
+                or (size = 16 and addr(3 downto 0) /= "0000")) then
+          translate_req(1, va, tstatus, tpa);
+        end if;
+        addr := tpa;
+        rob_v(ri).addr := addr;
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
@@ -2713,15 +3006,19 @@ begin
         elsif op = 16#38# and kmask_v = 0 then
           set_result128(q.val3);       -- no active lanes: no fault,
                                        -- vd undisturbed
-        elsif (size = 2 and addr(0) = '1')
-           or (size = 4 and addr(1 downto 0) /= "00")
-           or (size = 8 and addr(2 downto 0) /= "000")
-           or (size = 16 and addr(3 downto 0) /= "0000") then
-          set_trap(to_unsigned(4, 64), addr);
+        elsif (size = 2 and va(0) = '1')
+           or (size = 4 and va(1 downto 0) /= "00")
+           or (size = 8 and va(2 downto 0) /= "000")
+           or (size = 16 and va(3 downto 0) /= "0000") then
+          set_trap(to_unsigned(4, 64), va);
+        elsif tstatus = 2 then
+          keep_iq := true;              -- page-table walk in flight
+        elsif tstatus = 1 then
+          set_trap(to_unsigned(13, 64), va);   -- load page fault
         elsif pmp_bad then
-          set_trap(to_unsigned(5, 64), addr);
+          set_trap(to_unsigned(5, 64), va);
         elsif not bus_ok then
-          set_trap(to_unsigned(5, 64), addr);
+          set_trap(to_unsigned(5, 64), va);
         elsif addr >= to_unsigned(RAM_SIZE, 64) then
           -- MMIO load: address known, side effect serialised at
           -- commit; result (and wakeup) only exist then.
@@ -2834,8 +3131,21 @@ begin
         else
           addr := opa + imm15u;
         end if;
-        rob_v(ri).addr := addr;
         rob_v(ri).size := size;
+        va := addr; tstatus := 0; tpa := addr;
+        if not (((op = 16#32# or op = 16#33#)
+                 and sstatus_v(6 downto 5) = "00")
+                or (op = 16#39# and sstatus_v(8 downto 7) = "00")
+                or (op = 16#39# and kmask_v = 0)
+                or (size = 2 and addr(0) = '1')
+                or (size = 4 and addr(1 downto 0) /= "00")
+                or (size = 8 and addr(2 downto 0) /= "000")
+                or (size = 16 and kmask_v /= 0
+                    and addr(3 downto 0) /= "0000")) then
+          translate_req(2, va, tstatus, tpa);
+        end if;
+        addr := tpa;
+        rob_v(ri).addr := addr;
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
                   or addr = UART_DATA or addr = UART_STAT;
@@ -2865,16 +3175,20 @@ begin
           set_illegal;                 -- FSW/FSD with FS = 0
         elsif op = 16#39# and sstatus_v(8 downto 7) = "00" then
           set_illegal;                 -- VST with VS = 0
-        elsif (size = 2 and addr(0) = '1')
-           or (size = 4 and addr(1 downto 0) /= "00")
-           or (size = 8 and addr(2 downto 0) /= "000")
+        elsif (size = 2 and va(0) = '1')
+           or (size = 4 and va(1 downto 0) /= "00")
+           or (size = 8 and va(2 downto 0) /= "000")
            or (size = 16 and kmask_v /= 0
-               and addr(3 downto 0) /= "0000") then
-          set_trap(to_unsigned(6, 64), addr);
+               and va(3 downto 0) /= "0000") then
+          set_trap(to_unsigned(6, 64), va);
+        elsif tstatus = 2 then
+          keep_iq := true;              -- page-table walk in flight
+        elsif tstatus = 1 then
+          set_trap(to_unsigned(15, 64), va);   -- store page fault
         elsif pmp_bad then
-          set_trap(to_unsigned(7, 64), addr);
+          set_trap(to_unsigned(7, 64), va);
         elsif not bus_ok then
-          set_trap(to_unsigned(7, 64), addr);
+          set_trap(to_unsigned(7, 64), va);
         else
           -- Address/data known for forwarding; the cache/memory write
           -- itself happens only at commit (precise stores).
@@ -3162,6 +3476,8 @@ begin
     variable fcause_v : u64;
     variable chunk_v : std_logic_vector(63 downto 0);
     variable cap_tag_v : natural range 0 to ROB_N - 1;
+    variable tstatus_v : integer;
+    variable fpa_v : u64;
 
   begin
     if rising_edge(clk) then
@@ -3204,6 +3520,10 @@ begin
         pht_v := (others => 2);
         ghr_v := 0;
         mmio_inflight_v := false;
+        itlb_v := (others => TLB_EMPTY);
+        dtlb_v := (others => TLB_EMPTY);
+        itlb_rr_v := 0; dtlb_rr_v := 0;
+        walk_active_v := false; walk_done_v := false;
         imem_addr_r <= (others => '0');
         dmem_addr_r <= (others => '0');
         dmem_wdata_r <= (others => '0');
@@ -3336,6 +3656,13 @@ begin
         end if;
 
         ----------------------------------------------------------
+        -- Phase B2: page-table walker step (Stage 5).  Runs after
+        -- the MMIO completion so it never starts a D fill on a
+        -- cycle whose port drive belongs to the UART access.
+        ----------------------------------------------------------
+        walk_step;
+
+        ----------------------------------------------------------
         -- Phase C: interrupt at the commit boundary.  Taken before
         -- the head instruction commits (sepc = its PC, it re-executes
         -- after ERET); a trapping head traps first, WFI wakes and
@@ -3382,6 +3709,8 @@ begin
               exit;   -- serialising ops commit alone / stall / trap
             elsif not e_v.done then
               exit;
+            elsif e_v.mmio and cstate_v /= C_IDLE then
+              exit;   -- memory port busy with a fill; retry
             elsif e_v.mmio then
               -- drive the port for next cycle; commit completes in
               -- phase B of that cycle, exactly one side effect.
@@ -3454,6 +3783,17 @@ begin
              and iq_v(i).rdy3 and iq_v(i).rdy4 then
             e_v := rob_v(iq_v(i).rob_idx);
             ready_v := true;
+            if e_v.is_store and ptbr_v(63) = '1' then
+              for s in 0 to LSQ_N - 1 loop
+                if lsq_v(s).valid and lsq_v(s).is_store
+                   and lsq_v(s).seq < e_v.seq then
+                  ready_v := false;   -- walk sees older stores done
+                end if;
+              end loop;
+              if cstate_v /= C_IDLE then
+                ready_v := false;
+              end if;
+            end if;
             if e_v.is_load then
               if op_of(e_v.instr) = 16#38# then
                 addr_v := iq_v(i).val1(63 downto 0)
@@ -3467,11 +3807,16 @@ begin
               for s in 0 to LSQ_N - 1 loop
                 if lsq_v(s).valid and lsq_v(s).is_store
                    and lsq_v(s).seq < e_v.seq
-                   and not lsq_v(s).addr_known then
+                   and (not lsq_v(s).addr_known
+                        or ptbr_v(63) = '1') then
+                  -- Paging on: a load's walk must see every older
+                  -- store committed (it may write the page table),
+                  -- so loads wait for older stores to leave the LSQ.
                   ready_v := false;
                 end if;
               end loop;
-              if addr_v < to_unsigned(RAM_SIZE, 64)
+              if (addr_v < to_unsigned(RAM_SIZE, 64)
+                  or ptbr_v(63) = '1')
                  and cstate_v /= C_IDLE then
                 ready_v := false;
               end if;
@@ -3786,17 +4131,26 @@ begin
         fetched_v := 0;
         while fetched_v < 2 and fq_count_v < FQ_N
               and not fetch_stop_v and not halted_v loop
-          -- fetch fault check (misalign, then PMP, then bus)
+          -- fetch fault check (misalign, then page fault, then PMP
+          -- on the physical address, then bus)
           ffault_v := false;
           fcause_v := (others => '0');
+          fpa_v := pc_fetch_v;
           if pc_fetch_v(1 downto 0) /= "00" then
             ffault_v := true; fcause_v := to_unsigned(0, 64);
-          elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, pc_fetch_v, 2)
-                or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
-                             pc_fetch_v + 3, 2) then
-            ffault_v := true; fcause_v := to_unsigned(1, 64);
-          elsif pc_fetch_v >= to_unsigned(RAM_SIZE, 64) then
-            ffault_v := true; fcause_v := to_unsigned(1, 64);
+          else
+            translate_req(0, pc_fetch_v, tstatus_v, fpa_v);
+            if tstatus_v = 2 then
+              exit;                     -- walk in flight; retry
+            elsif tstatus_v = 1 then
+              ffault_v := true; fcause_v := to_unsigned(12, 64);
+            elsif pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, fpa_v, 2)
+                  or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                               fpa_v + 3, 2) then
+              ffault_v := true; fcause_v := to_unsigned(1, 64);
+            elsif fpa_v >= to_unsigned(RAM_SIZE, 64) then
+              ffault_v := true; fcause_v := to_unsigned(1, 64);
+            end if;
           end if;
           if ffault_v then
             fq_v(fq_count_v).pc := pc_fetch_v;
@@ -3812,15 +4166,15 @@ begin
             fetched_v := fetched_v + 1;
             exit;
           end if;
-          cache_lookup(0, pc_fetch_v, hit_v, way_v, victim_v, set_v);
+          cache_lookup(0, fpa_v, hit_v, way_v, victim_v, set_v);
           if not hit_v then
             if cstate_v = C_IDLE then
               ic_misses_v := ic_misses_v + 1;
               i_missed_v := true;
               fsm_set_v := set_v;
               fsm_way_v := victim_v;
-              fsm_tag_v := pc_fetch_v(63 downto 12);
-              fsm_addr_v := shift_left(shift_right(pc_fetch_v, 5), 5);
+              fsm_tag_v := fpa_v(63 downto 12);
+              fsm_addr_v := shift_left(shift_right(fpa_v, 5), 5);
               beat_v := 0;
               cstate_v := C_IFILL;
             end if;
@@ -3829,8 +4183,8 @@ begin
           line_v := ic_data_v(set_v, way_v);
           for i in 0 to 3 loop
             instr_v(i * 8 + 7 downto i * 8) := line_v(
-              to_integer(pc_fetch_v(4 downto 2)) * 32 + i * 8 + 7
-              downto to_integer(pc_fetch_v(4 downto 2)) * 32 + i * 8);
+              to_integer(fpa_v(4 downto 2)) * 32 + i * 8 + 7
+              downto to_integer(fpa_v(4 downto 2)) * 32 + i * 8);
           end loop;
           if not i_missed_v then
             ic_hits_v := ic_hits_v + 1;

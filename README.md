@@ -10,8 +10,15 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**Stage 4b 128-bit SIMD on the Stage 3 single-core out-of-order
-core, implemented and verified in simulation (18 Dec 2026).**
+**Stage 5 paging/TLB on the Stage 4b SIMD + Stage 3 single-core
+out-of-order core, implemented and verified in simulation
+(18 Dec 2026).** Sv39-style paging: `ptbr` mode/ASID/root,
+39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
+1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
+tagged, `SFENCE.VMA` flush-all, no install on a faulting
+translation), U/SUM/MXR permission rules, A/D fault-to-OS,
+PMP checked on the physical address after translation
+(DECISIONS #16).
 Masked 128-bit vector registers (lane arithmetic i8/i16/i32/i64
 and f32/f64, VFMA, VDOT.S8/VDOT_U8S8 int8 dot product
 accumulating into i32 lanes, saturating/widening/narrowing
@@ -37,19 +44,20 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-455 checks, assembler 86, instruction suite 251 checks covering
-155/155 implemented mnemonics (155/174 defined), 41 directed GHDL
-programs (including 5 FP-specific and 6 SIMD-specific: lane ops,
-VDOT kernel, FP SIMD, masked load/store, VS trap and retry,
-vector-in-OOO), and randomised integer+FP+SIMD programs
+490 checks, assembler 87, instruction suite 255 checks, 51
+directed GHDL programs (including 5 FP-specific, 6 SIMD-specific
+and 10 paging-specific: basic alias, faults, user/SUM, TLB/ASID,
+PMP+cache+vector, fetch alias, interrupt in alias space,
+superpage + DTLB eviction, walker PMP, CACHE invalidate by VA),
+randomised integer+FP+SIMD programs
 compared register-exact **and commit-trace-exact** (PC/rd/value per
 commit, v writes as rd = 32+vd with the 128-bit value, mask writes
 as rd = 64+kd, fcsr read back): 24 programs /
-6,933 commits in the standard suite, 48 / 13,817 also run clean.
+6,933 commits in the standard suite, plus 8 randomised paging
+programs / 4,604 commits commit-trace-exact.
 hello/fib/hangman transcripts identical in model and RTL, cycle
 counts unchanged by Stage 4b (testbench RAM is zero-latency;
-indicative only): hello 239, fib 357, hangman 2,637-3,137. No
-paging/TLB yet (Stage 5 next), atomics/crypto trap illegal,
+indicative only): hello 239, fib 357, hangman 2,637-3,137. Atomics/crypto trap illegal,
 multiply/divide, FP and SIMD combinational in execute
 (exact-integer behavioural datapath; pipelined units are
 FPGA-stage work),
@@ -70,7 +78,7 @@ docs/DECISIONS.md, flagged for Jeff's review.
 4a. Scalar IEEE FP (f32+f64) — done in simulation, 18 Dec 2026.
    4b. 128-bit SIMD with int8 dot product (local inference) — done
        in simulation, 18 Dec 2026.
-5. Paging/MMU/TLB (supervisor/user and interrupts already in).
+5. Paging/MMU/TLB — done in simulation, 18 Dec 2026.
 6. SoC: DDR, UART, framebuffer/HDMI, SD, Ethernet; boot LenaOS.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
 
@@ -83,7 +91,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/PROPOSAL.md` — f00/64 proposal (architecture, costing, ladder)
 - `docs/F64-ISA.md` — ISA definition draft
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD) + GHDL testbench (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + GHDL testbench (see rtl/README.md)
 - `programs/` — hello/fib/hangman assembly + .hex images
 - `tools/` — GHDL harness (directed + randomised vs golden model)
 - `tests/` — test harness pattern inherited from polished f00

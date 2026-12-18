@@ -979,7 +979,7 @@ def self_test():
     check(cpu.regs[7] == 0x10, "csrs returns old value (t2=r7)")
     check(cpu.regs[28] == 0x11, "csrc returns old value (t3=r28)")
     check(cpu.regs[29] == 0x01, "sscratch after csrs/csrc (t4=r29)")
-    check(cpu.regs[30] == 0x1003, "csrr sarch = FP+SIMD, VLEN 16 (t5=r30)")
+    check(cpu.regs[30] == 0x1013, "csrr sarch = FP+SIMD+paging, VLEN 16 (t5=r30)")
     check(cpu.regs[31] == 0x41, "li char literal (t6=r31)")
     check(cpu.regs[19] == 0x48, ".ascii first byte (comment chars in string)")
     check(cpu.regs[20] == 0x21, ".asciz byte after .ascii")
@@ -990,6 +990,8 @@ def self_test():
     words, _ = assemble("csrw stimecmp, a0\ncsrw pmpcfg0, a0\n"
                         "csrw pmpaddr7, a0\neret\n")
     check(len(words) == 4, "new CSR names + eret assemble")
+    words, _ = assemble("csrw ptbr, a0\nsfence.vma\ncsrr a1, ptbr\n")
+    check(len(words) == 3, "ptbr + sfence.vma assemble (Stage 5)")
     for bad, why in [("fadd.q f1, f2, f3", "bad FP format suffix rejected"),
                      ("fmadd.d v1, v2, v3, v4, rne", "FMA rm rejected"),
                      ("fadd.d v1, v2, r3", "FP reg required"),
@@ -1087,7 +1089,7 @@ def self_test():
     check(cpu.kregs[2] == 0xFFFF and cpu.kregs[3] == 0,
           "kand/knot via assembler")
     check(cpu.vregs[13] == cpu.vregs[3], "vmv.v pseudo")
-    check(cpu.regs[12] == 0x1003, "sarch SIMD + VLEN 16")
+    check(cpu.regs[12] == 0x1013, "sarch SIMD+paging + VLEN 16")
     for bad, why in [("vadd.q v1, v2, v3", "bad vector width"),
                      ("vfma.i32 v1, v2, v3", "vfma integer width"),
                      ("vld v1, 8(a0)", "vld offset not multiple of 16"),

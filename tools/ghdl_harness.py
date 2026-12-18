@@ -17,6 +17,7 @@ Self-test (directed programs + randomised golden-model comparison):
 
 Directed .hex/.input.hex/.expected.json files are (re)generated under
 rtl/tests/ by the self-test, using the golden model's encoders.
+Randomised paging programs (Stage 5) likewise, with trap dispatch.
 Randomised programs are generated on the fly from fixed seeds and diffed
 against golden/f64_model.py: all 32 registers plus the full per-commit
 trace (PC, rd, value; rd = 32+vd for v writes with the 128-bit
@@ -255,6 +256,73 @@ FENCE_I = enc_i("SYSTEM", 0, 0, SYS_FUNCT["FENCE_I"])
 # Directed programs (hand-computed expected state)
 # --------------------------------------------------------------------------
 
+
+# Stage 5 paging helpers (DECISIONS #16).  Layout used by the paging
+# directed/random programs: root table PA 0x20000, L1 0x21000,
+# L0 0x22000; root[0] is a 1 GiB identity superpage (code, handler,
+# page tables, scratch all reachable at their physical addresses),
+# VA 0x40000000 walks root[1] -> L1[0] -> L0.
+SFENCE_VMA = enc_i("SYSTEM", 0, 0, SYS_FUNCT["SFENCE_VMA"])
+PTE_V, PTE_R, PTE_W, PTE_X = 1, 2, 4, 8
+PTE_U, PTE_G, PTE_A, PTE_D = 16, 32, 64, 128
+PT_ROOT, PT_L1, PT_L0 = 0x20000, 0x21000, 0x22000
+ALIAS = 0x40000000
+
+
+def pte_word(pa, flags):
+    return ((pa >> 12) << 10) | flags
+
+
+def emit_li(p, rd, value):
+    for w in _li64_words(rd, value):
+        p.emit(w)
+    return p
+
+
+def emit_poke64(p, addr, value, rval=28, raddr=29):
+    """Store a 64-bit constant at a physical/identity address."""
+    emit_li(p, rval, value)
+    emit_li(p, raddr, addr)
+    p.emit(enc_s("SD", rval, raddr, 0))
+    return p
+
+
+def emit_pt_setup(p, l0_entries, root_extra=None, l1_entries=None):
+    """Identity root + alias walk to L0 with the given
+    {index: pte} entries; does not enable paging."""
+    emit_poke64(p, PT_ROOT, pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X
+                                     | PTE_A | PTE_D))
+    emit_poke64(p, PT_ROOT + 8, pte_word(PT_L1, PTE_V))
+    for idx, val in (root_extra or {}).items():
+        emit_poke64(p, PT_ROOT + idx * 8, val)
+    emit_poke64(p, PT_L1, pte_word(PT_L0, PTE_V))
+    for idx, val in (l1_entries or {}).items():
+        emit_poke64(p, PT_L1 + idx * 8, val)
+    for idx, val in l0_entries.items():
+        emit_poke64(p, PT_L0 + idx * 8, val)
+    return p
+
+
+def emit_enable_paging(p, asid=0, reg=28):
+    emit_li(p, reg, (1 << 63) | (asid << 44) | (PT_ROOT >> 12))
+    p.emit(csrrw(0, "ptbr", reg)).emit(SFENCE_VMA)
+    return p
+
+
+def emit_handler(p):
+    """Count traps in r20, last cause r21, last stval r24, skip the
+    faulting instruction; EBREAK halts.  Clobbers r6."""
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(24, "stval"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    return p
+
+
+
 def directed_programs():
     progs = []
 
@@ -457,7 +525,7 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 3, 21: 3, 22: 11}}))
 
-    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP+SIMD,
+    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP+SIMD+paging,
     #     hartid zero, fcsr traps while FS = 0 then stores once FS
     #     is enabled, CFREEZE freezes cycle counter.
     p = Prog()
@@ -486,7 +554,7 @@ def directed_programs():
     progs.append(dict(
         name="csr_rules", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
-                  "regs": {7: 0x1003, 8: 0, 10: 0x155, 14: 0,
+                  "regs": {7: 0x1013, 8: 0, 10: 0x155, 14: 0,
                            20: 4, 21: 3, 22: 111}}))
 
     # 11. Misaligned fetch via JALR (cause 0, sepc = target), handler
@@ -1435,6 +1503,422 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 4, 25: 0}}))
 
+    # 42. Paging basic (Stage 5): 4 KiB alias load/store, UART mapped
+    #     through a page, 1 GiB superpage alias, MXR load of an
+    #     X-only page, CACHE clean by virtual address.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_poke64(p, 0x10000, 0x1122334455667788)
+    emit_poke64(p, 0x13000, 0xA5A5A5A5)
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        1: pte_word(0x11000, PTE_V | PTE_R | PTE_A),
+        2: pte_word(0x10000000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        3: pte_word(0x13000, PTE_V | PTE_X | PTE_A),
+    }, root_extra={2: pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X
+                               | PTE_A | PTE_D)})
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 11, 10, 0))                      # alias load
+    p.li20(12, 0x77).emit(enc_s("SD", 12, 10, 8))       # alias store
+    p.li20(13, 0x10000).emit(enc_i("LD", 14, 13, 8))    # identity check
+    emit_li(p, 10, ALIAS + 0x2000)                      # UART page
+    p.li20(15, ord("P")).emit(enc_s("SB", 15, 10, 0))   # TX via VA
+    p.emit(enc_i("LB", 16, 10, 8))                      # status via VA
+    emit_li(p, 10, 0x80000000 + 0x10000)                # 1 GiB alias
+    p.emit(enc_i("LD", 17, 10, 0))
+    p.li20(18, 16).emit(csrrw(0, "sstatus", 18))        # MXR
+    emit_li(p, 10, ALIAS + 0x3000)                      # X-only page
+    p.emit(enc_i("LD", 19, 10, 0))                      # MXR load ok
+    p.emit(csrrw(0, "sstatus", 0))
+    emit_li(p, 10, ALIAS)
+    p.emit(cache_op(0, 10))                             # CACHE clean VA
+    p.emit(csrrw(0, "ptbr", 0)).emit(SFENCE_VMA)
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="paging_basic", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "uart": "P",
+                  "regs": {11: 0x1122334455667788, 14: 0x77, 16: 2,
+                           17: 0x1122334455667788, 19: 0xA5A5A5A5,
+                           20: 1, 21: 3}}))
+
+    # 43. Paging faults: RO store, invalid PTE, A=0 (handler sets A
+    #     and retries with no SFENCE -- no TLB install on fault),
+    #     D=0 store, W-without-R, reserved bits, non-canonical load,
+    #     fetch page fault redirected by the handler.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_poke64(p, 0x14000, 0xABCD)
+    emit_pt_setup(p, {
+        1: pte_word(0x11000, PTE_V | PTE_R | PTE_A),
+        4: pte_word(0x14000, PTE_V | PTE_R | PTE_W | PTE_D),   # A=0
+        5: pte_word(0x15000, PTE_V | PTE_R | PTE_W | PTE_A),   # D=0
+        6: pte_word(0x16000, PTE_V | PTE_W | PTE_A | PTE_D),
+        7: pte_word(0x17000, PTE_V | PTE_R | PTE_A) | (1 << 8),
+    })
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS + 0x1000)
+    p.li20(11, 1).emit(enc_s("SD", 11, 10, 0))          # RO: fault 15
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    emit_li(p, 10, ALIAS + 0x9000)
+    p.emit(enc_i("LD", 12, 10, 0))                      # invalid: 13
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    emit_li(p, 10, ALIAS + 0x4000)
+    p.emit(enc_i("LD", 13, 10, 0))                      # A=0: fix+retry
+    emit_li(p, 10, ALIAS + 0x5000)
+    p.emit(enc_s("SD", 11, 10, 0))                     # D=0: fault 15
+    p.emit(enc_i("ADDI", 22, 22, 100))
+    emit_li(p, 10, ALIAS + 0x6000)
+    p.emit(enc_i("LD", 14, 10, 0))                      # W-no-R: 13
+    emit_li(p, 10, ALIAS + 0x7000)
+    p.emit(enc_i("LD", 15, 10, 0))                      # reserved: 13
+    emit_li(p, 10, 0x0000800000000000)
+    p.emit(enc_i("LD", 16, 10, 0))                      # non-canonical
+    emit_li(p, 10, ALIAS + 0x9000)
+    p.emit(enc_i("JALR", 0, 10, 0))                     # fetch fault 12
+    p.label("resume").emit(enc_i("ADDI", 22, 22, 1000))
+    p.emit(EBREAK)
+    # Custom handler: A-bit fix for stval == ALIAS+0x4000, fetch
+    # fault redirects to resume, everything else skips.
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(24, "stval"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    emit_li(p, 25, ALIAS + 0x4000)
+    p.branch("BNE", 24, 25, "not_a")
+    emit_li(p, 25, PT_L0 + 4 * 8)
+    p.emit(enc_i("LD", 26, 25, 0)).emit(enc_i("ORI", 26, 26, PTE_A))
+    p.emit(enc_s("SD", 26, 25, 0)).emit(ERET)           # retry, no SFENCE
+    p.label("not_a")
+    p.li20(6, 12).branch("BNE", 21, 6, "skip")
+    p.li20_label(6, "resume").emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("skip")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="paging_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {12: 0, 13: 0xABCD, 14: 0, 15: 0, 16: 0,
+                           20: 9, 21: 3, 22: 1111}}))
+
+    # 44. Paging U mode + SUM: S load of U page faults without SUM,
+    #     works with it; U code runs from a U page, loads/stores U
+    #     data, faults on S data, SFENCE.VMA illegal in U, ECALL
+    #     returns to S.  PMP allows all physical memory.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_li(p, 28, (1 << 20) - 1)
+    p.emit(csrrw(0, 0x3B0, 28))                         # pmpaddr0
+    p.li20(28, 0x1F).emit(csrrw(0, 0x3A0, 28))          # NAPOT RWX
+    emit_poke64(p, 0x11000, 0x5555)
+    emit_pt_setup(p, {
+        0: pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_U
+                    | PTE_A | PTE_D),                   # code page as U
+        1: pte_word(0x11000, PTE_V | PTE_R | PTE_W | PTE_U
+                    | PTE_A | PTE_D),
+        2: pte_word(0x12000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS + 0x1000)                      # U data
+    p.emit(enc_i("LD", 11, 10, 0))                      # no SUM: fault
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.li20(18, 8).emit(csrrw(0, "sstatus", 18))         # SUM
+    p.emit(enc_i("LD", 12, 10, 0))                      # SUM load ok
+    p.emit(csrrw(0, "sstatus", 0))
+    # Enter U at ALIAS + user_code offset.
+    p.li20_label(3, "user_code")
+    emit_li(p, 4, ALIAS)
+    p.emit(enc_alu_r("ADD", 3, 3, 4)).emit(csrrw(0, "sepc", 3))
+    p.emit(csrrs(2, "sstatus")).emit(enc_i("ORI", 2, 2, 4))   # SPP=1
+    p.emit(csrrw(0, "sstatus", 2)).emit(ERET)
+    p.label("user_code")
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    emit_li(p, 10, ALIAS + 0x1000)
+    p.emit(enc_i("LD", 13, 10, 0))                      # U load U page
+    p.li20(14, 0x6666).emit(enc_s("SD", 14, 10, 8))     # U store
+    emit_li(p, 10, ALIAS + 0x2000)
+    p.emit(enc_i("LD", 15, 10, 0))                      # S page: fault
+    p.emit(enc_i("ADDI", 22, 22, 100))
+    p.emit(SFENCE_VMA)                                  # illegal in U
+    p.emit(enc_i("ADDI", 22, 22, 1000))
+    p.emit(ECALL)                                       # back to S
+    p.label("finish")
+    p.emit(enc_i("ADDI", 22, 22, 10000))
+    emit_li(p, 10, 0x11000)
+    p.emit(enc_i("LD", 16, 10, 8))                      # U store landed
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(24, "stval"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.li20(6, 8).branch("BNE", 21, 6, "skip")           # ECALL from U
+    p.emit(csrrs(6, "sstatus")).emit(enc_i("ANDI", 6, 6, -5))
+    p.emit(csrrw(0, "sstatus", 6))                      # SPP=0: return S
+    p.li20_label(6, "finish").emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("skip")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="paging_user_sum", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {11: 0, 12: 0x5555, 13: 0x5555, 15: 0,
+                           16: 0x6666, 20: 5, 21: 3, 22: 11111}}))
+
+    # 45. TLB staleness / SFENCE / ASID / G: a remapped page keeps
+    #     the old translation until SFENCE.VMA; switching ASID
+    #     re-walks; a global entry survives ASID switches.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_poke64(p, 0x10000, 0xAAAA)
+    emit_poke64(p, 0x11000, 0xBBBB)
+    emit_poke64(p, 0x12000, 0xCCCC)
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        1: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_G
+                    | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 11, 10, 0))                      # AAAA, install
+    emit_li(p, 10, ALIAS + 0x1000)
+    p.emit(enc_i("LD", 12, 10, 0))                      # G page: AAAA
+    # Remap both L0 entries to 0x11000 (identity store to PT).
+    emit_poke64(p, PT_L0, pte_word(0x11000, PTE_V | PTE_R | PTE_W
+                                   | PTE_A | PTE_D))
+    emit_poke64(p, PT_L0 + 8, pte_word(0x11000, PTE_V | PTE_R | PTE_W
+                                       | PTE_G | PTE_A | PTE_D))
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 13, 10, 0))                      # stale: AAAA
+    p.emit(SFENCE_VMA)
+    p.emit(enc_i("LD", 14, 10, 0))                      # fresh: BBBB
+    emit_li(p, 10, ALIAS + 0x1000)
+    p.emit(enc_i("LD", 15, 10, 0))                      # G fresh: BBBB
+    # Remap to 0x12000, switch ASID without SFENCE: non-G re-walks
+    # (CCCC), G entry stays stale (BBBB).
+    emit_poke64(p, PT_L0, pte_word(0x12000, PTE_V | PTE_R | PTE_W
+                                   | PTE_A | PTE_D))
+    emit_poke64(p, PT_L0 + 8, pte_word(0x12000, PTE_V | PTE_R | PTE_W
+                                       | PTE_G | PTE_A | PTE_D))
+    emit_li(p, 28, (1 << 63) | (1 << 44) | (PT_ROOT >> 12))
+    p.emit(csrrw(0, "ptbr", 28))                        # ASID 1, no flush
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 16, 10, 0))                      # re-walk: CCCC
+    emit_li(p, 10, ALIAS + 0x1000)
+    p.emit(enc_i("LD", 17, 10, 0))                      # G stale: BBBB
+    p.emit(SFENCE_VMA)
+    p.emit(enc_i("LD", 18, 10, 0))                      # G fresh: CCCC
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="paging_tlb_asid", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {11: 0xAAAA, 12: 0xAAAA, 13: 0xAAAA,
+                           14: 0xBBBB, 15: 0xBBBB, 16: 0xCCCC,
+                           17: 0xBBBB, 18: 0xCCCC, 20: 1, 21: 3}}))
+
+    # 46. Paging + PMP + CACHE + FP/vector: PMP denies the translated
+    #     PA (access fault, not page fault); CACHE of an unmapped VA
+    #     page-faults; FLD/FSD and VLD/VST through alias pages.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(28, 160).emit(csrrw(0, "sstatus", 28))       # FS+VS Initial
+    emit_poke64(p, 0x12000, 0x3FF8000000000000)         # 1.5
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        2: pte_word(0x12000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    p.li20(28, 160).emit(csrrw(0, "sstatus", 28))       # FS+VS again
+    emit_li(p, 10, ALIAS + 0x2000)
+    p.emit(enc_i("FLD", 1, 10, 0))
+    p.emit(enc_fp_r("FADD", 2, 1, 1, fmt="D"))
+    p.emit(enc_s("FSD", 2, 10, 8))
+    p.emit(enc_vld(3, 10, 0))
+    p.emit(enc_vst(3, 10, 16))
+    p.emit(enc_i("LD", 11, 10, 8))                      # 3.0 bits
+    p.emit(enc_i("LD", 12, 10, 16))                     # VST copy low
+    p.emit(cache_op(2, 10))                             # CACHE flush VA
+    emit_li(p, 10, ALIAS + 0x9000)
+    p.emit(cache_op(0, 10))                             # unmapped: 15
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    # Locked PMP: 8 KiB at 0x10000, W|X, no R.
+    emit_li(p, 28, (0x10000 >> 2) | 0x1FF)
+    p.emit(csrrw(0, 0x3B0, 28))
+    p.li20(28, 0x9E).emit(csrrw(0, 0x3A0, 28))
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 13, 10, 0))                      # PMP: cause 5
+    p.emit(enc_i("ADDI", 22, 22, 10))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="paging_pmp_cache_vec", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {11: 0x4008000000000000,
+                           12: 0x3FF8000000000000, 13: 0,
+                           20: 3, 21: 3, 22: 11}}))
+
+    # 47. Fetch through an alias VA (ITLB install), branch in alias
+    #     space, return to identity, non-canonical fetch fault.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_pt_setup(p, {
+        0: pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    p.li20_label(3, "alias_code")
+    emit_li(p, 4, ALIAS)
+    p.emit(enc_alu_r("ADD", 3, 3, 4))
+    p.emit(enc_i("JALR", 0, 3, 0))
+    p.label("resume")
+    p.emit(enc_i("ADDI", 22, 22, 100))
+    emit_li(p, 3, 0x0000800000000000)                   # non-canonical
+    p.emit(enc_i("JALR", 0, 3, 0))                      # fetch fault
+    p.label("resume2")
+    p.emit(enc_i("ADDI", 22, 22, 1000))
+    p.emit(EBREAK)
+    p.label("alias_code")
+    p.emit(enc_i("ADDI", 22, 22, 5))
+    p.branch("BEQ", 0, 0, "alias_skip")
+    p.emit(enc_i("ADDI", 22, 22, 50))                   # skipped
+    p.label("alias_skip")
+    p.emit(enc_i("ADDI", 22, 22, 7))
+    p.li20_label(3, "resume")
+    p.emit(enc_i("JALR", 0, 3, 0))
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(24, "stval"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.li20_label(6, "resume2").emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="paging_fetch_alias", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 2, 21: 3, 22: 1112}}))
+
+    # 48. Timer interrupt while executing alias-VA code: handler is
+    #     identity-mapped, ERET returns to the alias sepc.  (No trace
+    #     diff: interrupt timing differs model vs RTL by design.)
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_pt_setup(p, {
+        0: pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    p.emit(csrrs(2, "time")).emit(enc_i("ADDI", 2, 2, 120))
+    p.emit(csrrw(0, 0x14D, 2))                         # stimecmp
+    p.li20(2, 32).emit(csrrw(0, "sie", 2))              # ST enable
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))           # SIE
+    p.li20_label(3, "alias_loop")
+    emit_li(p, 4, ALIAS)
+    p.emit(enc_alu_r("ADD", 3, 3, 4))
+    p.emit(enc_i("JALR", 0, 3, 0))
+    p.label("resume")
+    p.emit(enc_i("ADDI", 22, 22, 1000))
+    p.emit(EBREAK)
+    p.label("alias_loop")
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BEQ", 20, 0, "alias_loop")
+    p.li20_label(3, "resume")
+    p.emit(enc_i("JALR", 0, 3, 0))
+    p.label("handler")
+    p.emit(csrrs(21, "scause"))
+    p.emit(enc_i("ADDI", 24, 24, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.li20(6, -1).emit(csrrw(0, 0x14D, 6))              # disarm
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="paging_interrupt", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 1, 21: 3, 24: 2}}))
+
+    # 49. 2 MiB superpage + DTLB eviction: 20 alias pages loaded in
+    #     turn (16-entry DTLB evicts), first page re-walked.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    for i in range(20):
+        emit_poke64(p, 0x8000 + i * 0x1000, 0x1000 + i)
+    # Superpage target clear of the alias pages' first words
+    # (0x10000 would overwrite alias page 8's value).
+    emit_poke64(p, 0x1F800, 0x2B2B)
+    emit_pt_setup(p, {
+        i: pte_word(0x8000 + i * 0x1000,
+                    PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+        for i in range(20)
+    }, l1_entries={1: pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X
+                               | PTE_A | PTE_D)})
+    emit_enable_paging(p)
+    for i in range(20):
+        emit_li(p, 10, ALIAS + i * 0x1000)
+        p.emit(enc_i("LD", 11, 10, 0))
+        p.emit(enc_alu_r("ADD", 22, 22, 11))
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 12, 10, 0))                      # evicted: re-walk
+    emit_li(p, 10, ALIAS + 0x200000 + 0x1F800)          # 2 MiB superpage
+    p.emit(enc_i("LD", 13, 10, 0))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="paging_superpage_evict", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {12: 0x1000, 13: 0x2B2B,
+                           22: sum(0x1000 + i for i in range(20)),
+                           20: 1, 21: 3}}))
+
+    # 50. Walker PMP: locked PMP denies page-table reads; the alias
+    #     load page-faults (cause 13) while identity fetch (ITLB
+    #     already installed) and the handler keep working.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    p.emit(NOP).emit(NOP)                               # ITLB identity in
+    emit_li(p, 28, (PT_ROOT >> 2) | 0x1FF)              # 8 KiB @ PT_ROOT
+    p.emit(csrrw(0, 0x3B0, 28))
+    p.li20(28, 0x9E).emit(csrrw(0, 0x3A0, 28))          # locked W|X
+    emit_li(p, 10, ALIAS)
+    p.emit(enc_i("LD", 11, 10, 0))                      # walk denied: 13
+    p.emit(enc_i("ADDI", 22, 22, 7))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="paging_walk_pmp", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {11: 0, 20: 2, 21: 3, 22: 7}}))
+
+    # 51. CACHE invalidate by VA discards a dirty alias line (RTL
+    #     only: the flat model cannot predict invalidate-of-dirty).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_poke64(p, 0x10000, 0x1111)
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS)
+    p.li20(11, 0x2222).emit(enc_s("SD", 11, 10, 0))     # dirty in D-cache
+    p.emit(cache_op(1, 10))                             # invalidate VA
+    p.li20(12, 0x10000).emit(enc_i("LD", 13, 12, 0))    # old RAM value
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="paging_cache_invalidate", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {13: 0x1111, 20: 1, 21: 3}}))
+
     return progs
 
 
@@ -1695,20 +2179,125 @@ def random_program(rng, n_instr=200):
     return words
 
 
-def golden_trace(words):
+def random_paging_program(rng, n_instr=120):
+    """Randomised paging program (Stage 5): identity code/handler,
+    alias scratch pages (RW, RO, global, A=0, X-only, invalid),
+    1 GiB superpage alias, deliberate page faults to a handler that
+    fixes the A bit and retries or skips the faulting instruction.
+    Diffed commit-trace-exact against the golden model with trap
+    dispatch on.  Handler clobbers r6/r20/r21/r24/r31 only."""
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(28, 160).emit(csrrw(0, "sstatus", 28))       # FS+VS
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        1: pte_word(0x11000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        2: pte_word(0x12000, PTE_V | PTE_R | PTE_A),    # RO
+        3: pte_word(0x13000, PTE_V | PTE_R | PTE_W | PTE_G
+                    | PTE_A | PTE_D),
+        5: pte_word(0x15000, PTE_V | PTE_R | PTE_W | PTE_D),  # A=0
+        6: pte_word(0x16000, PTE_V | PTE_X | PTE_A),    # X-only
+    }, root_extra={2: pte_word(0, PTE_V | PTE_R | PTE_W | PTE_X
+                               | PTE_A | PTE_D)})
+    emit_enable_paging(p)
+    p.li20(28, 160).emit(csrrw(0, "sstatus", 28))       # FS+VS
+    emit_li(p, 29, ALIAS)                               # scratch A
+    emit_li(p, 30, ALIAS + 0x1000)                      # scratch B
+    emit_li(p, 27, 0x80010000)                          # superpage alias
+    emit_li(p, 26, ALIAS + 0x5000)                      # A=0 page
+    emit_li(p, 23, ALIAS + 0x4000)                      # invalid page
+    emit_li(p, 22, ALIAS + 0x2000)                      # RO page
+    for r in range(1, 16):
+        p.li20(r, rng.randint(-1000, 1000))
+    alu_names = list(FUNCT_ALU)
+    loads = [("LB", 1), ("LBU", 1), ("LH", 2), ("LHU", 2),
+             ("LW", 4), ("LWU", 4), ("LD", 8)]
+    stores = [("SB", 1), ("SH", 2), ("SW", 4), ("SD", 8)]
+    bases = [29, 30, 27]
+    for _ in range(n_instr):
+        kind = rng.random()
+        rd = rng.randint(1, 15)
+        if kind < 0.30:
+            name = rng.choice(alu_names)
+            rs2 = 0 if name in UNARY_ALU else rng.randint(1, 15)
+            p.emit(enc_alu_r(name, rd, rng.randint(1, 15), rs2))
+        elif kind < 0.45:
+            p.emit(enc_i(rng.choice(
+                ["ADDI", "ANDI", "ORI", "XORI", "SLTI", "SLTIU"]),
+                rd, rng.randint(1, 15), rng.randint(-100, 100)))
+        elif kind < 0.62:
+            op, size = rng.choice(loads)
+            off = rng.randrange(0, 512 // size) * size
+            p.emit(enc_i(op, rd, rng.choice(bases + [26]), off))
+        elif kind < 0.77:
+            op, size = rng.choice(stores)
+            off = rng.randrange(0, 512 // size) * size
+            p.emit(enc_s(op, rng.randint(1, 15),
+                         rng.choice(bases + [26]), off))
+        elif kind < 0.82:
+            # Deliberate faults: invalid load, RO store.
+            if rng.random() < 0.5:
+                p.emit(enc_i("LD", rd, 23, 0))
+            else:
+                p.emit(enc_s("SD", rd, 22, 0))
+        elif kind < 0.87:
+            p.emit(enc_b(rng.choice(["BEQ", "BNE", "BLT", "BGE"]),
+                         rng.randint(1, 15), rng.randint(1, 15),
+                         rng.choice([8, 12, 16])))
+        elif kind < 0.91:
+            off = rng.randrange(0, 512 // 16) * 16
+            if rng.random() < 0.5:
+                p.emit(enc_vld(rng.randint(0, 7), rng.choice(bases), off))
+            else:
+                p.emit(enc_vst(rng.randint(0, 7), rng.choice(bases), off))
+        elif kind < 0.95:
+            off = rng.randrange(0, 512 // 8) * 8
+            if rng.random() < 0.5:
+                p.emit(enc_i("FLD", rng.randint(0, 7),
+                             rng.choice(bases), off))
+            else:
+                p.emit(enc_s("FSD", rng.randint(0, 7),
+                             rng.choice(bases), off))
+        elif kind < 0.98:
+            p.emit(cache_op(rng.choice([0, 2]), rng.choice(bases)))
+        else:
+            p.emit(SFENCE_VMA)
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(csrrs(24, "stval"))
+    p.emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    emit_li(p, 31, ALIAS + 0x5000)
+    p.branch("BNE", 24, 31, "skip")
+    emit_li(p, 31, PT_L0 + 5 * 8)
+    p.emit(enc_i("LD", 6, 31, 0)).emit(enc_i("ORI", 6, 6, PTE_A))
+    p.emit(enc_s("SD", 6, 31, 0)).emit(ERET)            # A fix + retry
+    p.label("skip")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    return p.build()
+
+
+def golden_trace(words, dispatch=False):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
-    in the same convention the RTL trace file uses."""
-    cpu = F64(mem_size=262144)
+    in the same convention the RTL trace file uses.  With dispatch,
+    traps vector to the handler (paging programs); a dispatched
+    trap is not a commit, so it adds no trace entry."""
+    cpu = F64(mem_size=262144, dispatch_traps=dispatch)
     cpu.load_program(words)
     trace = []
     for _ in range(1000000):
         pc = cpu.pc
         before = len(cpu.trace)
+        traps_before = cpu.trap_count
         try:
             cpu.step()
         except Trap:
             break
+        if cpu.trap_count != traps_before:
+            continue                    # trap entry: no commit
         if len(cpu.trace) > before:
             trace.append(cpu.trace[-1])
         else:
@@ -1730,7 +2319,7 @@ def trace_errors(rtl_trace, gold_trace):
     return errors
 
 
-def run_self_test(n_random=24, n_instr=200):
+def run_self_test(n_random=24, n_instr=200, n_paging=8):
     ghdl = Ghdl()
     failures = 0
 
@@ -1747,8 +2336,9 @@ def run_self_test(n_random=24, n_instr=200):
         result = ghdl.run(prog["words"], prog["input"],
                           generics=prog.get("generics"))
         errors = check_expected(result, prog["expected"])
-        if prog.get("trace_golden"):
-            _, gold = golden_trace(prog["words"])
+        if prog.get("trace_golden") or prog.get("trace_dispatch"):
+            _, gold = golden_trace(
+                prog["words"], dispatch=bool(prog.get("trace_dispatch")))
             errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
@@ -1782,6 +2372,30 @@ def run_self_test(n_random=24, n_instr=200):
         if errors:
             failures += 1
             print(f"FAIL random seed={seed}: " + "; ".join(errors[:8]))
+    # Randomised paging programs (Stage 5), commit-trace-exact with
+    # trap dispatch: alias/superpage accesses, deliberate faults,
+    # A-bit fix-and-retry, SFENCE, CACHE by VA, FP/vector alias ops.
+    paging_commits = 0
+    for seed in range(1, n_paging + 1):
+        rng = random.Random(0xF64_5000 + seed)
+        words = random_paging_program(rng)
+        cpu, gold = golden_trace(words, dispatch=True)
+        result = ghdl.run(words, b"", max_cycles=50000)
+        errors = trace_errors(result["trace"], gold)
+        paging_commits += len(gold)
+        if result["halted"] != 1:
+            errors.append(f"rtl halted={result['halted']} "
+                          f"pc={result['pc']:#x} cause={result['cause']:#x}")
+        for r in range(32):
+            if result["regs"][r] != cpu.regs[r]:
+                errors.append(f"r{r}: rtl {result['regs'][r]:#018x} "
+                              f"golden {cpu.regs[r]:#018x}")
+        if errors:
+            failures += 1
+            print(f"FAIL paging-random seed={seed}: "
+                  + "; ".join(errors[:8]))
+    print(f"paging randomised: {n_paging} programs, commit trace "
+          f"compared on {paging_commits} commits")
     print(f"randomised: {n_random} programs x {n_instr} instructions "
           f"({total_instr} generated instructions), "
           f"commit trace compared on {total_trace} commits, "
@@ -1790,7 +2404,8 @@ def run_self_test(n_random=24, n_instr=200):
     if failures:
         print(f"SELF-TEST FAIL ({failures} failing programs)")
         return 1
-    print(f"SELF-TEST PASS ({len(directed)} directed + {n_random} randomised)")
+    print(f"SELF-TEST PASS ({len(directed)} directed + {n_random} "
+          f"randomised + {n_paging} paging-randomised)")
     return 0
 
 
@@ -1799,6 +2414,8 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--random", type=int, default=24,
                     help="randomised programs in self-test (default 24)")
+    ap.add_argument("--paging-random", type=int, default=8,
+                    help="randomised paging programs (default 8)")
     ap.add_argument("--hex", help="program .hex file (8 hex digits/line)")
     ap.add_argument("--input-hex", default="",
                     help="UART RX input as hex string, e.g. 5a0a")
@@ -1811,7 +2428,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.self_test:
-        return run_self_test(n_random=args.random)
+        return run_self_test(n_random=args.random,
+                             n_paging=args.paging_random)
     if not args.hex:
         ap.error("give --hex or --self-test")
 

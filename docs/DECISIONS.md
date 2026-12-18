@@ -449,3 +449,33 @@ until a compiler backend freezes them.
   marking happen only at commit. Commit trace encodes a `v`
   write as rd = 32+vd with the full 128-bit value and a mask
   write as rd = 64+kd.
+
+## 16. Stage 5 paging/TLB (18 Dec 2026) — semantics corners
+
+- **Format.** Sv39-style: `ptbr` = {mode[63], ASID[59:44],
+  root PPN[43:0]}, bits [62:60] read zero; 39-bit canonical VA
+  (bits [63:39] replicate bit 38, else page fault), 40-bit PA.
+  3-level tables, 4 KiB / 2 MiB / 1 GiB leaves; superpage low
+  PPN bits must be zero. 64-bit PTE: RSW[63:54] ignored,
+  PPN[53:10], reserved-zero[9:8], D A G U X W R V.
+- **TLBs.** Split 16-entry I/D, fully associative, round-robin
+  replacement, ASID-tagged with G entries matching any ASID.
+  `SFENCE.VMA` (no operands) flushes all. `ptbr` writes do
+  **not** flush — an OS reusing an ASID must SFENCE. No TLB
+  install on a faulting translation, so fixing a PTE after a
+  permission or A/D fault retries cleanly without SFENCE;
+  changing an already-cached PTE needs SFENCE.
+- **Permissions.** Fetch needs X (R under MXR), U pages never
+  fetchable in S; loads R (or X under MXR), stores W; S access
+  to U pages needs SUM (loads/stores only, never fetch).
+  A required on any access, D on stores — A/D are fault-to-OS,
+  never hardware-updated. Reserved encodings (W without R,
+  pointer at L0, misaligned superpage) page-fault.
+- **Interaction.** PMP is checked on the physical address
+  after translation, including page-table walks (a PMP-denied
+  walk page-faults the original access). Caches are physically
+  tagged; `CACHE` ops take a VA and translate. Paging on
+  translates both S and U; paging off is identity + PMP.
+- **Verification.** Golden model + RTL: 10 directed paging
+  programs and 8 randomised paging programs (4,604 commits)
+  commit-trace-exact against the model, 18 Dec 2026.

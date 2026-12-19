@@ -46,6 +46,7 @@ struct Args {
     serial_stdio: bool,
     quiet: bool,
     dispatch: bool,
+    watch: Option<(u64, u64)>,
 }
 
 fn usage() -> ! {
@@ -78,6 +79,7 @@ fn main() {
         serial_stdio: false,
         quiet: false,
         dispatch: true,
+        watch: None,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -101,6 +103,11 @@ fn main() {
             "--uart-in-file" => a.uart_in = std::fs::read(val()).expect("uart-in-file"),
             "--serial-stdio" => a.serial_stdio = true,
             "--no-dispatch" => a.dispatch = false,
+            "--watch" => {
+                let v = val();
+                let (x, y) = v.split_once(':').expect("--watch ADDR:LEN");
+                a.watch = Some((parse_num(x), parse_num(y)));
+            }
             "--quiet" => a.quiet = true,
             "-h" | "--help" => usage(),
             _ => {
@@ -144,6 +151,7 @@ fn main() {
         }
     }
     cpu.trace_on = a.trace.is_some();
+    cpu.watch = a.watch;
 
     // Optional interactive serial: stdin bytes feed UART RX.
     let (tx, rx) = mpsc::channel::<u8>();
@@ -215,6 +223,33 @@ fn main() {
         cpu.trap_count,
         cpu.uart_out.len()
     );
+    eprintln!(
+        "[f64-emu] diag traps exc={:?} irq(ss/st/se)={}/{}/{} plic_claims[1..=8]={:?} disp ctrl={} fb={:#x} {}x{} stride={} fmt={} frames={} hash={:#x} enable_writes={} disable_writes={} last_exc cause={} epc={:#x} tval={:#x} mtimecmp={} mtime={}",
+        &cpu.trap_by_cause[..16],
+        cpu.trap_by_cause[17], cpu.trap_by_cause[21], cpu.trap_by_cause[25],
+        &cpu.plic_claims[1..=8],
+        cpu.disp_ctrl, cpu.disp_fb_base, cpu.disp_width, cpu.disp_height,
+        cpu.disp_stride, cpu.disp_format, cpu.disp_frame_count,
+        cpu.disp_frame_hash, cpu.disp_enable_writes,
+        cpu.disp_disable_writes, cpu.last_exception.0,
+        cpu.last_exception.1, cpu.last_exception.2,
+        cpu.soc_mtimecmp[0], cpu.mtime
+    );
+    for e in &cpu.first_exceptions {
+        eprintln!("[f64-emu] first_exc {e}");
+    }
+    if cpu.watch.is_some() {
+        eprintln!("[f64-emu] watch hits={}", cpu.watch_hit_count);
+        for h in &cpu.watch_hits {
+            eprintln!("[f64-emu] watch {h}");
+        }
+    }
+    {
+        let stvec = cpu.csrs[3] & !3;
+        if (stvec as usize) + 16 <= cpu.mem.len() {
+            eprintln!("[f64-emu] stvec={stvec:#x} bytes={:02x?}", &cpu.mem[stvec as usize..stvec as usize + 16]);
+        }
+    }
     if let Some(t) = trap {
         eprintln!(
             "[f64-emu] trap cause={} epc={:#x} tval={:#x}",
@@ -234,7 +269,11 @@ fn main() {
     }
     if let Some(path) = &a.fb_png {
         match write_fb_png(&cpu, path) {
-            Ok((w, h)) => eprintln!("[f64-emu] framebuffer {w}x{h} -> {path}"),
+            Ok((w, h)) => {
+                let raw = cpu.disp_frame_bytes();
+                let nz = raw.iter().filter(|&&b| b != 0).count();
+                eprintln!("[f64-emu] framebuffer {w}x{h} nonzero_bytes={nz}/{} -> {path}", raw.len())
+            }
             Err(e) => eprintln!("[f64-emu] framebuffer dump failed: {e}"),
         }
     }

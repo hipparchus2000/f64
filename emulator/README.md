@@ -73,10 +73,16 @@ state identical to the Python model. LenaOS check: UART output at
 instret 2,670,000 is byte-identical to the golden model, ~680×
 faster (0.036 → 24 MIPS on that workload). A longer run reaches
 the LenaOS desktop/login/shell prompt by ~419M retired instructions;
-the framebuffer PNG is still black there (LenaOS f64 does not yet
-enable the display controller), and an interrupt storm after
-~464M retired instructions is a guest-side finding recorded in
-DECISIONS #30.
+the framebuffer PNG was still black there and an apparent
+interrupt storm set in after ~464M retired instructions. Both
+root-caused and fixed the same day (DECISIONS #32): BSP init
+disabled the display _start had enabled, and core spin_loop
+emitted RISC-V `pause` bytes, illegal on f64, nesting fatal
+traps until the stacks overwrote the shim. Login now draws and
+runs stable past 1.25B instructions (timer traps only, PLIC
+claims zero). Diagnostics: stderr diag line (traps by cause,
+PLIC claims by source, display state) and `--watch ADDR:LEN`
+write watchpoint.
 
 ## Limits
 

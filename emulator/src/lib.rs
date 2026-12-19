@@ -1073,6 +1073,19 @@ pub struct Cpu {
     /// golden model's `pending_interrupts` set.
     pub pending_interrupts: [bool; 16],
     pub trap_count: u64,
+    /// Diagnostics (not architectural): traps by cause code
+    /// (exceptions 0..16, interrupts 16+code), PLIC claims by
+    /// source, display CTRL enable/disable writes, last exception.
+    pub trap_by_cause: [u64; 32],
+    pub plic_claims: [u64; 32],
+    pub disp_enable_writes: u64,
+    pub disp_disable_writes: u64,
+    pub last_exception: (u64, u64, u64),
+    /// Write watchpoint (addr, len): diagnostic only.
+    pub watch: Option<(u64, u64)>,
+    pub watch_hits: Vec<String>,
+    pub watch_hit_count: u64,
+    pub first_exceptions: Vec<String>,
     pub mtime: u64,
     pub msip: [u64; 4],
     pub soc_mtimecmp: [u64; 4],
@@ -1117,6 +1130,8 @@ pub struct Cpu {
     disp_latched: Option<DispLatched>,
     disp_tick_in_frame: u64,
     disp_scan_idx: u64,
+    disp_scan_row: u64,
+    disp_scan_col: u64,
     disp_hash_work: u32,
     eth_ctrl: u64,
     eth_irq_enable: u64,
@@ -1233,6 +1248,15 @@ impl Cpu {
             uart_in: cfg.uart_in.into_iter().collect(),
             pending_interrupts: [false; 16],
             trap_count: 0,
+            trap_by_cause: [0; 32],
+            plic_claims: [0; 32],
+            disp_enable_writes: 0,
+            disp_disable_writes: 0,
+            last_exception: (u64::MAX, 0, 0),
+            watch: None,
+            watch_hits: Vec::new(),
+            watch_hit_count: 0,
+            first_exceptions: Vec::new(),
             mtime: 0,
             msip: [0; 4],
             soc_mtimecmp: [MASK64; 4],
@@ -1277,6 +1301,8 @@ impl Cpu {
             disp_latched: None,
             disp_tick_in_frame: 0,
             disp_scan_idx: 0,
+            disp_scan_row: 0,
+            disp_scan_col: 0,
             disp_hash_work: FNV1A32_OFFSET,
             eth_ctrl: 1,
             eth_irq_enable: 0,
@@ -1437,6 +1463,8 @@ impl Cpu {
         self.disp_active = true;
         self.disp_tick_in_frame = 0;
         self.disp_scan_idx = 0;
+        self.disp_scan_row = 0;
+        self.disp_scan_col = 0;
         self.disp_hash_work = FNV1A32_OFFSET;
     }
     fn disp_tick(&mut self, mut n: u64) {
@@ -1445,17 +1473,25 @@ impl Cpu {
             let step = n.min(lat.period - self.disp_tick_in_frame);
             if self.disp_scan_idx < lat.visible {
                 let chunk = step.min(lat.visible - self.disp_scan_idx);
-                // Hash visible bytes row-wise (stride padding skipped).
-                let mut idx = self.disp_scan_idx;
-                let end = idx + chunk;
+                // Hash visible bytes row-wise (stride padding
+                // skipped). Row/col tracked incrementally: this
+                // runs once per retired instruction, so a div/mod
+                // per byte (the old form) halved emulator MIPS
+                // whenever scanout was on (19 Dec 2026).
+                let mut left = chunk;
                 let mut h = self.disp_hash_work;
-                while idx < end {
-                    let r = idx / lat.row;
-                    let c = idx % lat.row;
-                    let take = (lat.row - c).min(end - idx);
-                    let addr = (lat.fb + r * lat.stride + c) as usize;
+                while left > 0 {
+                    let take = (lat.row - self.disp_scan_col).min(left);
+                    let addr = (lat.fb
+                        + self.disp_scan_row * lat.stride
+                        + self.disp_scan_col) as usize;
                     h = fnv1a32(&self.mem[addr..addr + take as usize], h);
-                    idx += take;
+                    left -= take;
+                    self.disp_scan_col += take;
+                    if self.disp_scan_col >= lat.row {
+                        self.disp_scan_col = 0;
+                        self.disp_scan_row += 1;
+                    }
                 }
                 self.disp_hash_work = h;
                 self.disp_scan_idx += chunk;
@@ -1743,6 +1779,7 @@ impl Cpu {
         let src = self.plic_claim_candidate(ctx);
         if src != 0 {
             self.plic_claimed_by[src] = Some(ctx);
+            self.plic_claims[src] += 1;
         }
         src as u64
     }
@@ -2142,6 +2179,11 @@ impl Cpu {
             0x1000_8000 => {
                 let old = self.disp_ctrl;
                 self.disp_ctrl = merge(old) & 0x3;
+                if self.disp_ctrl & 1 != 0 {
+                    self.disp_enable_writes += 1;
+                } else {
+                    self.disp_disable_writes += 1;
+                }
                 if self.disp_ctrl & 1 != 0 && old & 1 == 0 {
                     self.disp_latch();
                 } else if self.disp_ctrl & 1 == 0 {
@@ -2519,7 +2561,21 @@ impl Cpu {
             }
         }
     }
+    fn watch_check(&mut self, addr: u64, size: u64, value: u64, epc: u64) {
+        if let Some((wa, wl)) = self.watch {
+            if addr < wa + wl && wa < addr + size {
+                self.watch_hit_count += 1;
+                if self.watch_hits.len() < 20 {
+                    self.watch_hits.push(format!(
+                        "instret={} pc={epc:#x} addr={addr:#x} size={size} value={value:#x} sp={:#x} ra={:#x}",
+                        self.instret, self.regs[2], self.regs[1]
+                    ));
+                }
+            }
+        }
+    }
     pub fn write_mem(&mut self, addr: u64, size: u64, value: u64, epc: u64) -> TRes<()> {
+        self.watch_check(addr, size, value, epc);
         if self.ram_fast(addr, size) {
             let bytes = value.to_le_bytes();
             self.mem[addr as usize..(addr + size) as usize]
@@ -2704,6 +2760,21 @@ impl Cpu {
     fn dispatch(&mut self, cause: u64, epc: u64, tval: u64, vector_index: u64) {
         self.reservation = None;
         self.trap_count += 1;
+        let code = (cause & 0xFF) as usize;
+        let idx = if cause >> 63 != 0 { 16 + code } else { code };
+        if idx < 32 {
+            self.trap_by_cause[idx] += 1;
+        }
+        if cause >> 63 == 0 {
+            self.last_exception = (cause, epc, tval);
+            if self.first_exceptions.len() < 8 {
+                self.first_exceptions.push(format!(
+                    "instret={} cause={cause} epc={epc:#x} tval={tval:#x} sp={:#x} ra={:#x} sscratch={:#x}",
+                    self.instret, self.regs[2], self.regs[1],
+                    self.csrs[CSR_SSCRATCH]
+                ));
+            }
+        }
         let stvec = self.csrs[CSR_STVEC];
         self.csrs[CSR_SEPC] = epc;
         self.csrs[CSR_SCAUSE] = cause;

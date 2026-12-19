@@ -1486,3 +1486,55 @@ did for lenaOS.. maybe that's best"* — then *"ok go with that."*
 
 *Flagged for Jeff: target naming for release bundles, and whether
 the baseline tags a release once the display/interrupt fixes land.*
+
+## #32 Black framebuffer + "interrupt storm" root-caused and fixed (19 Dec 2026)
+
+Correction to #30's two guest-side findings — both proved with
+emulator diagnostics (trap counts by cause, PLIC claims by
+source, display CTRL write counts, first-exception record,
+`--watch` write watchpoint; all now in `f64-emu` stderr diag):
+
+- **Not the mouse.** Jeff's guess checked specifically: PLIC
+  claims by source 1..=8 were all zero, external-interrupt traps
+  zero, vsync IRQ never enabled (CTRL bit1 off, source 6 never
+  claimed), PS/2 mouse source 5 never unmasked (LenaOS input
+  init returns early on the riscv64-shaped target, BSP init
+  clears PS/2 irq_enable, FIFO empty). Timer traps were sane
+  throughout (~1 per 10,000 instructions, 1 ms tick).
+- **Storm was illegal instructions, not interrupts.** First
+  exception at instret 366,814,627: cause 2 at the core `pause`
+  inline-asm wrapper — `core::hint::spin_loop` on the
+  riscv64-shaped target is RISC-V machine code
+  (`.option +zihintpause; pause`), illegal on f64. First
+  execution was LenaOS's 10M spin_loop login delay. The BSP
+  fatal-exception handler then spun on the same illegal hint,
+  nesting traps ~433 instructions apart, descending both stacks
+  until trap-entry register saves overwrote the shim itself
+  (stvec zeroed at instret 464,353,755), after which every step
+  re-trapped at stvec: 479M cause-2 traps, instret frozen.
+  Fixes, each in its own layer: cg_clif (CG_CLIF_F64) treats
+  hint-only asm (`pause`/`nop`, incl. the .option form) as a
+  no-op instead of emitting RISC-V bytes; BSP fatal exceptions
+  park in WFI, never spin_loop; LenaOS f64 login delay sleeps
+  on the mtime timer instead of 10M spins (~600M instructions
+  under cg_clif expansion).
+- **Black framebuffer:** configure landed (fb 0xD000000,
+  1280x720, stride 5120, XRGB8888) and _start enabled scanout,
+  but `f64_bsp::init()` quiesces every device including
+  `display::disable()`, and LenaOS `interrupts::init` called it
+  afterwards — CTRL=0, frame count 0. Arch init now
+  re-configures and re-enables scanout after BSP init. The PNG
+  was also black because login had never drawn (stuck in the
+  delay/illegal trap above). Login background on f64 is flat
+  colour for now: procedural wallpaper f32 maths costs >1B
+  instructions under cg_clif expansion before the card appears
+  (flagged for Jeff; revisit with aligned codegen/blitter).
+- **Gate:** LenaOS login drawn and stable to instret
+  1,258,165,932 (well past 464M): 0 exceptions, timer traps
+  125,268, PLIC claims all zero, CTRL=1, 339 frames scanned,
+  framebuffer all-nonzero, PNG
+  `f64-emulator/lenaos-login-fixed.png` shows the login card.
+  Emulator trace-diff vs golden: 294 cases / 285,619 commits
+  identical. LenaOS x86_64 cargo check clean. Display tick
+  hashing no longer div/mods per byte (halved MIPS with scanout
+  on). Pause before inference accelerator stands; no JIT.

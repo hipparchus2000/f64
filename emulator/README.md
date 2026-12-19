@@ -71,7 +71,12 @@ mixing integer/FP/SIMD/atomics/CSR/SoC MMIO, and a boot-ROM SD boot
 must produce a commit trace, UART output and final architectural
 state identical to the Python model. LenaOS check: UART output at
 instret 2,670,000 is byte-identical to the golden model, ~680×
-faster (0.036 → 24 MIPS on that workload).
+faster (0.036 → 24 MIPS on that workload). A longer run reaches
+the LenaOS desktop/login/shell prompt by ~419M retired instructions;
+the framebuffer PNG is still black there (LenaOS f64 does not yet
+enable the display controller), and an interrupt storm after
+~464M retired instructions is a guest-side finding recorded in
+DECISIONS #30.
 
 ## Limits
 

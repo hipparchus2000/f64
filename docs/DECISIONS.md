@@ -1430,6 +1430,18 @@ accelerator** (not started).
   (Python, 74.8 s) → 24.3 MIPS (Rust, 0.11 s) on that workload,
   ~680×; ~25–27 MIPS sustained over 200M instructions into browser
   initialisation, well past the Python model's practical reach.
+  Longer run: LenaOS reaches desktop/login/shell prompt by instret
+  ~419M (7,880 UART bytes, 22 MIPS), and the SD boot-ROM path boots
+  the full 61 MiB image to the same point (~570M instructions of
+  ROM copy+FNV first). Two guest-side findings, not emulator bugs
+  (trace-diff covers the semantics): the framebuffer is still all
+  black at the login prompt — LenaOS f64 never enables the display
+  controller (CTRL=0, frame count 0) and boot drawing is skipped —
+  and after ~464M retired instructions an interrupt storm sets in
+  (374M trap dispatches by 839M steps, handler not clearing the
+  source), so the desktop idles in the trap handler. CLI
+  `--max-steps` therefore budgets steps including dispatches, as
+  golden `run(max_steps)` does, so a storm still terminates.
 - **Limits, flagged.** Interpreter only, no JIT (~25 MIPS; block
   translation if desktop interaction needs it); single hart; crypto
   traps illegal as specified; Ethernet/audio/PS2 peer injection via

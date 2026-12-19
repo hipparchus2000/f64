@@ -171,13 +171,18 @@ fn main() {
     let mut result = "step-limit";
     let mut trap = None;
     let stdout = std::io::stdout();
-    while cpu.instret < a.max_steps {
+    // Budget counts steps (incl. interrupt/trap dispatches, which do
+    // not retire), mirroring golden run(max_steps): an interrupt
+    // storm must still terminate at the cap.
+    let mut remaining = a.max_steps;
+    while remaining > 0 {
         if a.serial_stdio {
             while let Ok(b) = rx.try_recv() {
                 cpu.uart_in.push_back(b);
             }
         }
-        let chunk = (a.max_steps - cpu.instret).min(1_000_000);
+        let chunk = remaining.min(1_000_000);
+        remaining -= chunk;
         match cpu.run(chunk) {
             Ok(r) => result = r,
             Err(t) => {
@@ -194,9 +199,6 @@ fn main() {
             seen = cpu.uart_out.len();
         }
         if result != "step-limit" {
-            break;
-        }
-        if a.serial_stdio && cpu.instret >= a.max_steps {
             break;
         }
     }

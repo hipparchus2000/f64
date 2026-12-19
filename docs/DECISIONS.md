@@ -1449,3 +1449,40 @@ accelerator** (not started).
   chunk. *Flagged for Jeff: crate location, reference rule, and
   whether ~25 MIPS is enough for the LenaOS release variant or a
   JIT slice comes before/after the inference accelerator.*
+
+## #31 Release targets by folder, one branch (Jeff, 19 Dec 2026)
+
+Jeff, 19 Dec 2026: target a 64-bit OOO CPU/system release bundle;
+a separate release bundle including LLM acceleration; another
+target, the 4-CPU blob. Asked branch vs other separation, Jeff
+chose: *"or can we just separate by folder in one branch, like we
+did for lenaOS.. maybe that's best"* — then *"ok go with that."*
+
+- **One branch, folder separation** (LenaOS arch-arm pattern).
+  Shared golden model, assembler, BSP, emulator and ISA docs stay
+  common; targets diverge only where they must. Fixes land once,
+  no cherry-pick drift. Branch only if a target ever needs
+  incompatible ISA changes.
+- **Target 1 — single-core OOO system** (current `rtl/`): CPU,
+  Stage 6 SoC, BSP, Rust emulator, LenaOS port. The shippable
+  baseline release bundle, always releasable from main.
+- **Target 2 — inference** (`rtl/inference/` when built): LLM
+  accelerator added to the single-core system, its own release
+  bundle, does not destabilise the baseline. Blitter after
+  inference per #18.
+- **Target 3 — quad** (`rtl/quad/` when built): four cores,
+  coherence/SMP, with **ONE shared inference accelerator**, not
+  4x. Inference is bandwidth-bound on weights; four accelerators
+  would starve on the same memory bus. One accelerator with a
+  work queue any core can submit to, like a GPU beside CPUs.
+  Quad-without-inference remains possible as the same folder with
+  the accelerator omitted, if a bundle wants it.
+- **No implementation yet.** Inference and quad folders are
+  created when Jeff says go; the pause before the inference
+  accelerator stands. Folder layout above is the plan, adapted
+  to the existing structure (`rtl/f64_core.vhd`, `rtl/f64_soc.vhd`
+  stay the single-core target; shared blocks factored out only
+  when a second target actually needs them).
+
+*Flagged for Jeff: target naming for release bundles, and whether
+the baseline tags a release once the display/interrupt fixes land.*

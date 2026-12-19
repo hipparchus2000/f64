@@ -88,7 +88,19 @@ emulator — a QEMU-like machine definition with the DECISIONS-map
 devices and a framebuffer window once HDMI lands — so LenaOS-on-f64
 boots in a window on a PC before FPGA hardware exists. Sequence:
 BSP → Stage 6 remainder → LenaOS compiling → **Rust emulator** →
-pause before the inference accelerator (unchanged). Packaging is a
+pause before the inference accelerator (unchanged).
+
+**Release targets (Jeff, 19 Dec 2026, DECISIONS #31).** Three
+release bundles, separated **by folder in one branch** like the
+LenaOS arch arms — shared golden model/assembler/BSP/emulator,
+targets diverging only where they must, fixes landing once:
+(1) single-core OOO system, current `rtl/`, the always-releasable
+baseline; (2) inference target, `rtl/inference/` when built, LLM
+accelerator bundle; (3) quad target, `rtl/quad/` when built, four
+cores with **one shared inference accelerator** behind a work
+queue any core submits to — not 4x, since inference is
+weight-bandwidth-bound. No inference/quad implementation until
+Jeff says go; pause stands. Packaging is a
 LenaOS release variant shipping its own emulator; project home is
 Jeff's to settle when built ("i don't mind which project it is
 in") — suggested split: emulator core in this repo, packaging in

@@ -237,17 +237,24 @@ Compiled code may assume, on entry to the first compiled function:
   ISA makes unnecessary, and must insert them where Rust semantics
   require (overflow checks in debug builds trap via EBREAK path).
 
-## 8. Atomics — interim rule
+## 8. Atomics — implemented 19 Dec 2026
 
-LR/SC/AMO are specified (ISA §5, opcodes 0x48–0x4A) but **trap
-illegal today**; they are not implemented in model or RTL. Rust
-`core`/`alloc` need atomics. Interim lowering **implemented in
-slice 3** (backend ISLE, flagged INTERIM): atomic load/store are
-fence + plain load/store; RMW and CAS are plain
-load/compute/store mask-select sequences. Correct only
-single-core with no preemption inside the sequence. **LR/SC/AMO
-must be implemented in golden model + RTL before `alloc` is
-claimed.** No LenaOS compile claim rests on the interim lowering.
+LR/SC/AMO (ISA §12, opcodes 0x48–0x4A) are implemented in the
+golden model, assembler and OOO RTL (DECISIONS #21: size code
+log2 bytes W=2/D=3, AMO ops ADD0 SWAP1 XOR2 AND3 OR4 MIN5
+MAX6 MINU7 MAXU8, `.W` sign-extends old value, SC rd 0=success
+1=fail, physical 32-byte reservation line, no spurious SC
+failure, misaligned/MMIO atomics trap deterministically,
+RAM-only). Backend lowering is real: i32/i64 RMW → single AMO
+(sub via neg+amoadd), nand and i8/i16 RMW → LR.W/SC.W loop on
+the aligned word, CAS → LR/SC loop, atomic load/store remain
+fence + plain (final, not interim: single-copy atomic under
+TSO). CLIF atomics are seq-cst, so AMO/LR/SC emit aq+rl;
+weaker Rust orderings compile to seq-cst. Atomic gate PASS on
+golden model 19 Dec 2026: amoadd counter ×1000, CAS i32 ×100,
+sub-word RMW/CAS neighbours untouched, UART "Atomic gate ok",
+instret 9912; gates 1–3 re-pass. Backend is alloc-ready; the
+`alloc` build-std gate itself is the next step.
 
 ## 9. Slice gates
 
@@ -287,7 +294,7 @@ claimed.** No LenaOS compile claim rests on the interim lowering.
   `f64-unknown-linux-gnu` (ELF format; OS name is a lexicon
   spelling, no Linux ABI is used).
 - `core` + `compiler_builtins` 0.1.160 build via `-Z build-std`
-  through the f64 backend (interim atomics above; byte-safe
+  through the f64 backend (atomics §8; byte-safe
   mem* from compiler_builtins). Hello gate: flat-linked by
   `hello/flat_link.py` (GC from `_start`, boot stub sp/FS/call/
   ebreak), golden model UART "Hello from Rust on f64!\n",
@@ -305,8 +312,7 @@ claimed.** No LenaOS compile claim rests on the interim lowering.
 2. Proper `f64-unknown-none` triple vs riscv64 masquerade
    (recommendation: proper; this doc assumes it).
 3. Flat-binary-first vs ELF-first (recommendation: flat first).
-4. Atomics in model+RTL before `alloc` (recommendation: yes;
-   interim lowering only for hello).
+4. ~~Atomics in model+RTL before `alloc`~~ — done 19 Dec 2026 (§8).
 5. Fork pin/rebase appetite: Wasmtime release pin vs tracking main
    (slice 1 pins a release; rebase cadence is Jeff's call).
 6. ~~Vector upper-half callee-save~~ — decided 19 Dec 2026:

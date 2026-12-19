@@ -1,16 +1,17 @@
 # f00/64 ("f64") — Instruction Set Architecture, draft v0.1
 
-*18 December 2026. Implemented subset: integer core, three-source
-ALU, S/U modes with trap/interrupt dispatch, PMP, UART MMIO, the CSR
-file below, (Stage 4a) scalar IEEE 754 binary32/binary64 FP
-(§7), and (Stage 4b) 128-bit SIMD with int8 dot product (§8), in
-the golden model (`golden/f64_model.py`), assembler
-(`golden/f64_asm.py`) and the out-of-order RTL (`rtl/`), all
-diffed against each other. Atomics/crypto and paging remain
-specified-but-not-implemented (later stages) and trap illegal.
+*18 December 2026, updated 19 December. Implemented subset:
+integer core, three-source ALU, S/U modes with trap/interrupt
+dispatch, PMP, UART/SoC MMIO, the CSR file below, (Stage 4a)
+scalar IEEE 754 binary32/binary64 FP (§7), (Stage 4b) 128-bit
+SIMD with int8 dot product (§8), (Stage 5) paging/TLB (§10),
+and LR/SC/AMO atomics (§12, DECISIONS #21), in the golden model
+(`golden/f64_model.py`), assembler (`golden/f64_asm.py`) and the
+out-of-order RTL (`rtl/`), all diffed against each other. Only
+crypto remains specified-but-not-implemented and traps illegal.
 Open questions are resolved or deferred in `docs/DECISIONS.md`
 (smallest sensible reversible options, flagged for Jeff; scalar-FP
-corners are #14, SIMD corners #15). Where this document and
+corners are #14, SIMD corners #15, atomics corners #21). Where this document and
 the model disagree, that is a bug in one of them — the model is
 the executable spec for the implemented subset.*
 
@@ -214,7 +215,7 @@ V:  op[31:25] vd[24:20]  vs1[19:15] vs2[14:10] funct[9:3] mask[2:0]
 | 0x40 | SYSTEM (ECALL/EBREAK/WFI/ERET/fences) | I | **implemented*** |
 | 0x41–0x46 | CSRRW/CSRRS/CSRRC + immediate forms | I | **implemented** |
 | 0x47 | CACHE (clean/invalidate by address) | I | implemented as NOP |
-| 0x48 / 0x49 / 0x4A | LR / SC / AMO | R | specified, Stage 4+ (traps illegal) |
+| 0x48 / 0x49 / 0x4A | LR / SC / AMO | R | **implemented** (DECISIONS #21) |
 | 0x50 | XCRYPTO (optional extension) | R | specified, Stage 4+ (traps illegal) |
 | all else | reserved | — | illegal |
 
@@ -619,7 +620,7 @@ numbering echoes RISC-V supervisor space deliberately.
 | `pmpaddr0–7` | 0x3B0–0x3B7 | PMP region addresses |
 | `cycle` / `time` / `instret` | 0xC00–0xC02 | counters, read-only, U-readable |
 | `hartid` | 0xF14 | core id (0 until SMP) |
-| `sarch` | 0xF15 | feature discovery, read-only: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto, bits[15:8] VLEN bytes (Stage 4b value 0x1003) |
+| `sarch` | 0xF15 | feature discovery, read-only: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto, bit4 paging, bits[15:8] VLEN bytes (value 0x1017) |
 
 System instructions (opcode 0x40, funct in imm15): `ECALL` (0),
 `EBREAK` (1), `WFI` (2), `ERET` (3), `FENCE` (4), `FENCE.I` (5),
@@ -631,27 +632,39 @@ access fault (cause 7), `stval` = address. Other selectors are
 NOPs.
 
 The golden model implements this CSR file (including
-`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0x1003),
+`stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0x1017),
 read-only/unknown-CSR traps, U-mode CSR rules (`s*`/privileged CSRs
 trap illegal in U; `fcsr`/`cycle`/`time`/`instret`/`hartid`/`sarch`
-are U-readable), mode switching, ERET, interrupt delivery and PMP.
-Paging/TLB remain specified here for a later stage. `sstatus.CFREEZE`
+are U-readable), mode switching, ERET, interrupt delivery, PMP
+and paging/TLB. `sstatus.CFREEZE`
 (bit 9) freezes `cycle`/`time` for deterministic runs (DECISIONS #9);
 `instret` still counts.
 
 ## 12. Atomics and memory model
 
-**Atomics (specified, later stage; trap illegal in Stage 1).** `LR.W/LR.D rd, (rs1)`,
-`SC.W/SC.D rd, rs2, (rs1)` (rd = 0 on success), and
+**Atomics (implemented 19 Dec 2026, DECISIONS #21).**
+`LR.W/LR.D rd, (rs1)`, `SC.W/SC.D rd, rs2, (rs1)` (rd = 0 on
+success, 1 on failure), and
 `AMO{ADD,SWAP,XOR,AND,OR,MIN,MAX,MINU,MAXU}.{W,D} rd, rs2, (rs1)`.
-R format, funct[9:7] = size, funct[6] = acquire, funct[5] = release,
-funct[4:0] = operation. No offset field — the compiler materialises
-the address, which it was going to do anyway for a lock. Reservation
-granule is the cache line; SC may fail spuriously but must
-eventually succeed in a bounded retry loop (forward-progress
-guarantee, stated because lock code depends on it). Needed even
-single-core: interrupt-safe locks and LenaOS's lock-free queues;
-essential the day a second core appears.
+R format, funct[9:7] = size (2 = .W, 3 = .D, log2 bytes; other
+codes illegal), funct[6] = acquire, funct[5] = release,
+funct[4:0] = operation (AMO ADD 0, SWAP 1, XOR 2, AND 3, OR 4,
+MIN 5, MAX 6, MINU 7, MAXU 8; LR/SC operation and the LR rs2
+field must be zero). No offset field — the compiler materialises
+the address, which it was going to do anyway for a lock. `.W`
+sign-extends the old word into rd and stores only the low 4
+bytes. Reservation granule is the 32-byte cache line (physical);
+it is lost on any committed store or AMO to that line, any SC
+attempt, CACHE invalidate/flush of the line, trap/interrupt
+entry, and ERET — deterministically, with no spurious SC
+failure, so a bounded retry loop always makes progress
+(forward-progress guarantee, stated because lock code depends
+on it). Misaligned atomics trap deterministically (LR cause 4,
+SC/AMO cause 6); paging/PMP checks are read for LR, write for
+SC, read-then-write for AMO; atomics are RAM-only, MMIO
+access-faults with no side effect. Needed even single-core:
+interrupt-safe locks and LenaOS's lock-free queues; essential
+the day a second core appears.
 
 **Memory model: TSO.** Stores are not reordered with stores, loads
 not with loads, loads may pass earlier stores to different addresses
@@ -693,14 +706,15 @@ encoding around its current internals.
 | Integer ALU/imm/load/store/branch/jump | specified | **implemented** | **implemented** |
 | ALU_R3 (ADDC/SUBB/MADD) | specified | **implemented** | **implemented** |
 | ECALL/EBREAK/ERET, S/U modes, trap + interrupt dispatch | specified | **implemented** (dispatch opt-in) | implemented |
-| CSR file (incl. stimecmp, PMP CSRs, sarch=0x1013) | specified | **implemented** | implemented |
+| CSR file (incl. stimecmp, PMP CSRs, sarch=0x1017) | specified | **implemented** | implemented |
 | PMP (8 regions, TOR/NAPOT, lock) | specified | **implemented** | n/a (CSR writes) |
 | UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | predefined symbols |
 | SoC timer/GPIO/PLIC/boot-ROM header (Stage 6a) | specified (DECISIONS #17) | **implemented** | predefined symbols |
 | SD-over-SPI controller (Stage 6b) | specified (DECISIONS #19) | **implemented** | predefined symbols |
 | Scalar FP (§7) | specified | **implemented** (Stage 4a) | **implemented** |
 | SIMD (§8) | specified | **implemented** (Stage 4b) | **implemented** |
-| Atomics, crypto | specified | trap illegal (later stages) | reject mnemonic |
+| Atomics (§12) | specified | **implemented** (#21) | implemented |
+| Crypto | specified | trap illegal (later stage) | reject mnemonic |
 | Paging, TLB | specified | **implemented** (Stage 5) | n/a |
 | Memory model | TSO specified | single-threaded, trivially TSO | n/a |
 
@@ -735,5 +749,6 @@ Implementation-stage corners are recorded the same way:
 #12 caches, #13 OOO rename/serialisation, #14 scalar FP,
 #15 SIMD, #16 paging/TLB, #17 Stage 6a SoC MMIO map, #18
 inference-before-blitter spine order (Jeff), #19 Stage 6b
-SD-over-SPI — all in `docs/DECISIONS.md`, flagged for Jeff
-except #18, which is Jeff's own call.
+SD-over-SPI, #20 Stage 6c PS/2, #21 atomics — all in
+`docs/DECISIONS.md`, flagged for Jeff except #18, which is
+Jeff's own call.

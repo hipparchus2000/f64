@@ -44,9 +44,13 @@ the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
                 ASID/G tagged, SFENCE.VMA flush-all, no install on
                 a faulting translation), U/SUM/MXR permission rules,
                 A/D fault-to-OS, PMP checked on the physical
-                address after translation (DECISIONS #16).
-  STUBBED       atomics and the crypto extension: *specified* in
-                F64-ISA.md (later stages) but trap illegal here.
+                address after translation (DECISIONS #16), and
+                LR/SC/AMO atomics (19 Dec 2026, DECISIONS #21):
+                .W/.D, acquire/release bits, 32-byte reservation
+                granule, TSO with plain AMOs sequentially
+                consistent.
+  STUBBED       the crypto extension: *specified* in
+                F64-ISA.md (later stage) but traps illegal here.
                 Do not read stub behaviour as architectural intent
                 beyond "traps for now".
 
@@ -103,7 +107,7 @@ OP = {
     "CSRRW": 0x41, "CSRRS": 0x42, "CSRRC": 0x43,
     "CSRRWI": 0x44, "CSRRSI": 0x45, "CSRRCI": 0x46,
     "CACHE": 0x47,
-    # Atomics -- specified, STUB in this model
+    # Atomics -- implemented (DECISIONS #21)
     "LR": 0x48, "SC": 0x49, "AMO": 0x4A,
     # Optional LenaOS crypto extension -- specified, STUB in this model
     "XCRYPTO": 0x50,
@@ -166,10 +170,20 @@ FUNCT_FP_MV = {
 # fcsr exception flags [4:0], RISC-V order.
 FP_FLAG = {"NV": 1 << 4, "DZ": 1 << 3, "OF": 1 << 2,
            "UF": 1 << 1, "NX": 1 << 0}
-# sarch layout (DECISIONS #14/#16): bit0 FP, bit1 SIMD, bit2 atomics,
-# bit3 crypto, bit4 paging, bits[15:8] VLEN in bytes.  Stage 5:
-# FP + SIMD + paging, VLEN 16 -> 0x1013.
-SARCH = 0x1013
+# sarch layout (DECISIONS #14/#16/#21): bit0 FP, bit1 SIMD,
+# bit2 atomics, bit3 crypto, bit4 paging, bits[15:8] VLEN in
+# bytes.  FP + SIMD + atomics + paging, VLEN 16 -> 0x1017.
+SARCH = 0x1017
+
+# Atomics encoding (F64-ISA.md section 12, DECISIONS #21): R format,
+# funct[9:7] size code (2 = .W 4 bytes, 3 = .D 8 bytes, i.e. log2
+# bytes; every other code illegal), funct[6] acquire, funct[5]
+# release, funct[4:0] operation (LR/SC operation must be 0 and LR
+# rs2 field must be 0; AMO operations below, 9..31 illegal).
+ATOMIC_SIZE = {"W": 2, "D": 3}
+FUNCT_AMO = {"ADD": 0, "SWAP": 1, "XOR": 2, "AND": 3, "OR": 4,
+             "MIN": 5, "MAX": 6, "MINU": 7, "MAXU": 8}
+CACHE_LINE = 32               # reservation granule (D-cache line)
 
 # --------------------------------------------------------------------------
 # SIMD encoding (Stage 4b; docs/F64-ISA.md section 8, DECISIONS #15)
@@ -869,6 +883,20 @@ def enc_alu_r(mnemonic, rd, rs1, rs2=0):
     return enc_r("ALU_R", rd, rs1, rs2, FUNCT_ALU[mnemonic])
 
 
+def enc_atomic(op_name, rd, rs1, rs2=0, size="D", aq=False,
+               rl=False, operation=0):
+    """LR/SC/AMO word (DECISIONS #21).  For AMO, operation is a
+    FUNCT_AMO value (or use enc_amo with the operation name)."""
+    funct = ((ATOMIC_SIZE[size] << 7) | (bool(aq) << 6)
+             | (bool(rl) << 5) | (operation & 0x1F))
+    return enc_r(op_name, rd, rs1, rs2, funct)
+
+
+def enc_amo(name, rd, rs1, rs2, size="D", aq=False, rl=False):
+    return enc_atomic("AMO", rd, rs1, rs2, size=size, aq=aq, rl=rl,
+                      operation=FUNCT_AMO[name])
+
+
 def enc_r3(mnemonic, rd, rs1, rs2, rs3):
     return ((OP["ALU_R3"] << 25) | (rd << 20) | (rs1 << 15)
             | (rs2 << 10) | (rs3 << 5) | FUNCT_R3[mnemonic])
@@ -983,7 +1011,8 @@ class F64:
     scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), Sv39-style
     paging/TLB (Stage 5), Stage 6a SoC (timer/GPIO/PLIC/boot-ROM
     header, DECISIONS #17), Stage 6b SD-over-SPI (DECISIONS #19),
-    opt-in trap/interrupt dispatch.  No atomics/crypto yet."""
+    LR/SC/AMO atomics (DECISIONS #21), opt-in trap/interrupt
+    dispatch.  No crypto yet."""
 
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
                  dispatch_traps=False, uart_in=b"", gpio_in=0,
@@ -1001,7 +1030,10 @@ class F64:
         # Reset stimecmp to "never" so no spurious timer interrupt fires
         # before software arms it (time starts at 0).
         self.csrs["stimecmp"] = MASK64
-        self.csrs["sarch"] = SARCH    # FP+SIMD+paging, VLEN 16
+        self.csrs["sarch"] = SARCH    # FP+SIMD+atomics+paging, VLEN 16
+        # LR reservation: physical cache-line base (32 B granule)
+        # or None.  Invalidation rules: DECISIONS #21.
+        self.reservation = None
         # Split TLBs (Stage 5): entries are dicts or None; see
         # _translate.  The RTL mirrors size/replacement/invalidation
         # so stale-translation behaviour matches until SFENCE.VMA.
@@ -1606,12 +1638,21 @@ class F64:
             return self._soc_read(pa) & ((1 << (8 * size)) - 1)
         return int.from_bytes(self.mem[pa:pa + size], "little")
 
+    def _drop_reservation(self, pa):
+        """A committed store to the reserved physical line loses
+        the reservation (DECISIONS #21) -- same-hart stores too,
+        so LR; store same line; SC fails deterministically."""
+        if self.reservation is not None \
+                and pa & ~(CACHE_LINE - 1) == self.reservation:
+            self.reservation = None
+
     def write_mem(self, addr, size, value, epc=0):
         pa = self._check(addr, size, "store", epc)
         if soc_register(pa) is not None:
             self._soc_write(pa, size, value)
             return
         self.mem[pa:pa + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
+        self._drop_reservation(pa)
 
     def _wr(self, rd, value, pc):
         value &= MASK64
@@ -1705,6 +1746,10 @@ class F64:
         return False
 
     def _dispatch(self, cause, epc, tval, vector_index):
+        # Trap/interrupt entry loses any LR reservation, so an
+        # LR/SC pair spanning a handler fails its SC (DECISIONS
+        # #21); the retry loop then makes progress.
+        self.reservation = None
         self.trap_count += 1
         stvec = self.csrs["stvec"]
         self.csrs["sepc"] = epc & MASK64
@@ -1881,9 +1926,15 @@ class F64:
                 # PMP-check the physical address like a store.
                 pa = self._translate(a, "cache", pc)
                 self._pmp_check(pa, 1, "store", pc, tval=a)
+                if (word & 0x7FFF) in (1, 2):
+                    # Invalidate/flush of the reserved line loses
+                    # the reservation; clean does not (#21).
+                    self._drop_reservation(pa)
+        elif op in (OP["LR"], OP["SC"], OP["AMO"]):
+            self._atomic(op, rd, rs2, funct, a, b, pc, word)
         else:
-            # STUB: LR/SC/AMO, XCRYPTO and all reserved opcodes trap
-            # illegal until their stages land (F64-ISA.md).
+            # STUB: XCRYPTO and all reserved opcodes trap illegal
+            # until their stages land (F64-ISA.md).
             raise Trap(CAUSE["ILLEGAL"], pc, word)
 
         self.pc = npc & MASK64
@@ -1897,6 +1948,97 @@ class F64:
             self.csrs["time"] = (self.csrs["time"] + 1) & MASK64
         # SoC mtime always ticks (CFREEZE freezes core counters only).
         self.mtime = (self.mtime + 1) & MASK64
+
+    def _atomic(self, op, rd, rs2_field, funct, addr, src, pc, word):
+        """LR/SC/AMO (F64-ISA.md section 12, DECISIONS #21).
+
+        funct[9:7] size (2=.W, 3=.D, else illegal), [6] acquire,
+        [5] release, [4:0] operation.  The model is single-threaded
+        and in-order, so aq/rl and plain-AMO seq-cst are trivially
+        honoured; the RTL serialises atomics at commit, a full
+        barrier, which is stronger still.  Checks, in order:
+        encoding (illegal), natural alignment (misaligned load
+        for LR, misaligned store for SC/AMO -- deterministic
+        trap, never emulated), paging then PMP (LR: read; SC:
+        write; AMO: read then write, so a read denial reports
+        the load causes and a write/D denial the store causes),
+        then bus decode: atomics are RAM-only, any MMIO/SoC or
+        out-of-RAM address access-faults (load cause for LR,
+        store cause for SC/AMO) with no side effect.  A failed
+        SC still takes all of those faults; it writes rd=1 and
+        stores nothing.  .W results sign-extend the old word;
+        .W stores touch only the low 4 bytes.  Reservation is
+        the physical 32-byte line; see _drop_reservation and
+        _dispatch for the invalidation rules.  No spurious SC
+        failure: an SC whose reservation survived always
+        succeeds, which is the bounded forward-progress
+        guarantee lock loops rely on."""
+        size_code = (funct >> 7) & 0x7
+        operation = funct & 0x1F
+        if size_code not in (2, 3) \
+                or (op == OP["LR"] and (operation or rs2_field)) \
+                or (op == OP["SC"] and operation) \
+                or (op == OP["AMO"] and operation > 8):
+            raise Trap(CAUSE["ILLEGAL"], pc, word)
+        size = 4 if size_code == 2 else 8
+        if addr % size:
+            cause = (CAUSE["MISALIGNED_LOAD"] if op == OP["LR"]
+                     else CAUSE["MISALIGNED_STORE"])
+            raise Trap(cause, pc, addr)
+        if op in (OP["LR"], OP["AMO"]):
+            pa = self._translate(addr, "load", pc)
+            self._pmp_check(pa, size, "load", pc, tval=addr)
+        if op in (OP["SC"], OP["AMO"]):
+            pa = self._translate(addr, "store", pc)
+            self._pmp_check(pa, size, "store", pc, tval=addr)
+        if soc_register(pa) is not None or pa + size > self.mem_size:
+            cause = (CAUSE["LOAD_ACCESS"] if op == OP["LR"]
+                     else CAUSE["STORE_ACCESS"])
+            raise Trap(cause, pc, addr)
+        old = int.from_bytes(self.mem[pa:pa + size], "little")
+        if op == OP["LR"]:
+            self.reservation = pa & ~(CACHE_LINE - 1)
+            self._wr(rd, _sext(old, 8 * size), pc)
+            return
+        if op == OP["SC"]:
+            success = self.reservation is not None \
+                and pa & ~(CACHE_LINE - 1) == self.reservation
+            self.reservation = None   # any SC attempt consumes it
+            if success:
+                self.mem[pa:pa + size] = \
+                    (src & ((1 << (8 * size)) - 1)).to_bytes(size,
+                                                             "little")
+            self._wr(rd, 0 if success else 1, pc)
+            return
+        # AMO: operate on the low `size` bytes; MIN/MAX signed at
+        # that width, MINU/MAXU unsigned.
+        bits = 8 * size
+        mask = (1 << bits) - 1
+        operand = src & mask
+        name = {v: k for k, v in FUNCT_AMO.items()}[operation]
+        if name == "ADD":
+            new = (old + operand) & mask
+        elif name == "SWAP":
+            new = operand
+        elif name == "XOR":
+            new = old ^ operand
+        elif name == "AND":
+            new = old & operand
+        elif name == "OR":
+            new = old | operand
+        elif name == "MIN":
+            new = old if _sext(old, bits) <= _sext(operand, bits) \
+                else operand
+        elif name == "MAX":
+            new = old if _sext(old, bits) >= _sext(operand, bits) \
+                else operand
+        elif name == "MINU":
+            new = min(old, operand)
+        else:                                   # MAXU
+            new = max(old, operand)
+        self.mem[pa:pa + size] = new.to_bytes(size, "little")
+        self._drop_reservation(pa)
+        self._wr(rd, _sext(old, bits), pc)
 
     def _fp_rm(self, rm_field, pc, word):
         """Resolve a rounding-mode field; illegal encodings trap."""
@@ -2143,6 +2285,8 @@ class F64:
                 data = self.vregs[rd]
                 for i in active:
                     self.mem[pa + i] = (data >> (8 * i)) & 0xFF
+                if active:
+                    self._drop_reservation(pa)
                 self.trace.append((pc, -1, 0))
             self._vec_dirty()
             return
@@ -2491,6 +2635,7 @@ class F64:
                 status |= SSTATUS["SIE"]
             status |= SSTATUS["SPIE"]
             self.csrs["sstatus"] = status & SSTATUS_MASK
+            self.reservation = None   # ERET loses it too (#21)
             return self.csrs["sepc"] & MASK64
         if funct15 == SYS_FUNCT["WFI"]:
             if self.mode == "U":
@@ -2861,7 +3006,7 @@ def self_test():
     expect_trap([enc_r("V_R", 1, 2, 3, 0)], CAUSE["ILLEGAL"],
                 "V_R is a stub -> illegal for now")
     expect_trap([enc_r("AMO", 1, 2, 3, 0)], CAUSE["ILLEGAL"],
-                "AMO is a stub -> illegal for now")
+                "AMO size code 0 illegal")
     expect_trap([enc_u("LI20", 1, 0x1002), enc_i("LD", 2, 1, 0)],
                 CAUSE["MISALIGNED_LOAD"], "misaligned LD traps")
     expect_trap([enc_u("LI20", 1, 0x1001), enc_s("SW", 2, 1, 0)],
@@ -3089,7 +3234,7 @@ def self_test():
     cpu = _run_words([enc_i("CSRRS", 10, 0, CSR["sarch"]),
                       enc_i("CSRRS", 11, 0, CSR["hartid"])])
     check(cpu.regs[10] == SARCH,
-          "sarch reports FP+SIMD+paging, VLEN 16")
+          "sarch reports FP+SIMD+atomics+paging, VLEN 16")
     check(cpu.regs[11] == 0, "hartid=0")
     expect_trap([enc_i("CSRRW", 1, 2, CSR["sarch"])],
                 CAUSE["ILLEGAL"], "sarch is read-only")
@@ -4148,6 +4293,199 @@ def self_test():
     cpu.write_mem(ms["control"], 8, 0)   # disable drops RX
     cpu._ps2_rx(1, 0x0A)
     check(cpu.read_mem(ms["count"], 8) == 0, "ps2: disabled drops rx")
+
+    # ---- Atomics: LR/SC/AMO (DECISIONS #21) ----
+    def atomic_cpu(words, poke=None, dispatch=False):
+        cpu = F64(mem_size=1 << 20, dispatch_traps=dispatch)
+        cpu.load_program(words + [enc_i("SYSTEM", 0, 0,
+                                        SYS_FUNCT["EBREAK"])])
+        cpu.regs[10] = 0x8000                 # a0 = scratch
+        if poke:
+            for addr, val in poke.items():
+                cpu.mem[addr:addr + 8] = (val & MASK64).to_bytes(
+                    8, "little")
+        cpu.run()
+        return cpu
+
+    def mem64(cpu, addr=0x8000):
+        return int.from_bytes(cpu.mem[addr:addr + 8], "little")
+
+    # LR.W sign-extends, SC.W succeeds (rd=0), upper word kept.
+    cpu = atomic_cpu([enc_atomic("LR", 11, 10, size="W", aq=True),
+                      enc_u("LI20", 12, 7),
+                      enc_atomic("SC", 13, 10, 12, size="W", rl=True)],
+                     {0x8000: 0xDEADBEEF80000001})
+    check(cpu.regs[11] == 0xFFFFFFFF80000001, "lr.w sign-extends")
+    check(cpu.regs[13] == 0 and mem64(cpu) == 0xDEADBEEF00000007,
+          "sc.w success, upper word preserved")
+    # SC with no reservation fails (rd=1), stores nothing; an SC
+    # attempt consumes the reservation (second SC fails too).
+    cpu = atomic_cpu([enc_u("LI20", 12, 9),
+                      enc_atomic("SC", 13, 10, 12),
+                      enc_atomic("LR", 11, 10),
+                      enc_atomic("SC", 14, 10, 12),
+                      enc_atomic("SC", 15, 10, 12)],
+                     {0x8000: 5})
+    check(cpu.regs[13] == 1 and cpu.regs[14] == 0
+          and cpu.regs[15] == 1 and mem64(cpu) == 9,
+          "sc no-reservation fails, sc consumes reservation")
+    # Plain store to another offset in the same 32 B line loses
+    # the reservation; a store to a different line does not.
+    cpu = atomic_cpu([enc_atomic("LR", 11, 10),
+                      enc_s("SD", 0, 10, 16),
+                      enc_u("LI20", 12, 9),
+                      enc_atomic("SC", 13, 10, 12),
+                      enc_atomic("LR", 11, 10),
+                      enc_s("SD", 0, 10, 64),
+                      enc_atomic("SC", 14, 10, 12)],
+                     {0x8000: 5})
+    check(cpu.regs[13] == 1 and cpu.regs[14] == 0
+          and mem64(cpu) == 9,
+          "store same line loses reservation, other line keeps it")
+    # AMO to the reserved line loses it; AMO elsewhere keeps it.
+    cpu = atomic_cpu([enc_u("LI20", 12, 1),
+                      enc_atomic("LR", 11, 10),
+                      enc_amo("ADD", 13, 10, 12),
+                      enc_atomic("SC", 14, 10, 12),
+                      enc_atomic("LR", 11, 10),
+                      enc_i("ADDI", 16, 10, 64),
+                      enc_amo("ADD", 13, 16, 12),
+                      enc_atomic("SC", 15, 10, 12)],
+                     {0x8000: 5})
+    check(cpu.regs[14] == 1 and cpu.regs[15] == 0,
+          "amo same line loses reservation, other line keeps it")
+    # CACHE invalidate of the reserved line loses it; clean not.
+    cpu = atomic_cpu([enc_u("LI20", 12, 9),
+                      enc_atomic("LR", 11, 10),
+                      enc_i("CACHE", 0, 10, 0),
+                      enc_atomic("SC", 13, 10, 12),
+                      enc_atomic("LR", 11, 10),
+                      enc_i("CACHE", 0, 10, 1),
+                      enc_atomic("SC", 14, 10, 12)],
+                     {0x8000: 5})
+    check(cpu.regs[13] == 0 and cpu.regs[14] == 1,
+          "cache clean keeps, invalidate loses reservation")
+    # Trap entry + ERET between LR and SC loses the reservation.
+    prog = [NOP] * 0x80
+    prog[0] = enc_u("LI20", 10, 0x8000)
+    prog[1] = enc_u("LI20", 28, 0x100)
+    prog[2] = enc_i("CSRRW", 0, 28, CSR["stvec"])
+    prog[3] = enc_atomic("LR", 11, 10)
+    prog[4] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ECALL"])
+    prog[5] = enc_u("LI20", 12, 9)
+    prog[6] = enc_atomic("SC", 13, 10, 12)
+    prog[7] = enc_i("CSRRW", 0, 0, CSR["stvec"])   # EBREAK halts
+    prog[8] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    prog[0x40] = enc_i("CSRRS", 6, 0, CSR["sepc"])   # handler 0x100
+    prog[0x41] = enc_i("ADDI", 6, 6, 4)
+    prog[0x42] = enc_i("CSRRW", 0, 6, CSR["sepc"])
+    prog[0x43] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program(prog)
+    cpu.mem[0x8000:0x8008] = (5).to_bytes(8, "little")
+    check(cpu.run() == "ebreak" and cpu.regs[13] == 1
+          and mem64(cpu) == 5,
+          "trap/eret between lr and sc loses reservation")
+    # Every AMO operation, .W and .D, old value + stored result.
+    for size, old, operand in (("W", 0xFFFFFFF0, 0x20),
+                               ("D", 0xFFFFFFFFFFFFFFF0, 0x20)):
+        bits = 32 if size == "W" else 64
+        mask = (1 << bits) - 1
+        want = {"ADD": (old + operand) & mask, "SWAP": operand,
+                "XOR": old ^ operand, "AND": old & operand,
+                "OR": old | operand, "MIN": old, "MAX": operand,
+                "MINU": operand, "MAXU": old}
+        for name, new in want.items():
+            cpu = atomic_cpu(
+                [enc_u("LI20", 12, operand),
+                 enc_amo(name, 11, 10, 12, size=size,
+                         aq=True, rl=True)],
+                {0x8000: old | (0xABCDEF00 << 32 if size == "W"
+                               else 0)})
+            stored = mem64(cpu) & mask
+            check(cpu.regs[11] == _sext(old, bits) & MASK64
+                  and stored == new,
+                  f"amo{name.lower()}.{size.lower()} old+new")
+            if size == "W":
+                check(mem64(cpu) >> 32 == 0xABCDEF00,
+                      f"amo{name.lower()}.w keeps upper word")
+    # Illegal encodings: size codes, LR/SC operation, LR rs2,
+    # AMO operation > 8.
+    for word, label in [
+            (enc_r("LR", 11, 10, 0, 0), "lr size 0"),
+            (enc_r("LR", 11, 10, 0, (7 << 7)), "lr size 7"),
+            (enc_r("LR", 11, 10, 0, (3 << 7) | 1), "lr operation"),
+            (enc_r("LR", 11, 10, 12, 3 << 7), "lr rs2 nonzero"),
+            (enc_r("SC", 11, 10, 12, (3 << 7) | 2), "sc operation"),
+            (enc_r("AMO", 11, 10, 12, (2 << 7) | 9), "amo op 9"),
+            (enc_r("AMO", 11, 10, 12, (1 << 7) | 0), "amo size 1")]:
+        expect_trap([enc_u("LI20", 10, 0x8000), word],
+                    CAUSE["ILLEGAL"], f"illegal {label}")
+    # Misaligned: LR load cause, SC/AMO store cause, tval = addr.
+    for word, cause, label in [
+            (enc_atomic("LR", 11, 10, size="W"),
+             CAUSE["MISALIGNED_LOAD"], "lr.w misaligned"),
+            (enc_atomic("SC", 11, 10, 12),
+             CAUSE["MISALIGNED_STORE"], "sc.d misaligned"),
+            (enc_amo("ADD", 11, 10, 12, size="W"),
+             CAUSE["MISALIGNED_STORE"], "amoadd.w misaligned")]:
+        t = expect_trap([enc_u("LI20", 10, 0x8002), word], cause,
+                        label)
+        check(t.tval == 0x8002, f"{label} tval")
+    # MMIO atomics fault, no side effect (UART TX stays empty).
+    for word, cause, label in [
+            (enc_atomic("LR", 11, 10), CAUSE["LOAD_ACCESS"],
+             "lr.d uart"),
+            (enc_atomic("SC", 11, 10, 12), CAUSE["STORE_ACCESS"],
+             "sc.d uart"),
+            (enc_amo("SWAP", 11, 10, 12, size="W"),
+             CAUSE["STORE_ACCESS"], "amoswap.w uart")]:
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program([enc_u("LUI", 10, UART_DATA >> 12), word])
+        try:
+            cpu.run(max_steps=10)
+            check(False, f"{label}: no trap")
+        except Trap as t:
+            check(t.cause == cause and not cpu.uart_out,
+                  f"{label} faults, no side effect")
+    # PMP: locked R+X region -- LR ok, AMO/SC store-access fault.
+    cpu = atomic_cpu(
+        [enc_u("LI20", 28, 0x1FFFF),
+         enc_i("CSRRW", 0, 28, CSR["pmpaddr0"]),
+         enc_u("LI20", 28, 0x9D),     # lock|NAPOT|R|X over 1 MiB
+         enc_i("CSRRW", 0, 28, CSR["pmpcfg0"]),
+         enc_atomic("LR", 11, 10)],
+        {0x8000: 5})
+    check(cpu.regs[11] == 5, "lr under locked R+X PMP ok")
+    for word, label in [(enc_amo("ADD", 11, 10, 12), "amo"),
+                        (enc_atomic("SC", 11, 10, 12), "sc")]:
+        expect_trap(
+            [enc_u("LI20", 28, 0x1FFFF),
+             enc_i("CSRRW", 0, 28, CSR["pmpaddr0"]),
+             enc_u("LI20", 28, 0x9D),
+             enc_i("CSRRW", 0, 28, CSR["pmpcfg0"]),
+             enc_u("LI20", 10, 0x8000), word],
+            CAUSE["STORE_ACCESS"], f"{label} denied by locked PMP")
+    # Locked W+X region: LR/AMO read denial is a load-access
+    # fault; SC (write-only check) proceeds and fails cleanly.
+    for word, label in [(enc_atomic("LR", 11, 10), "lr"),
+                        (enc_amo("ADD", 11, 10, 12), "amo")]:
+        expect_trap(
+            [enc_u("LI20", 28, 0x1FFFF),
+             enc_i("CSRRW", 0, 28, CSR["pmpaddr0"]),
+             enc_u("LI20", 28, 0x9E),   # lock|NAPOT|W|X over 1 MiB
+             enc_i("CSRRW", 0, 28, CSR["pmpcfg0"]),
+             enc_u("LI20", 10, 0x8000), word],
+            CAUSE["LOAD_ACCESS"], f"{label} read denied by locked PMP")
+    cpu = atomic_cpu(
+        [enc_u("LI20", 28, 0x1FFFF),
+         enc_i("CSRRW", 0, 28, CSR["pmpaddr0"]),
+         enc_u("LI20", 28, 0x9E),
+         enc_i("CSRRW", 0, 28, CSR["pmpcfg0"]),
+         enc_atomic("SC", 13, 10, 12)],
+        {0x8000: 5})
+    check(cpu.regs[13] == 1 and mem64(cpu) == 5,
+          "sc under locked W+X PMP fails without storing")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

@@ -10,10 +10,20 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**Stage 6c PS/2 keyboard/mouse + 6b SD-over-SPI on the Stage 6a SoC +
-Stage 5 paging/TLB + Stage 4b SIMD + Stage 3 single-core
-out-of-order core, implemented and verified in simulation
-(19 Dec 2026).** PS/2 keyboard/mouse at `0x10006000` (16-byte RX FIFOs,
+**LR/SC/AMO atomics + Stage 6c PS/2 keyboard/mouse + 6b SD-over-SPI
+on the Stage 6a SoC + Stage 5 paging/TLB + Stage 4b SIMD + Stage 3
+single-core out-of-order core, implemented and verified in
+simulation (19 Dec 2026).** Atomics (DECISIONS #21, flagged for
+Jeff): LR/SC/AMO .W/.D with acquire/release bits, 32-byte
+physical reservation granule with deterministic invalidation
+(same-line store/AMO, SC attempt, CACHE invalidate/flush,
+trap/interrupt entry, ERET; no spurious SC failure), TSO with
+plain AMOs sequentially consistent, RAM-only (MMIO
+access-faults), serialised at the commit head in the RTL (full
+barrier), `sarch` = 0x1017 — the gate before Cranelift `alloc`
+in Jeff's sequence (atomics → alloc → BSP → Stage 6 → LenaOS
+compiling, pause before the inference accelerator). PS/2
+keyboard/mouse at `0x10006000` (16-byte RX FIFOs,
 PLIC sources 4/5, DECISIONS #20) and SD controller at `0x10005000`
 (control/status/LBA/IRQ-enable/capacity/clock-divider plus a
 512-byte sector buffer window; INIT = CMD0/8/55/41/58/16,
@@ -60,27 +70,27 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-575 checks, assembler 99, instruction suite 255 checks, 74
+631 checks, assembler 112, instruction suite 301 checks, 80
 directed GHDL programs (including 5 FP-specific, 6 SIMD-specific,
-10 paging-specific and 23 SoC-specific: the 9 Stage 6a programs
+10 paging-specific, 6 atomic-specific and 23 SoC-specific: the 9 Stage 6a programs
 plus 10 SD programs plus 4 PS/2 programs (kbd/mouse pop+TX,
 overflow/W1C/reset, PLIC sources 4/5, MMIO faults) — INIT/CMD17 pattern read, CMD24
 write/readback, error paths, empty slot, PLIC source-3
 interrupt, poll/BUSY, wrong-path MMIO, paging-mapped MMIO,
 MMIO faults, buffer widths),
-randomised integer+FP+SIMD programs
+randomised integer+FP+SIMD+atomic programs
 compared register-exact **and commit-trace-exact** (PC/rd/value per
 commit, v writes as rd = 32+vd with the 128-bit value, mask writes
 as rd = 64+kd, fcsr read back): 24 programs /
-6,933 commits in the standard suite, plus 8 randomised paging
-programs / 4,604 commits and 8 randomised SoC programs / 4,160
+7,131 commits in the standard suite, plus 8 randomised paging
+programs / 4,396 commits and 8 randomised SoC programs / 4,160
 commits commit-trace-exact (SoC random subset is deterministic:
 no `mtime` reads, interrupts masked, SD commands followed by a
 timer/WFI settle so BUSY duration is never observed).
 hello/fib/hangman transcripts identical in model and RTL, cycle
 counts (testbench RAM is zero-latency; indicative only; +1/+4 vs
 Stage 5 from the MMIO-completion commit rule, DECISIONS #17):
-hello 240, fib 357, hangman 2,641-3,137. Atomics/crypto trap illegal,
+hello 240, fib 357, hangman 2,641-3,137. Crypto traps illegal,
 multiply/divide, FP and SIMD combinational in execute
 (exact-integer behavioural datapath; pipelined units are
 FPGA-stage work),
@@ -110,9 +120,11 @@ docs/DECISIONS.md, flagged for Jeff's review.
        (DECISIONS #19).
    6c. PS/2 keyboard + mouse (16-byte FIFOs, PLIC sources
        4/5) in simulation — done 19 Dec 2026
-       (DECISIONS #20). DDR/HDMI/Ethernet, Cranelift and
-       the LenaOS BSP remain.
+       (DECISIONS #20). DDR/HDMI/Ethernet and the LenaOS BSP
+       remain.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
+   Atomics (LR/SC/AMO) done 19 Dec 2026 (DECISIONS #21),
+   ahead of `alloc` in Jeff's sequence.
 
 FPGA first (Arty A7-100T class). ASIC — in Jeff's usage,
 metallisation-only/gate-array — and custom silicon costed in the

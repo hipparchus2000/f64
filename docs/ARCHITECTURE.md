@@ -7,8 +7,9 @@ Single-core out-of-order processor at Stage 5 (paging/TLB),
 (19 Dec 2026: timer/RTC, GPIO, PLIC-like interrupt controller,
 boot-ROM header stub and SD-over-SPI controller with a
 512-byte sector buffer window behind the committed-MMIO bus,
-`rtl/f64_soc.vhd`, DECISIONS #17/#19; diagram still shows the
-Stage 5 core).
+`rtl/f64_soc.vhd`, DECISIONS #17/#19, PS/2 #20) and LR/SC/AMO
+atomics serialised at commit (DECISIONS #21; diagram still shows
+the Stage 5 core).
 Simulation-verified against the Python golden model; no
 synthesis, timing closure or FPGA run yet.
 
@@ -27,8 +28,8 @@ the physical address, into split 8 KiB I/D caches.
 
 Honest limits: multiply/divide, FP and SIMD combinational in
 execute; one blocking cache fill/writeback FSM, no miss-under-miss;
-serialising instructions drain at the commit head; atomics/crypto
-trap illegal. Dashed boxes are the masterplan spine, not built:
+serialising instructions (incl. atomics) drain at the commit
+head; crypto traps illegal. Dashed boxes are the masterplan spine, not built:
 P2 inference accelerator, P3 blitter (order swapped by Jeff,
 19 Dec 2026), P4 four cores later,
 Stage 6 SoC. See `F64-ISA.md`, `DECISIONS.md`, `F64-MASTERPLAN.md`.

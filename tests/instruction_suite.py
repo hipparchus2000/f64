@@ -9,8 +9,9 @@ ECALL-ERET round trip / interrupts / UART.
 Coverage denominator: base mnemonics defined in docs/F64-ISA.md.
 Implemented = integer + R3 + system/CSR + hints + scalar FP
 (Stage 4a) + 128-bit SIMD (Stage 4b) + paging/TLB (Stage 5;
-SFENCE.VMA/ptbr counted under system/CSR).
-Defined-not-implemented = atomics / crypto base mnemonics
+SFENCE.VMA/ptbr counted under system/CSR) + LR/SC/AMO atomics
+(DECISIONS #21).
+Defined-not-implemented = crypto base mnemonics
 (later stages; width/format/size variants such as fadd.s, vadd.i8, amoadd.w
 count once, under their base mnemonic).  Pseudo-instructions (li, mv,
 ret, csrr, ...) are not counted either way.
@@ -24,7 +25,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "golden"))
 from f64_asm import assemble, AsmError          # noqa: E402
-from f64_model import F64, Trap, CAUSE, MASK64  # noqa: E402
+from f64_model import (F64, Trap, CAUSE, MASK64, enc_atomic,  # noqa: E402
+                       enc_r, enc_u)
 
 M32 = (1 << 32) - 1
 
@@ -69,13 +71,13 @@ IMPLEMENTED = (
     "VLD VST VADD VSUB VMUL VMIN VMAX VAND VOR VXOR VSLL VSRL VSRA "
     "VCMP_EQ VCMP_LT VSHUFFLE VDOT VFMA VADD_SAT VSUB_SAT VMUL_WIDE "
     "VQMOVN VDOT_U8S8 VABS VNOT VINTERLEAVE VDEINTERLEAVE VBCAST "
-    "VSPLAT KAND KOR KXOR KNOT KMOV"
+    "VSPLAT KAND KOR KXOR KNOT KMOV "
+    # atomics (DECISIONS #21; .w/.d variants count under the base)
+    "LR SC AMOADD AMOSWAP AMOXOR AMOAND AMOOR AMOMIN AMOMAX "
+    "AMOMINU AMOMAXU"
 ).split()
 
 NOT_IMPLEMENTED = (
-    # Atomics
-    "LR SC AMOADD AMOSWAP AMOXOR AMOAND AMOOR AMOMIN AMOMAX AMOMINU "
-    "AMOMAXU "
     # Crypto
     "CRC32C CLMUL CLMULH AESENC AESDEC AESKEY SHA256MSG SHA256SUM"
 ).split()
@@ -679,7 +681,7 @@ def trap_cases():
     # Illegal: zero word, FP/SIMD opcode words with FS/VS = 0
     # (reset state), and later-stage opcode words trap illegal.
     for word, label in [(0, "zero word"), (0x34 << 25, "FP_R opcode"),
-                        (0x3A << 25, "V_R opcode"), (0x4A << 25, "AMO opcode"),
+                        (0x3A << 25, "V_R opcode"),
                         (0x50 << 25, "XCRYPTO opcode")]:
         cpu = F64(mem_size=1 << 20)
         cpu.load_program([word])
@@ -690,7 +692,7 @@ def trap_cases():
             check(t.cause == CAUSE["ILLEGAL"], f"illegal {label}")
     # Assembler rejects later-stage mnemonics.
     for src in ("fadd a0, a1, a2", "vadd v1, v2, v3",
-                "amoadd.d a0, a1, (a2)", "crc32c a0, a1, a2"):
+                "crc32c a0, a1, a2"):
         try:
             assemble(src)
             check(False, f"assembler should reject {src!r}")
@@ -956,6 +958,91 @@ halt:   csrw   stvec, zero
     check(cpu.regs[19] == 2, "paging: handler saw page fault + ebreak")
 
 
+def atomic_cases():
+    # LR/SC success + reservation loss (same-line store), .W
+    # sign-extension, aq/rl forms (DECISIONS #21).
+    src = """
+        li     a0, 0x8000
+        li     a1, -16
+        sd     a1, 0(a0)
+        lr.w.aq a2, (a0)
+        li     a3, 7
+        sc.w.rl a4, a3, (a0)
+        lw     a5, 0(a0)
+        lr.d   a6, (a0)
+        sd     zero, 16(a0)
+        sc.d   a7, a3, (a0)
+        ld     s2, 0(a0)
+        ebreak
+    """
+    cpu, result = run_src(src)
+    covered.update({"LR", "SC"})
+    check(result == "ebreak", "atomics program halts")
+    check(cpu.regs[12] == MASK64 - 15, "LR.W sign-extends")
+    check(cpu.regs[14] == 0 and cpu.regs[15] == 7,
+          "SC.W success stores")
+    check(cpu.regs[17] == 1
+          and cpu.regs[18] == 0xFFFFFFFF00000007,
+          "SC fails after same-line store, memory unchanged")
+    # Every AMO mnemonic, .D then .W, independently computed.
+    for mnemonic, old, operand, new in [
+            ("AMOADD", 40, 2, 42), ("AMOSWAP", 40, 2, 2),
+            ("AMOXOR", 0xF0, 0x0F, 0xFF), ("AMOAND", 0xF0, 0x3C, 0x30),
+            ("AMOOR", 0xF0, 0x0F, 0xFF), ("AMOMIN", -5, 3, -5),
+            ("AMOMAX", -5, 3, 3), ("AMOMINU", -5, 3, 3),
+            ("AMOMAXU", -5, 3, -5)]:
+        for size in ("d", "w"):
+            src = f"""
+                li     a0, 0x8000
+                li     a1, {old}
+                sd     a1, 0(a0)
+                li     a2, {operand}
+                {mnemonic.lower()}.{size}.aqrl a3, a2, (a0)
+                ld     a4, 0(a0)
+                ebreak
+            """
+            cpu, result = run_src(src, mnemonic)
+            check(cpu.regs[13] == old & MASK64,
+                  f"{mnemonic}.{size} returns old")
+            stored = new & MASK64
+            if size == "w":     # upper word of the .D slot kept
+                stored = (old & ~M32 & MASK64) | (new & M32)
+            check(cpu.regs[14] == stored,
+                  f"{mnemonic}.{size} stores new")
+    # Traps: misaligned (LR load / SC+AMO store causes), MMIO
+    # access faults, illegal encodings (raw words).
+    for src, cause, label in [
+            ("li a0, 0x8002\nlr.w a1, (a0)\n",
+             CAUSE["MISALIGNED_LOAD"], "misaligned LR.W"),
+            ("li a0, 0x8004\nsc.d a1, a2, (a0)\n",
+             CAUSE["MISALIGNED_STORE"], "misaligned SC.D"),
+            ("li a0, 0x8002\namoadd.w a1, a2, (a0)\n",
+             CAUSE["MISALIGNED_STORE"], "misaligned AMOADD.W"),
+            ("li a0, uart_data\nlr.d a1, (a0)\n",
+             CAUSE["LOAD_ACCESS"], "LR.D to MMIO"),
+            ("li a0, uart_data\namoswap.d a1, a2, (a0)\n",
+             CAUSE["STORE_ACCESS"], "AMOSWAP.D to MMIO")]:
+        words, _ = assemble(src)
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program(words)
+        try:
+            cpu.run(max_steps=100)
+            check(False, f"{label}: no trap")
+        except Trap as t:
+            check(t.cause == cause, f"{label} cause {t.cause}")
+    for word, label in [
+            (enc_r("LR", 11, 10, 0, 4 << 7), "LR size code 4"),
+            (enc_r("SC", 11, 10, 12, (3 << 7) | 31), "SC operation"),
+            (enc_r("AMO", 11, 10, 12, (3 << 7) | 9), "AMO op 9")]:
+        cpu = F64(mem_size=1 << 20)
+        cpu.load_program([enc_u("LI20", 10, 0x8000), word])
+        try:
+            cpu.run(max_steps=100)
+            check(False, f"illegal {label}: no trap")
+        except Trap as t:
+            check(t.cause == CAUSE["ILLEGAL"], f"illegal {label}")
+
+
 def main():
     alu_r_cases()
     imm_cases()
@@ -966,6 +1053,7 @@ def main():
     vec_cases()
     trap_cases()
     paging_cases()
+    atomic_cases()
 
     missing = [m for m in IMPLEMENTED if m not in covered]
     check(not missing, f"all implemented mnemonics covered (missing {missing})")
@@ -974,7 +1062,7 @@ def main():
           f"in F64-ISA.md implemented "
           f"({100.0 * len(IMPLEMENTED) / total:.1f}%); "
           f"{len(NOT_IMPLEMENTED)} defined-not-implemented "
-          f"(atomics/crypto, later stages)")
+          f"(crypto, later stage)")
     print(f"implemented mnemonics directed-tested: "
           f"{len(covered & set(IMPLEMENTED))}/{len(IMPLEMENTED)}")
     if failures:

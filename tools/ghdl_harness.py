@@ -53,10 +53,12 @@ from f64_model import (  # noqa: E402
     PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, PS2_BASE, PS2_PORTS,
     SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
+    UART_DATA,
     SD_STATUS, SYS_FUNCT, TIMER_BASE, UNARY_ALU, Trap,
     sd_pattern_byte,
     enc_alu_r, enc_b, enc_fp_mv, enc_fp_r, enc_fp_r3, enc_i, enc_j,
     enc_r, enc_s, enc_u, enc_v, enc_vbcast, enc_vi, enc_vld,
+    enc_atomic, enc_amo, FUNCT_AMO,
     enc_vst, enc_k,
 )
 
@@ -580,7 +582,7 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 3, 21: 3, 22: 11}}))
 
-    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP+SIMD+paging,
+    # 10. CSR rules: unknown/RO-write illegal, sarch reports FP+SIMD+atomics+paging,
     #     hartid zero, fcsr traps while FS = 0 then stores once FS
     #     is enabled, CFREEZE freezes cycle counter.
     p = Prog()
@@ -609,7 +611,7 @@ def directed_programs():
     progs.append(dict(
         name="csr_rules", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
-                  "regs": {7: 0x1013, 8: 0, 10: 0x155, 14: 0,
+                  "regs": {7: 0x1017, 8: 0, 10: 0x155, 14: 0,
                            20: 4, 21: 3, 22: 111}}))
 
     # 11. Misaligned fetch via JALR (cause 0, sepc = target), handler
@@ -2681,6 +2683,199 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 4, 21: 3, 22: 7}}))
 
+    # 75. Atomics basic: LR/SC .W/.D + aq/rl, AMOADD/AMOSWAP,
+    #     trace-exact vs golden (DECISIONS #21).
+    p = Prog()
+    p.li20(10, 0x8000).li20(11, 41).emit(enc_s("SD", 11, 10, 0))
+    p.emit(enc_atomic("LR", 12, 10, aq=True))
+    p.emit(enc_i("ADDI", 12, 12, 1))
+    p.emit(enc_atomic("SC", 13, 10, 12, rl=True))
+    p.emit(enc_i("LD", 14, 10, 0))
+    p.li20(15, 100)
+    p.emit(enc_amo("ADD", 16, 10, 15))
+    p.emit(enc_i("LD", 17, 10, 0))
+    p.emit(enc_amo("SWAP", 18, 10, 15, size="W"))
+    p.emit(enc_i("LW", 19, 10, 0))
+    p.emit(enc_atomic("LR", 20, 10, size="W"))
+    p.li20(21, 7)
+    p.emit(enc_atomic("SC", 22, 10, 21, size="W"))
+    p.emit(enc_i("LD", 23, 10, 0))                       # 7
+    # Register aliasing: rd = rs2 (SC), rd = rs1 (LR), rd = rs2
+    # (AMO) all read the old operand values.
+    p.emit(enc_atomic("LR", 20, 10))
+    p.emit(enc_atomic("SC", 21, 10, 21))                 # stores 7, rd 0
+    p.li20(24, 0x8000)
+    p.emit(enc_atomic("LR", 24, 24))                     # r24 = 7
+    p.li20(25, 3)
+    p.emit(enc_amo("ADD", 25, 10, 25))                   # old 7, mem 10
+    p.emit(enc_i("LD", 26, 10, 0))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="atomic_lr_sc_amo", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {12: 42, 13: 0, 14: 42, 16: 42, 17: 142,
+                           18: 142, 19: 100, 20: 7, 21: 0, 22: 0,
+                           23: 7, 24: 7, 25: 7, 26: 10}}))
+
+    # 76. Reservation loss: no reservation, same-line store, AMO
+    #     to the line, CACHE invalidate; kept across a different
+    #     line store and CACHE clean; SC consumes it.
+    p = Prog()
+    p.li20(10, 0x8000).li20(11, 5).emit(enc_s("SD", 11, 10, 0))
+    p.li20(12, 9)
+    p.emit(enc_atomic("SC", 13, 10, 12))                 # none: 1
+    p.emit(enc_atomic("LR", 11, 10))
+    p.emit(enc_s("SD", 0, 10, 16))                       # same line
+    p.emit(enc_atomic("SC", 14, 10, 12))                 # 1
+    p.emit(enc_atomic("LR", 11, 10))
+    p.emit(enc_s("SD", 0, 10, 64))                       # other line
+    p.emit(enc_atomic("SC", 15, 10, 12))                 # 0, mem=9
+    p.emit(enc_atomic("LR", 11, 10))
+    p.emit(enc_amo("ADD", 16, 10, 12))                   # old 9, mem 18
+    p.emit(enc_atomic("SC", 17, 10, 12))                 # 1
+    p.emit(enc_atomic("LR", 11, 10))                     # 18
+    p.emit(cache_op(0, 10))                              # clean: keep
+    p.emit(cache_op(1, 10))                              # inval: lose
+    p.emit(enc_atomic("SC", 18, 10, 12))                 # 1
+    p.emit(enc_atomic("LR", 11, 10))                     # 18
+    p.emit(enc_atomic("SC", 19, 10, 12))                 # 0, mem=9
+    p.emit(enc_atomic("SC", 20, 10, 12))                 # consumed: 1
+    p.emit(enc_i("LD", 21, 10, 0))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="atomic_reservation", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {11: 18, 13: 1, 14: 1, 15: 0, 16: 9,
+                           17: 1, 18: 1, 19: 0, 20: 1, 21: 9}}))
+
+    # 77. Every AMO operation, .W and .D (old=-16, operand=32),
+    #     trace-exact; expected regs are the last (.D MAXU) case.
+    p = Prog()
+    for i, (name, size) in enumerate(
+            [(n, sz) for sz in ("W", "D") for n in FUNCT_AMO]):
+        slot = 0x8000 + i * 16
+        p.li20(10, slot).li20(11, -16).emit(enc_s("SD", 11, 10, 0))
+        p.li20(12, 32)
+        p.emit(enc_amo(name, 13, 10, 12, size=size,
+                       aq=bool(i & 1), rl=bool(i & 2)))
+        p.emit(enc_i("LD", 14, 10, 0))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="atomic_amo_ops", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {13: MASK64 - 15, 14: MASK64 - 15}}))
+
+    # 78. Atomic traps precise, handler skips: misaligned LR/SC/
+    #     AMO, MMIO LR/AMO (no side effect), illegal size/op/rs2,
+    #     locked-PMP AMO denied while LR reads.  Trace-exact.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(10, 0x8000).li20(11, 5).emit(enc_s("SD", 11, 10, 0))
+    p.li20(12, 9).li20(10, 0x8002)
+    p.emit(enc_atomic("LR", 11, 10, size="W"))           # cause 4
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_atomic("SC", 11, 10, 12))                 # cause 6
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.emit(enc_amo("ADD", 11, 10, 12, size="W"))         # cause 6
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    lui_base(p, 10, UART_DATA)
+    p.emit(enc_atomic("LR", 11, 10))                     # cause 5
+    p.emit(enc_i("ADDI", 22, 22, 8))
+    p.emit(enc_amo("SWAP", 11, 10, 12))                  # cause 7
+    p.emit(enc_i("ADDI", 22, 22, 16))
+    p.li20(10, 0x8000)
+    p.emit(enc_r("LR", 11, 10, 0, 4 << 7))               # illegal size
+    p.emit(enc_i("ADDI", 22, 22, 32))
+    p.emit(enc_r("AMO", 11, 10, 12, (3 << 7) | 9))       # illegal op
+    p.emit(enc_i("ADDI", 22, 22, 64))
+    p.emit(enc_r("LR", 11, 10, 12, 3 << 7))              # illegal rs2
+    p.emit(enc_i("ADDI", 22, 22, 128))
+    p.li20(28, 0x7FFF).emit(csrrw(0, "pmpaddr0", 28))
+    p.li20(28, 0x9D).emit(csrrw(0, "pmpcfg0", 28))       # lock R+X
+    p.emit(enc_amo("ADD", 11, 10, 12))                   # cause 7
+    p.emit(enc_i("ADDI", 22, 22, 256))
+    p.emit(enc_atomic("LR", 23, 10))                     # R ok: 5
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="atomic_traps", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "uart": "",
+                  "regs": {20: 10, 21: 3, 22: 511, 23: 5}}))
+
+    # 79. Atomics under paging: alias RW page AMO/LR/SC, identity
+    #     store to the same physical line loses the reservation,
+    #     RO page LR ok but AMO/SC store-page-fault.  Trace-exact.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    emit_poke64(p, 0x10000, 41)
+    emit_poke64(p, 0x11000, 7)
+    emit_pt_setup(p, {
+        0: pte_word(0x10000, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+        1: pte_word(0x11000, PTE_V | PTE_R | PTE_A)})
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS)
+    p.li20(18, 1).li20(12, 99)
+    p.emit(enc_amo("ADD", 13, 10, 18))                   # old 41
+    p.emit(enc_atomic("LR", 14, 10))                     # 42
+    p.li20(15, 0x10000).emit(enc_s("SD", 0, 15, 16))     # same PA line
+    p.emit(enc_atomic("SC", 16, 10, 12))                 # 1
+    p.emit(enc_atomic("LR", 14, 10))                     # 42
+    p.emit(enc_atomic("SC", 17, 10, 12))                 # 0, mem 99
+    emit_li(p, 11, ALIAS + 0x1000)                       # RO page
+    p.emit(enc_atomic("LR", 19, 11))                     # 7
+    p.emit(enc_amo("ADD", 22, 11, 18))                   # fault 15
+    p.emit(enc_i("ADDI", 23, 23, 1))
+    p.emit(enc_atomic("SC", 25, 11, 12))                 # fault 15
+    p.emit(enc_i("ADDI", 23, 23, 2))
+    p.emit(enc_i("LD", 26, 10, 0))                       # 99
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="atomic_paging", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {13: 41, 14: 42, 16: 1, 17: 0, 19: 7,
+                           20: 3, 21: 3, 23: 3, 26: 99}}))
+
+    # 80. Trap and interrupt between LR and SC both lose the
+    #     reservation: ECALL handler skips, msip software
+    #     interrupt handler clears msip and returns to the SC,
+    #     which then fails.  Trace-exact.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 30, TIMER_BASE)
+    p.li20(10, 0x8000).li20(11, 5).emit(enc_s("SD", 11, 10, 0))
+    p.li20(12, 9)
+    p.li20(28, 2).emit(csrrw(0, "sie", 28))              # SS enable
+    p.li20(28, 1).emit(csrrw(0, "sstatus", 28))          # SIE
+    p.emit(enc_atomic("LR", 11, 10))
+    p.emit(ECALL)
+    p.emit(enc_atomic("SC", 13, 10, 12))                 # 1
+    p.emit(enc_atomic("LR", 11, 10))
+    p.li20(28, 1).emit(enc_s("SD", 28, 30, MSIP[0] - TIMER_BASE))
+    p.emit(enc_atomic("SC", 14, 10, 12))                 # irq, then 1
+    p.emit(enc_i("LD", 15, 10, 0))                       # still 5
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.li20(6, 9).branch("BEQ", 21, 6, "skip")
+    p.emit(enc_s("SD", 0, 30, MSIP[0] - TIMER_BASE))     # clear msip
+    p.emit(ERET)                                         # retry SC
+    p.label("skip")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 4))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="atomic_interrupt_trap", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {13: 1, 14: 1, 15: 5, 20: 3, 21: 3}}))
+
     return progs
 
 
@@ -2735,6 +2930,9 @@ def random_program(rng, n_instr=200):
         if rng.random() < 0.3:
             words.append(enc_i("SLLI", r, r, rng.randint(0, 63)))
     words.append(enc_u("LI20", 30, 0x10000))            # scratch base
+    words.append(enc_u("LI20", 31, 0x10000))            # atomic addr reg:
+    # always a valid aligned scratch address (branches may skip the
+    # ADDI that updates it; JAL below links into r0, not r31)
     words.append(enc_u("LI20", 29, 0x14000))            # conflicting base:
     # same cache sets as r30's range, different tags -> evictions
     pool = list(range(0, 16)) + [29, 30]
@@ -2918,9 +3116,30 @@ def random_program(rng, n_instr=200):
         elif kind < 0.96:
             words.append(enc_b(rng.choice(branches), rng.randint(0, 15),
                                rng.randint(0, 15), rng.choice([8, 12, 16])))
-        elif kind < 0.97:
-            words.append(enc_j(31, rng.choice([8, 12, 16])))
-        elif kind < 0.99:
+        elif kind < 0.965:
+            words.append(enc_j(0, rng.choice([8, 12, 16])))
+        elif kind < 0.995:
+            # Atomics (DECISIONS #21): address materialised in r31
+            # (not a random-pool/base register), LR/SC/AMO .W/.D
+            # with random aq/rl.  Plain stores/loads above hit the
+            # same lines, so reservation loss occurs naturally.
+            off = rng.randrange(0, 4096 // 8) * 8
+            words.append(enc_i("ADDI", 31, rng.choice([29, 30]), off))
+            size = rng.choice("WD")
+            aq, rl = rng.random() < 0.5, rng.random() < 0.5
+            sub = rng.random()
+            if sub < 0.3:
+                words.append(enc_atomic("LR", rd, 31, size=size,
+                                        aq=aq, rl=rl))
+            elif sub < 0.6:
+                words.append(enc_atomic("SC", rd, 31,
+                                        rng.randint(1, 15),
+                                        size=size, aq=aq, rl=rl))
+            else:
+                words.append(enc_amo(rng.choice(list(FUNCT_AMO)),
+                                     rd, 31, rng.randint(1, 15),
+                                     size=size, aq=aq, rl=rl))
+        elif kind < 0.997:
             # CACHE clean/flush of a scratch line: architectural NOP in
             # the golden model, must be data-preserving in RTL.
             # (Invalidate of a dirty line is deliberately not randomised:
@@ -3021,6 +3240,24 @@ def random_paging_program(rng, n_instr=120):
                 p.emit(enc_s("FSD", rng.randint(0, 7),
                              rng.choice(bases), off))
         elif kind < 0.98:
+            # Atomics via alias/RO/A=0 pages (DECISIONS #21) on a
+            # base register directly (no setup instruction for a
+            # branch to skip); faults skip via the handler.
+            base = rng.choice(bases + [22, 26])
+            size = rng.choice("WD")
+            aq, rl = rng.random() < 0.5, rng.random() < 0.5
+            sub = rng.random()
+            if sub < 0.3:
+                p.emit(enc_atomic("LR", rd, base, size=size,
+                                  aq=aq, rl=rl))
+            elif sub < 0.6:
+                p.emit(enc_atomic("SC", rd, base, rng.randint(1, 15),
+                                  size=size, aq=aq, rl=rl))
+            else:
+                p.emit(enc_amo(rng.choice(list(FUNCT_AMO)), rd, base,
+                               rng.randint(1, 15), size=size,
+                               aq=aq, rl=rl))
+        elif kind < 0.99:
             p.emit(cache_op(rng.choice([0, 2]), rng.choice(bases)))
         else:
             p.emit(SFENCE_VMA)

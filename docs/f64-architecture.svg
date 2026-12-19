@@ -149,5 +149,5 @@
 <text x="1460.0" y="929" text-anchor="middle" font-size="17" font-weight="bold" fill="#16283c">STAGE 6 · SoC</text>
 <text x="1460.0" y="951" text-anchor="middle" font-size="13.5" fill="#2c4258">DDR · HDMI framebuffer · SD</text>
 <text x="1460.0" y="969" text-anchor="middle" font-size="13.5" fill="#2c4258">Ethernet · boot LenaOS on FPGA</text>
-<text x="840.0" y="1042" text-anchor="middle" font-size="13" fill="#48617c">Atomics/crypto trap illegal · serialising ops (CSR/SYSTEM/CACHE) drain at commit head · no return-address stack · docs: F64-ISA.md, DECISIONS.md, F64-MASTERPLAN.md</text>
+<text x="840.0" y="1042" text-anchor="middle" font-size="13" fill="#48617c">Crypto traps illegal · serialising ops (CSR/SYSTEM/CACHE/atomics) drain at commit head · no return-address stack · docs: F64-ISA.md, DECISIONS.md, F64-MASTERPLAN.md</text>
 </svg>

@@ -14,10 +14,16 @@ and (Stage 4b) 128-bit SIMD: vld/vst, vadd.i8 .. vfma.f64,
 vdot.s8/vdot.u8s8, vshuffle, saturating/widening/narrowing ops,
 vzip/vunzip, vbcast, vsplat/shift-immediates, mask compare/logic
 (kand/kor/kxor/knot, kmov.k.x/kmov.x.k); an optional trailing k1-k7
-operand is the governing mask (k0/unmasked by default).  Atomic/
-crypto mnemonics are specified in ../docs/F64-ISA.md for later
-stages but NOT assembled here; they raise AsmError rather than
-emitting a guessed encoding.
+operand is the governing mask (k0/unmasked by default), and
+LR/SC/AMO atomics (DECISIONS #21): lr.w/lr.d rd, (rs1),
+sc.w/sc.d rd, rs2, (rs1), amo{add,swap,xor,and,or,min,max,minu,
+maxu}.w/.d rd, rs2, (rs1), each with optional .aq/.rl/.aqrl
+suffix after the size (lr.d.aq, sc.d.rl, amoadd.w.aqrl; .aq.rl
+also accepted).  The address is exactly (rs1) -- 0(rs1) is
+accepted, a nonzero offset is an error (no offset field).  Crypto
+mnemonics are specified in ../docs/F64-ISA.md for a later stage
+but NOT assembled here; they raise AsmError rather than emitting
+a guessed encoding.
 
 Syntax:
     label:  add   r3, r1, r2        ; comment ( ; or # )
@@ -64,7 +70,8 @@ from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
                        enc_alu_r, enc_r3, enc_i, enc_s, enc_b, enc_u,
                        enc_j, enc_fp_r, enc_fp_r3, enc_fp_mv, NOP,
                        enc_v, enc_vld, enc_vst, enc_vbcast, enc_vi,
-                       enc_k, UART_DATA, UART_STATUS, TIMER_BASE, MTIME,
+                       enc_k, enc_atomic, enc_amo, FUNCT_AMO,
+                       UART_DATA, UART_STATUS, TIMER_BASE, MTIME,
                        MTIME_FREQ, MSIP, MTIMECMP, GPIO_BASE, GPIO_OUT,
                        GPIO_OE, GPIO_IN, GPIO_IRQ_MASK, GPIO_IRQ_STATUS,
                        GPIO_OUT_SET, GPIO_OUT_CLEAR, PLIC_BASE,
@@ -129,14 +136,12 @@ CSR_I_OPS = ["CSRRWI", "CSRRSI", "CSRRCI"]
 SYSTEM_OPS = {"ECALL": "ECALL", "EBREAK": "EBREAK", "WFI": "WFI",
               "ERET": "ERET", "FENCE": "FENCE", "FENCE.I": "FENCE_I",
               "SFENCE.VMA": "SFENCE_VMA"}
-# Specified in the ISA doc for later stages, deliberately not assembled:
-# atomics, crypto.  Base mnemonics; suffixed forms (amoadd.w, ...)
-# are rejected too -- see the prefix check in encode_instr.
-# (Scalar FP was in this list until Stage 4a, SIMD until Stage 4b.)
+# Specified in the ISA doc for a later stage, deliberately not
+# assembled: crypto.  Base mnemonics; suffixed forms are rejected
+# too -- see the prefix check in encode_instr.  (Scalar FP was in
+# this list until Stage 4a, SIMD until Stage 4b, atomics until
+# DECISIONS #21.)
 NOT_YET = (
-    # Atomics
-    "lr", "sc", "amoadd", "amoswap", "amoxor", "amoand", "amoor",
-    "amomin", "amomax", "amominu", "amomaxu",
     # Crypto
     "crc32c", "clmul", "clmulh", "aesenc", "aesdec", "aeskey",
     "sha256msg", "sha256sum",
@@ -734,6 +739,56 @@ def encode_instr(line, pc, labels, line_no):
                       *[parse_vreg(o, line_no) for o in ops],
                       width=width, mask=mask)]
 
+    # Atomics (DECISIONS #21): lr.w/.d rd, (rs1);
+    # sc.w/.d rd, rs2, (rs1); amo<op>.w/.d rd, rs2, (rs1);
+    # optional .aq/.rl/.aqrl (or .aq.rl) after the size.  Address
+    # is exactly (rs1): 0(rs1) accepted, nonzero offset rejected.
+    _atom_parts = mnemonic.split(".")
+    _atom_base = _atom_parts[0]
+    _AMO_BASES = {f"amo{name.lower()}": name for name in FUNCT_AMO}
+    if _atom_base in ("lr", "sc") or _atom_base in _AMO_BASES:
+        if len(_atom_parts) < 2 or _atom_parts[1] not in ("w", "d"):
+            raise AsmError(f"line {line_no}: {mnemonic} needs a "
+                           f".w or .d size suffix")
+        size = _atom_parts[1].upper()
+        aq = rl = False
+        for suffix in _atom_parts[2:]:
+            if suffix == "aq" and not aq:
+                aq = True
+            elif suffix == "rl" and not rl:
+                rl = True
+            elif suffix == "aqrl" and not aq and not rl:
+                aq = rl = True
+            else:
+                raise AsmError(f"line {line_no}: bad atomic "
+                               f"ordering suffix .{suffix} "
+                               f"(want .aq/.rl/.aqrl)")
+        want = 2 if _atom_base == "lr" else 3
+        form = (f"{_atom_base}.{size.lower()} rd, (rs1)"
+                if want == 2 else
+                f"{_atom_base}.{size.lower()} rd, rs2, (rs1)")
+        if len(ops) != want:
+            raise AsmError(f"line {line_no}: {form}")
+        m = re.fullmatch(r"(.*?)\(([^)]+)\)", ops[-1])
+        if not m:
+            raise AsmError(f"line {line_no}: {form}")
+        off = parse_int(m.group(1), labels, line_no) \
+            if m.group(1).strip() else 0
+        if off:
+            raise AsmError(f"line {line_no}: atomic address is "
+                           f"(rs1) exactly, no offset field")
+        rd = parse_reg(ops[0], line_no)
+        rs1 = parse_reg(m.group(2), line_no)
+        if _atom_base == "lr":
+            return [enc_atomic("LR", rd, rs1, size=size,
+                               aq=aq, rl=rl)]
+        rs2 = parse_reg(ops[1], line_no)
+        if _atom_base == "sc":
+            return [enc_atomic("SC", rd, rs1, rs2, size=size,
+                               aq=aq, rl=rl)]
+        return [enc_amo(_AMO_BASES[_atom_base], rd, rs1, rs2,
+                        size=size, aq=aq, rl=rl)]
+
     # core instructions
     if M in FUNCT_R3:
         if len(ops) != 4:
@@ -1030,7 +1085,7 @@ def self_test():
     check(cpu.regs[7] == 0x10, "csrs returns old value (t2=r7)")
     check(cpu.regs[28] == 0x11, "csrc returns old value (t3=r28)")
     check(cpu.regs[29] == 0x01, "sscratch after csrs/csrc (t4=r29)")
-    check(cpu.regs[30] == 0x1013, "csrr sarch = FP+SIMD+paging, VLEN 16 (t5=r30)")
+    check(cpu.regs[30] == 0x1017, "csrr sarch = FP+SIMD+atomics+paging, VLEN 16 (t5=r30)")
     check(cpu.regs[31] == 0x41, "li char literal (t6=r31)")
     check(cpu.regs[19] == 0x48, ".ascii first byte (comment chars in string)")
     check(cpu.regs[20] == 0x21, ".asciz byte after .ascii")
@@ -1046,7 +1101,6 @@ def self_test():
     for bad, why in [("fadd.q f1, f2, f3", "bad FP format suffix rejected"),
                      ("fmadd.d v1, v2, v3, v4, rne", "FMA rm rejected"),
                      ("fadd.d v1, v2, r3", "FP reg required"),
-                     ("amoadd.w a0, a1, (a2)", "atomic rejected"),
                      ("crc32c a0, a1, a2", "crypto rejected"),
                      ("vadd v1, v2, v3", "vector op needs width suffix"),
                      ("addc a0, a1, a2", "addc needs 4 operands")]:
@@ -1140,7 +1194,7 @@ def self_test():
     check(cpu.kregs[2] == 0xFFFF and cpu.kregs[3] == 0,
           "kand/knot via assembler")
     check(cpu.vregs[13] == cpu.vregs[3], "vmv.v pseudo")
-    check(cpu.regs[12] == 0x1013, "sarch SIMD+paging + VLEN 16")
+    check(cpu.regs[12] == 0x1017, "sarch SIMD+atomics+paging + VLEN 16")
     for bad, why in [("vadd.q v1, v2, v3", "bad vector width"),
                      ("vfma.i32 v1, v2, v3", "vfma integer width"),
                      ("vld v1, 8(a0)", "vld offset not multiple of 16"),
@@ -1225,6 +1279,57 @@ def self_test():
         check(False, "should reject redefining a PS/2 symbol")
     except AsmError:
         check(True, "rejects redefining a PS/2 symbol")
+
+    # Atomics (DECISIONS #21): encoding spot-checks incl aq/rl
+    # forms, a lock-style LR/SC loop and AMO round-trip, rejects.
+    words, _ = assemble("lr.w a0, (a1)\nlr.d.aq a0, 0(a1)\n"
+                        "sc.w.rl a2, a3, (a1)\n"
+                        "amoadd.d.aqrl a2, a3, (a1)\n"
+                        "amomaxu.w.aq.rl a2, a3, (a1)\n")
+    check(words[0] == enc_atomic("LR", 10, 11, size="W"),
+          "encode lr.w")
+    check(words[1] == enc_atomic("LR", 10, 11, size="D", aq=True),
+          "encode lr.d.aq")
+    check(words[2] == enc_atomic("SC", 12, 11, 13, size="W",
+                                 rl=True),
+          "encode sc.w.rl")
+    check(words[3] == enc_amo("ADD", 12, 11, 13, aq=True, rl=True),
+          "encode amoadd.d.aqrl")
+    check(words[4] == enc_amo("MAXU", 12, 11, 13, size="W",
+                              aq=True, rl=True),
+          "encode amomaxu.w.aq.rl")
+    cpu, _, res = _run("""
+            li   a0, 0x8000
+            li   a1, 41
+            sd   a1, 0(a0)
+    retry:  lr.d.aq a2, (a0)
+            addi a2, a2, 1
+            sc.d.rl a3, a2, (a0)
+            bnez a3, retry
+            li   a4, 100
+            amoadd.d a5, a4, (a0)
+            ld   a6, 0(a0)
+            amoswap.w a7, a4, (a0)
+            lw   s2, 0(a0)
+            ebreak
+    """)
+    check(res == "ebreak" and cpu.regs[13] == 0
+          and cpu.regs[15] == 42 and cpu.regs[16] == 142
+          and cpu.regs[17] == 142 and cpu.regs[18] == 100,
+          "lr/sc loop + amoadd.d/amoswap.w via assembler")
+    for bad, why in [("lr a0, (a1)", "lr needs .w/.d"),
+                     ("lr.q a0, (a1)", "bad atomic size"),
+                     ("lr.d.xx a0, (a1)", "bad ordering suffix"),
+                     ("lr.d.aq.aq a0, (a1)", "duplicate .aq"),
+                     ("sc.d a0, (a1)", "sc needs rs2"),
+                     ("amoadd.d a0, a1, 8(a2)", "atomic offset"),
+                     ("amoadd.d a0, a1, a2", "atomic needs (rs1)"),
+                     ("amodiv.d a0, a1, (a2)", "unknown amo op")]:
+        try:
+            assemble(bad)
+            check(False, f"should reject: {why}")
+        except AsmError:
+            check(True, f"rejects {why}")
 
     print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
     return n

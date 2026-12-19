@@ -31,8 +31,11 @@
 --     store-to-load forwarded bytes over the D-cache data; stores
 --     write the cache/memory only at commit.  MMIO loads/stores are
 --     serialised at commit (no speculative UART side effects).
---     CACHE/FENCE.I/CSR/SYSTEM are serialising: dispatch and fetch
---     stop behind them and they execute at the commit head.
+--     CACHE/FENCE.I/CSR/SYSTEM and LR/SC/AMO atomics are
+--     serialising: dispatch and fetch stop behind them and they
+--     execute at the commit head (DECISIONS #21; for atomics that
+--     is a full barrier, stronger than aq/rl/seq-cst, and makes
+--     reservation state purely architectural).
 --   * Caches unchanged from Stage 1.5: split 8 KiB I/D, 128 sets x
 --     2 ways x 32-byte lines, LRU, D write-back/write-allocate.
 --     Miss handling is still blocking for the memory port (no
@@ -55,7 +58,10 @@
 -- split 16-entry I/D TLBs with a hardware walker reading PTEs
 -- through the D-cache, SFENCE.VMA flush-all, U/SUM/MXR rules, A/D
 -- fault-to-OS, PMP on the physical address (DECISIONS #16).
--- Honest scope: atomics/crypto trap illegal (later stages).
+-- Atomics (19 Dec 2026, DECISIONS #21): LR/SC/AMO .W/.D with
+-- aq/rl bits, 32-byte reservation granule, RAM-only (MMIO
+-- access-faults), serialised at commit as above.
+-- Honest scope: crypto traps illegal (later stage).
 -- SoC map decoded in-core (DECISIONS #10/#17/#19): RAM [0, 256 KiB),
 -- UART 0x10000000, timer 0x10001000, GPIO 0x10002000, PLIC
 -- 0x10003000, SD-over-SPI 0x10005000 (512-byte buffer window at
@@ -251,9 +257,32 @@ architecture rtl of f64_core is
   function is_branch_op(op : integer) return boolean is
   begin return op >= 16#28# and op <= 16#2D#; end function;
 
-  -- SYSTEM / CSR / CACHE: serialising, execute at commit head.
+  -- SYSTEM / CSR / CACHE / LR / SC / AMO: serialising, execute
+  -- at commit head.
   function is_serial_op(op : integer) return boolean is
-  begin return op >= 16#40# and op <= 16#47#; end function;
+  begin return op >= 16#40# and op <= 16#4A#; end function;
+
+  -- Atomic encoding validity (DECISIONS #21): funct[9:7] size
+  -- 2=.W, 3=.D (else illegal), funct[6] aq, [5] rl, [4:0]
+  -- operation (LR/SC must be 0, LR rs2 field must be 0, AMO
+  -- operation 0..8).  aq/rl any combination is legal.
+  function atomic_valid(instr : std_logic_vector(31 downto 0))
+    return boolean is
+    variable op : integer := op_of(instr);
+  begin
+    if instr(9 downto 7) /= "010" and instr(9 downto 7) /= "011" then
+      return false;
+    elsif op = 16#48# then
+      return instr(4 downto 0) = "00000"
+         and instr(14 downto 10) = "00000";
+    elsif op = 16#49# then
+      return instr(4 downto 0) = "00000";
+    elsif op = 16#4A# then
+      return to_integer(unsigned(instr(4 downto 0))) <= 8;
+    else
+      return false;
+    end if;
+  end function;
 
   function mem_size_of(op : integer) return natural is
   begin
@@ -1727,6 +1756,12 @@ architecture rtl of f64_core is
       else
         return 2;
       end if;
+    elsif op >= 16#48# and op <= 16#4A# then
+      if atomic_valid(instr) then
+        return 1;                                    -- LR/SC/AMO
+      else
+        return 0;
+      end if;
     elsif op >= 16#41# and op <= 16#46# then
       return 1;                                      -- CSR ops
     else
@@ -1943,7 +1978,8 @@ begin
       is_load      : boolean;
       is_store     : boolean;
       lsq          : integer range -1 to LSQ_N - 1;
-      src_val      : u64;        -- serialising operand (CSR/CACHE rs1)
+      src_val      : u64;        -- serialising operand (CSR/CACHE/atomic rs1)
+      src2_val     : u64;        -- atomic rs2 operand (SC/AMO)
       mmio         : boolean;    -- load/store to UART, acts at commit
       addr         : u64;
       size         : natural range 1 to 16;
@@ -1964,7 +2000,8 @@ begin
        result => (others => '0'), trap => false,
        cause => (others => '0'), tval => (others => '0'),
        serial => false, is_load => false, is_store => false, lsq => -1,
-       src_val => (others => '0'), mmio => false,
+       src_val => (others => '0'), src2_val => (others => '0'),
+       mmio => false,
        addr => (others => '0'), size => 8, sign => false,
        mem_missed => false, pred_next => (others => '0'),
        pred_ghr => 0, is_cond => false);
@@ -2074,6 +2111,10 @@ begin
     variable cycle_v    : u64 := (others => '0');
     variable time_v     : u64 := (others => '0');
     variable instret_v  : u64 := (others => '0');
+    -- LR reservation (DECISIONS #21): valid + physical line base
+    -- (32-byte granule).  Architectural, updated only at commit.
+    variable res_valid_v : boolean := false;
+    variable res_line_v  : u64 := (others => '0');
     variable halted_v   : boolean := false;
     variable halt_pc_v  : u64 := (others => '0');
     variable cause_v    : u64 := (others => '0');
@@ -2532,6 +2573,7 @@ begin
     procedure trap_dispatch(cause : u64; tval : u64; epc : u64;
                             vector_index : natural) is
     begin
+      res_valid_v := false;      -- trap/irq entry loses reservation
       sepc_v := epc;
       scause_v := cause;
       stval_v := tval;
@@ -2698,6 +2740,10 @@ begin
       variable way, victim, set : natural;
       variable tstatus : integer;
       variable tpa : u64;
+      variable a_size : natural;
+      variable a_old, a_src, a_new, a_res : u64;
+      variable a_line : line_t;
+      variable a_success : boolean;
       procedure resume_commit is
       begin
         commit_pop;
@@ -2752,6 +2798,7 @@ begin
                 do_illegal;
               else
                 -- SPP = 1 -> U, SPP = 0 -> S (ISA polarity)
+                res_valid_v := false;  -- ERET loses reservation
                 mode_s_v := sstatus_v(2) = '0';
                 sstatus_v(0) := sstatus_v(1);                -- SIE<-SPIE
                 sstatus_v(1) := '1';                         -- SPIE<-1
@@ -2796,8 +2843,8 @@ begin
           when 16#C01# => csr_old := time_v; csr_ro := true; csr_sup := false;
           when 16#C02# => csr_old := instret_v; csr_ro := true; csr_sup := false;
           when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
-          when 16#F15# => csr_old := to_unsigned(16#1013#, 64); csr_ro := true; csr_sup := false;
-            -- sarch: FP+SIMD+paging present, VLEN 16 (Stage 5)
+          when 16#F15# => csr_old := to_unsigned(16#1017#, 64); csr_ro := true; csr_sup := false;
+            -- sarch: FP+SIMD+atomics+paging, VLEN 16 (#21)
           when others => csr_known := false;
         end case;
         if op >= 16#44# then
@@ -2832,7 +2879,7 @@ begin
           rob_v(rob_head_v).result_ready := true;
           resume_commit;
         end if;
-      else                                                   -- CACHE
+      elsif op = 16#47# then                                 -- CACHE
         if funct15 > 2 then
           resume_commit;                    -- other selectors: NOP
         else
@@ -2850,6 +2897,10 @@ begin
           elsif tpa >= to_unsigned(RAM_SIZE, 64) then
             resume_commit;                  -- non-RAM: NOP
           else
+          if funct15 /= 0 and res_valid_v
+             and shift_right(tpa, 5) = shift_right(res_line_v, 5) then
+            res_valid_v := false;  -- invalidate/flush reserved line
+          end if;
           cache_lookup(1, tpa, hit, way, victim, set);
           if hit and dc_dirty_v(set, way) and funct15 /= 1 then
             -- clean/flush of a dirty line: write back first, then
@@ -2871,6 +2922,188 @@ begin
             end if;
             resume_commit;
           end if;
+          end if;
+        end if;
+      else
+        -- LR/SC/AMO (DECISIONS #21), serialised at the commit
+        -- head: older stores have committed, nothing younger has
+        -- dispatched, so this is a full barrier (stronger than
+        -- aq/rl and plain-AMO seq-cst under TSO) and the
+        -- reservation update is precise.  Check order mirrors
+        -- the golden model: encoding, alignment, paging+PMP
+        -- (LR read; SC write; AMO read then write), RAM-only
+        -- bus decode (MMIO access-faults, no side effect).
+        if not atomic_valid(e.instr) then
+          do_illegal;
+        else
+          if e.instr(9 downto 7) = "010" then a_size := 4;
+          else a_size := 8; end if;
+          if (a_size = 4 and e.src_val(1 downto 0) /= "00")
+             or (a_size = 8 and e.src_val(2 downto 0) /= "000") then
+            if op = 16#48# then
+              do_trap(to_unsigned(4, 64), e.src_val);
+            else
+              do_trap(to_unsigned(6, 64), e.src_val);
+            end if;
+          else
+            tstatus := 0;
+            tpa := e.src_val;
+            if op /= 16#49# then
+              translate_req(1, e.src_val, tstatus, tpa);
+            end if;
+            if tstatus = 2 then
+              action := 1;                  -- walk in flight
+            elsif tstatus = 1 then
+              do_trap(to_unsigned(13, 64), e.src_val);
+            elsif op /= 16#49#
+                  and (pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                                 tpa, 0)
+                       or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                                    tpa + to_unsigned(a_size - 1, 64),
+                                    0)) then
+              do_trap(to_unsigned(5, 64), e.src_val);
+            else
+              if op /= 16#48# then
+                translate_req(2, e.src_val, tstatus, tpa);
+              end if;
+              if tstatus = 2 then
+                action := 1;                -- walk in flight
+              elsif tstatus = 1 then
+                do_trap(to_unsigned(15, 64), e.src_val);
+              elsif op /= 16#48#
+                    and (pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                                   tpa, 1)
+                         or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                                      tpa
+                                        + to_unsigned(a_size - 1, 64),
+                                      1)) then
+                do_trap(to_unsigned(7, 64), e.src_val);
+              elsif tpa >= to_unsigned(RAM_SIZE, 64) then
+                if op = 16#48# then
+                  do_trap(to_unsigned(5, 64), e.src_val);
+                else
+                  do_trap(to_unsigned(7, 64), e.src_val);
+                end if;
+              else
+                cache_lookup(1, tpa, hit, way, victim, set);
+                if not hit then
+                  if cstate_v = C_IDLE then
+                    if not e.mem_missed then
+                      dc_misses_v := dc_misses_v + 1;
+                      rob_v(rob_head_v).mem_missed := true;
+                    end if;
+                    start_dfill(tpa, set, victim);
+                  end if;
+                  action := 1;              -- fill, then retry head
+                else
+                  if not e.mem_missed then
+                    dc_hits_v := dc_hits_v + 1;
+                  end if;
+                  if way = 0 then dc_lru_v(set) := 1;
+                  else dc_lru_v(set) := 0; end if;
+                  a_line := dc_data_v(set, way);
+                  a_old := (others => '0');
+                  for i in 0 to 7 loop
+                    if i < a_size then
+                      a_old(i * 8 + 7 downto i * 8) := unsigned(
+                        a_line((to_integer(tpa(4 downto 0)) + i) * 8 + 7
+                               downto
+                               (to_integer(tpa(4 downto 0)) + i) * 8));
+                    end if;
+                  end loop;
+                  if a_size = 4 then
+                    a_src := resize(e.src2_val(31 downto 0), 64);
+                  else
+                    a_src := e.src2_val;
+                  end if;
+                  a_new := a_src;
+                  if op = 16#48# then                    -- LR
+                    res_valid_v := true;
+                    res_line_v := shift_left(
+                      shift_right(tpa, 5), 5);
+                    if a_size = 4 then
+                      a_res := sext32(a_old(31 downto 0));
+                    else
+                      a_res := a_old;
+                    end if;
+                  elsif op = 16#49# then                 -- SC
+                    a_success := res_valid_v
+                      and shift_right(tpa, 5)
+                          = shift_right(res_line_v, 5);
+                    res_valid_v := false;  -- any SC consumes it
+                    if a_success then
+                      a_res := (others => '0');
+                      for i in 0 to 7 loop
+                        if i < a_size then
+                          a_line((to_integer(tpa(4 downto 0)) + i) * 8 + 7
+                                 downto
+                                 (to_integer(tpa(4 downto 0)) + i) * 8)
+                            := std_logic_vector(
+                                 a_src(i * 8 + 7 downto i * 8));
+                        end if;
+                      end loop;
+                      dc_data_v(set, way) := a_line;
+                      dc_dirty_v(set, way) := true;
+                    else
+                      a_res := to_unsigned(1, 64);
+                    end if;
+                  else                                   -- AMO
+                    case to_integer(unsigned(e.instr(4 downto 0))) is
+                      when 0 => a_new := a_old + a_src;      -- ADD
+                      when 1 => a_new := a_src;              -- SWAP
+                      when 2 => a_new := a_old xor a_src;    -- XOR
+                      when 3 => a_new := a_old and a_src;    -- AND
+                      when 4 => a_new := a_old or a_src;     -- OR
+                      when 5 =>                              -- MIN
+                        if (a_size = 4
+                            and signed(a_old(31 downto 0))
+                                < signed(a_src(31 downto 0)))
+                           or (a_size = 8
+                               and signed(a_old) < signed(a_src)) then
+                          a_new := a_old;
+                        end if;
+                      when 6 =>                              -- MAX
+                        if (a_size = 4
+                            and signed(a_old(31 downto 0))
+                                > signed(a_src(31 downto 0)))
+                           or (a_size = 8
+                               and signed(a_old) > signed(a_src)) then
+                          a_new := a_old;
+                        end if;
+                      when 7 =>                              -- MINU
+                        if a_old < a_src then a_new := a_old; end if;
+                      when others =>                         -- MAXU
+                        if a_old > a_src then a_new := a_old; end if;
+                    end case;
+                    if a_size = 4 then
+                      a_new := resize(a_new(31 downto 0), 64);
+                      a_res := sext32(a_old(31 downto 0));
+                    else
+                      a_res := a_old;
+                    end if;
+                    for i in 0 to 7 loop
+                      if i < a_size then
+                        a_line((to_integer(tpa(4 downto 0)) + i) * 8 + 7
+                               downto
+                               (to_integer(tpa(4 downto 0)) + i) * 8)
+                          := std_logic_vector(
+                               a_new(i * 8 + 7 downto i * 8));
+                      end if;
+                    end loop;
+                    dc_data_v(set, way) := a_line;
+                    dc_dirty_v(set, way) := true;
+                    if res_valid_v
+                       and shift_right(tpa, 5)
+                           = shift_right(res_line_v, 5) then
+                      res_valid_v := false;
+                    end if;
+                  end if;
+                  rob_v(rob_head_v).result := resize(a_res, 128);
+                  rob_v(rob_head_v).result_ready := true;
+                  resume_commit;
+                end if;
+              end if;
+            end if;
           end if;
         end if;
       end if;
@@ -3514,7 +3747,8 @@ begin
           set_result128(vres_v.result);
         end if;
       else
-        -- Atomics/crypto/reserved: illegal until later stages.
+        -- Crypto/reserved: illegal until later stages.  (Atomics
+        -- are serialising and never reach the IQ.)
         set_illegal;
       end if;
       if not keep_iq then
@@ -3534,6 +3768,8 @@ begin
     variable way_v, victim_v, set_v : natural;
     variable line_v : line_t;
     variable raw_v : u64;
+    variable raw2_v : u64;
+    variable cap_stall_v : boolean;
     variable lane_a_v, lane_b_v : integer range -1 to IQ_N - 1;
     variable lane_a_seq_v, lane_b_seq_v : natural;
     variable ready_v : boolean;
@@ -3573,6 +3809,7 @@ begin
         pmpaddr_v := (others => (others => '0'));
         cycle_v := (others => '0'); time_v := (others => '0');
         instret_v := (others => '0');
+        res_valid_v := false; res_line_v := (others => '0');
         halted_v := false; halt_pc_v := (others => '0');
         cause_v := (others => '0');
         pc_fetch_v := (others => '0');
@@ -3831,6 +4068,11 @@ begin
                 end loop;
                 dc_data_v(set_v, way_v) := line_v;
                 dc_dirty_v(set_v, way_v) := true;
+                if res_valid_v
+                   and shift_right(e_v.addr, 5)
+                       = shift_right(res_line_v, 5) then
+                  res_valid_v := false;  -- store to reserved line
+                end if;
                 commit_pop;
                 committed_v := committed_v + 1;
               elsif cstate_v = C_IDLE then
@@ -3980,25 +4222,50 @@ begin
              and lsq_free_v = -1 then
             exit;
           end if;
-          -- Serialising operand (CSR register form / CACHE address)
-          -- must be capturable now; dispatch waits for its producer.
+          -- Serialising operands (CSR register form / CACHE
+          -- address / atomic rs1, plus atomic rs2 for SC/AMO)
+          -- must be capturable now; dispatch waits for producers.
+          -- Captured before the RAT update below, so rd = rs1/rs2
+          -- reads the old value, as program order requires.
           raw_v := (others => '0');
+          raw2_v := (others => '0');
+          cap_stall_v := false;
           if not fq_e_v.ffault and is_serial_op(op_v)
              and ((op_v >= 16#41# and op_v <= 16#43#)
-                  or op_v = 16#47#) then
-            src_reg_v := to_integer(unsigned(fq_e_v.instr(19 downto 15)));
-            if src_reg_v = 0 then
-              raw_v := (others => '0');
-            elsif rat_valid_v(src_reg_v) then
-              if rob_v(rat_tag_v(src_reg_v)).result_ready then
-                raw_v := rob_v(rat_tag_v(src_reg_v)).result
-                           (63 downto 0);
-              else
-                exit;   -- producer not done yet
+                  or op_v >= 16#47#) then
+            for cap in 1 to 2 loop
+              if cap = 1 or op_v = 16#49# or op_v = 16#4A# then
+                if cap = 1 then
+                  src_reg_v := to_integer(
+                    unsigned(fq_e_v.instr(19 downto 15)));
+                else
+                  src_reg_v := to_integer(
+                    unsigned(fq_e_v.instr(14 downto 10)));
+                end if;
+                if src_reg_v = 0 then
+                  null;                      -- value 0
+                elsif rat_valid_v(src_reg_v) then
+                  if rob_v(rat_tag_v(src_reg_v)).result_ready then
+                    if cap = 1 then
+                      raw_v := rob_v(rat_tag_v(src_reg_v)).result
+                                 (63 downto 0);
+                    else
+                      raw2_v := rob_v(rat_tag_v(src_reg_v)).result
+                                  (63 downto 0);
+                    end if;
+                  else
+                    cap_stall_v := true;     -- producer not done
+                  end if;
+                elsif cap = 1 then
+                  raw_v := regs_v(src_reg_v);
+                else
+                  raw2_v := regs_v(src_reg_v);
+                end if;
               end if;
-            else
-              raw_v := regs_v(src_reg_v);
-            end if;
+            end loop;
+          end if;
+          if cap_stall_v then
+            exit;
           end if;
           -- allocate ROB entry
           e_v := ROB_EMPTY;
@@ -4022,6 +4289,7 @@ begin
             e_v.done := true;       -- executes at commit head
             e_v.write_rd := writes_rd(fq_e_v.instr);
             e_v.src_val := raw_v;
+            e_v.src2_val := raw2_v;
           else
             e_v.write_rd := writes_rd(fq_e_v.instr);
             e_v.write_fp := dest_kind(fq_e_v.instr) = 2;

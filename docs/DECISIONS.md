@@ -710,3 +710,96 @@ model and host TX bytes leave on `tx_valid`/`tx_data`.
   Cranelift backend + LenaOS BSP (see masterplan §6.3/§6.4;
   Cranelift assessment: proper `f64-unknown-none` triple,
   flat-binary first, atomics before `alloc`).
+
+## #21 Atomics LR/SC/AMO (19 Dec 2026, flagged for Jeff)
+
+Jeff approved the sequence atomics → `alloc` → BSP → Stage 6 →
+LenaOS compiling (pause before the inference accelerator), so
+atomics land now, ahead of the Cranelift `alloc` gate. ISA §12
+fixed the opcodes (LR `0x48`, SC `0x49`, AMO `0x4A`), R format,
+`funct[9:7]` size, `funct[6]` acquire, `funct[5]` release,
+`funct[4:0]` operation, cache-line reservation granule, TSO with
+plain AMOs sequentially consistent. The corners below were open
+and are decided as the smallest sensible reversible options —
+**flagged for Jeff**, each is a small change in model+RTL+assembler
+if he wants it otherwise.
+
+- **Size/operation encodings.** Size code is log2 bytes: `2` =
+  `.W` (4 bytes), `3` = `.D` (8 bytes); every other code traps
+  illegal. AMO operations: ADD 0, SWAP 1, XOR 2, AND 3, OR 4,
+  MIN 5, MAX 6, MINU 7, MAXU 8; 9–31 illegal. LR/SC operation
+  field must be 0 and the LR `rs2` field must be 0 (reserved
+  fields zero, §4.1). Any aq/rl combination is legal on any
+  atomic. *Flagged: size-code and operation numbering are new
+  frozen encodings the Cranelift backend will bake in.*
+- **`.W` semantics.** The old word sign-extends into `rd` (as
+  LW/W-ops do); the store touches only the low 4 bytes, the
+  upper word of the 8-byte slot is preserved; MIN/MAX compare
+  as signed 32-bit, MINU/MAXU unsigned 32-bit. SC.W likewise
+  stores only the low 4 bytes of `rs2`. *Flagged: sign-extend
+  vs zero-extend was open; sign-extend chosen for consistency
+  with the rest of the W family.*
+- **SC result.** `rd` = 0 on success, **1 on failure** (the
+  only failure value; no other status codes). A failed SC
+  stores nothing. Every SC attempt that passes its checks
+  consumes the reservation, success or failure.
+- **Reservation invalidation (deterministic, no spurious
+  failure).** One reservation per hart: the physical 32-byte
+  D-cache line of the LR. It is lost on: any committed store
+  (scalar/FP/vector, this hart included) to the same physical
+  line; an AMO to the same line; any SC attempt; CACHE
+  invalidate/flush of the line (clean keeps it); trap or
+  interrupt entry; ERET. It survives loads, FENCE, stores/AMOs
+  to other lines, and D-cache eviction of the line. An SC whose
+  reservation survived always succeeds — stronger than the
+  bounded-retry guarantee in §12, and what makes single-core
+  lock loops and the trace diff deterministic. A future second
+  core must add coherence invalidation on other-hart stores to
+  the line; the architectural rule above is written so that is
+  an addition, not a change. *Flagged: same-hart store losing
+  the reservation is the strict choice (RISC-V leaves it
+  implementation-defined); it is also the choice that makes
+  LR;store;SC fail identically in model and RTL.*
+- **Checks and trap order.** Encoding (illegal) → natural
+  alignment (LR misaligned-load cause 4, SC/AMO
+  misaligned-store cause 6, `stval` = address; deterministic
+  trap, never emulated — atomics do not get the §6
+  trap-and-emulate path) → paging then PMP (LR needs read;
+  SC needs write; AMO needs read then write, a read denial
+  reporting the load causes 5/13 and a write or D-bit denial
+  the store causes 7/15; A-bit required as for any access) →
+  bus decode. A failed SC still takes all of these faults.
+  Precise: no partial state on any trap, `rd` unwritten.
+- **MMIO atomics trap.** Atomics are RAM-only: any SoC/MMIO,
+  boot-ROM or out-of-RAM address access-faults (LR cause 5,
+  SC/AMO cause 7) with no side effect — no UART TX, no PLIC
+  claim, no SD command can be triggered atomically. *Flagged:
+  if a future device wants atomic doorbells, that is a new
+  decision, not an extension of this one.*
+- **Ordering / implementation.** TSO as §12; plain AMOs
+  seq-cst. The RTL serialises atomics at the commit head like
+  CSR/CACHE/SYSTEM (dispatch and fetch stop behind them), which
+  is a full barrier — stronger than aq/rl requires — so
+  ordering is trivially honoured and reservation state is
+  purely architectural. The cost is throughput (an atomic
+  drains the ROB); a pipelined LSQ atomic is FPGA-stage work
+  if LenaOS lock traffic ever shows it matters. The golden
+  model is single-threaded in-order, trivially TSO.
+- **Discovery.** `sarch` bit2 (atomics) now set: `sarch` =
+  `0x1017` (FP + SIMD + atomics + paging, VLEN 16).
+- **Assembler.** `lr.w/lr.d rd, (rs1)`, `sc.w/sc.d rd, rs2,
+  (rs1)`, `amo<op>.w/.d rd, rs2, (rs1)`, optional `.aq`/`.rl`/
+  `.aqrl` (or `.aq.rl`) after the size. Address is exactly
+  `(rs1)` (`0(rs1)` accepted, nonzero offset rejected — no
+  offset field).
+- **Verification (19 Dec 2026).** Full `tests/run-tests.sh`
+  pass: golden model 631 checks, assembler 112, instruction
+  suite 301 (166/174 base mnemonics implemented, 95.4%; atomics
+  move from defined-not-implemented to implemented, only crypto
+  remains), 80 directed GHDL programs (6 new atomic: LR/SC/AMO
+  incl. register aliasing, reservation loss, all AMO ops .W/.D,
+  traps, paging, trap/interrupt between LR and SC)
+  commit-trace-exact, 24 randomised programs / 7,131 commits and
+  8 randomised paging programs / 4,396 commits (both extended
+  with LR/SC/AMO) plus 8 SoC randomised / 4,160 commits, all
+  trace-exact against the golden model.

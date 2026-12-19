@@ -97,9 +97,10 @@ synthesis or timing closure has been attempted.
   loads/stores compute their address speculatively but the UART
   side effect is serialised at commit over one registered port
   cycle — no speculative RX consumption or TX byte. CACHE, FENCE.I,
-  CSR and SYSTEM are serialising: fetch and dispatch stop behind
-  them and they execute at the commit head, so CSR/mode/PMP/cache
-  state they see is exactly program-order.
+  CSR, SYSTEM and LR/SC/AMO atomics are serialising: fetch and
+  dispatch stop behind them and they execute at the commit head,
+  so CSR/mode/PMP/cache/reservation state they see is exactly
+  program-order.
 - **Caches (unchanged geometry from Stage 1.5).** Split I/D, each
   8 KiB: 128 sets × 2 ways × 32-byte lines, LRU, tag =
   address[63:12]. D-cache write-back, write-allocate, dirty-victim
@@ -157,7 +158,7 @@ synthesis or timing closure has been attempted.
 - **CSRs.** As Stage 2 (`fcsr`, `sstatus`, `sie`, `stvec`,
   `sscratch`, `sepc`, `scause`, `stval`, `sip`, `stimecmp`, `ptbr`,
   PMP CSRs, `cycle`/`time`/`instret`, `hartid` = 0, `sarch` =
-  0x1003, `fcsr` gated on FS), now
+  0x1017, `fcsr` gated on FS), now
   read/written serially at commit, so counter reads see the count
   as of the commit cycle. Unknown CSR, write to a read-only CSR and
   U-mode access to supervisor CSRs trap illegal. `cycle`/`time`
@@ -165,7 +166,7 @@ synthesis or timing closure has been attempted.
 - **ISA coverage.** All integer ops in the golden model, including
   MUL/divide corners, rotates, CLZ/CTZ/POPCNT, MIN/MAX, REV8, W ops,
   ALU_R3, all load/store widths, branches, JAL/JALR (no target
-  bit-clearing), plus scalar FP and SIMD (below). Atomics, crypto
+  bit-clearing), plus scalar FP, SIMD and atomics (below). Crypto
   and reserved encodings trap illegal (cause 2, `stval` =
   instruction bits).
 - **Scalar FP (Stage 4a).** Binary32 + binary64 in the low half of
@@ -204,7 +205,20 @@ synthesis or timing closure has been attempted.
   never faults; no vector MMIO). Flags and FS/VS-Dirty update
   only at commit, as scalar FP. Vector instructions trap illegal
   while VS = 0; FP-width vector arithmetic also requires FS ≠ 0;
-  `sarch` reads 0x1003.
+  `sarch` reads 0x1017.
+- **Atomics (DECISIONS #21).** LR/SC/AMO .W/.D with aq/rl bits,
+  serialised at the commit head (full barrier, stronger than
+  aq/rl/seq-cst under TSO; an atomic drains the ROB — pipelined
+  LSQ atomics are FPGA-stage work). Operands are captured at
+  dispatch, waiting for producers, so rd = rs1/rs2 reads the old
+  value. Reservation is one physical 32-byte line, architectural,
+  updated only at commit: lost on a committed store/AMO to the
+  line, any SC attempt, CACHE invalidate/flush of the line,
+  trap/interrupt entry and ERET; no spurious SC failure.
+  Encoding/alignment/paging/PMP/bus checks mirror the golden
+  model in that order; atomics are RAM-only (MMIO
+  access-faults, no side effect) and a D-cache miss fills then
+  retries the head entry. `sarch` bit2 set.
 
 ## Commit trace (simulation only)
 
@@ -301,7 +315,7 @@ is exactly what the non-blocking cache/LSQ work would then be for.
   no loop predictor. Speculative GHR/fetch state from wrong paths
   is restored on mispredict; trap/interrupt flushes leave predictor
   state polluted, which is harmless.
-- **No atomics/crypto** (trap illegal), **no DDR/HDMI/Ethernet**
+- **No crypto** (traps illegal), **no DDR/HDMI/Ethernet**
   yet (Stage 6a/6b/6c are timer/GPIO/PLIC/boot-ROM header,
   SD-over-SPI and PS/2 in simulation only; `mtime` ticks per clock here,
   per retired instruction in the golden model, so exact values
@@ -329,7 +343,7 @@ python3 tools/ghdl_harness.py --hex rtl/tests/uart_hello_echo.hex \
 
 GHDL is taken from `$GHDL`, else `~/workspace/tools/ghdl/root/usr/bin/ghdl`,
 else `ghdl` on PATH. The self-test regenerates the directed programs
-under `rtl/tests/` and runs 74 of them: the 21 Stage 1–2 programs
+under `rtl/tests/` and runs 80 of them: the 21 Stage 1–2 programs
 (ALU/branch/load-store/call, trap+ERET, PMP, UART, timer/software/
 external interrupts, vectored traps, WFI, locked PMP, CSR rules,
 misaligned fetch, cache write-back/clean/invalidate/flush, LRU
@@ -360,17 +374,19 @@ MMIO, paging-mapped MMIO) plus 10 Stage 6b SD programs
 empty slot, PLIC source-3 interrupt, poll/BUSY, wrong-path
 MMIO, paging-mapped MMIO, MMIO faults, buffer widths) plus 4
 Stage 6c PS/2 programs (kbd/mouse pop+TX, overflow/W1C/reset,
-PLIC sources 4/5, MMIO faults). It then
+PLIC sources 4/5, MMIO faults) plus 6 atomic programs (LR/SC/AMO
+basic, reservation loss, all AMO ops .W/.D, traps, paging,
+trap/interrupt between LR and SC). It then
 runs randomised
-safe integer+FP+SIMD programs (fixed seeds, FS+VS enabled and v
+safe integer+FP+SIMD+atomic programs (fixed seeds, FS+VS enabled and v
 registers seeded with interesting constants, conflicting scratch
 bases so cache sets collide and lines evict, occasional
 `CACHE clean/flush` and `FENCE.I`, no traps/MMIO; fcsr and a mask
 register read back at the end) and compares all 32 registers
 **and the full commit trace** against `golden/f64_model.py`
-stepping. Standard suite: 24 randomised programs, 6,933 commits
-traced; `--random 48`: 13,817 commits. Plus 8 randomised paging
-programs (4,604 commits) and 8 randomised SoC programs (4,160
+stepping. Standard suite: 24 randomised programs, 7,131 commits
+traced. Plus 8 randomised paging
+programs (4,396 commits) and 8 randomised SoC programs (4,160
 commits, deterministic subset: no `mtime` reads, SD commands
 settled via timer/WFI), all commit-trace-exact.
 Each GHDL run takes about a second of wall time, mostly simulator

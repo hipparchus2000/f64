@@ -254,7 +254,7 @@ weaker Rust orderings compile to seq-cst. Atomic gate PASS on
 golden model 19 Dec 2026: amoadd counter ×1000, CAS i32 ×100,
 sub-word RMW/CAS neighbours untouched, UART "Atomic gate ok",
 instret 9912; gates 1–3 re-pass. Backend is alloc-ready; the
-`alloc` build-std gate itself is the next step.
+`alloc` build-std gate itself is done (alloc state below).
 
 ## 9. Slice gates
 
@@ -305,6 +305,40 @@ instret 9912; gates 1–3 re-pass. Backend is alloc-ready; the
   LR/SC/AMO → `alloc` → BSP → Stage 6 remainder → LenaOS
   compiling → **pause before the inference accelerator** until
   Jeff says go.
+
+### Alloc state (19 Dec 2026)
+
+- `core` + `alloc` + `compiler_builtins` build via
+  `-Z build-std=core,alloc,compiler_builtins
+  -Z build-std-features=compiler-builtins-mem` through the f64
+  backend (the feature exports C mem*; without it they stay
+  Rust-mangled and the flat link fails undefined). Gate crate
+  `f64-toolchain/hello-alloc/`: 256 KiB static BSS arena
+  GlobalAlloc (address-ordered free list, split + coalesce,
+  alignment to 4096, AtomicBool spinlock — not
+  interrupt-reentrant), OOM -> null -> alloc error handler
+  prints `alloc error` and spins. Vec/String format!/Box/
+  BTreeMap/Arc/drop-order/memcpy-heavy/unaligned/reuse checks
+  exact on the golden model, UART ends `Alloc gate ok`,
+  instret 7024203.
+- Two backend fixes the gate proved (wasmtime51 fork 99e7cdd1):
+  function alignment minimum is 8 (inline-constant pools are
+  8-byte-offset within the function and strict-LDed; a 4-mod-8
+  function base traps), and CLIF accesses without the `aligned`
+  flag may be unaligned — core does unaligned word reads — so
+  emit now does runtime alignment dispatch (fast single access
+  when naturally aligned, byte assembly otherwise) instead of
+  relying on trap-and-emulate. cg_clif marking provably-aligned
+  places `aligned` is the recorded optimisation path.
+  Regressions: gates 1/2/3/atomic PASS, instret
+  342/10494/1444/10064 (dispatch overhead).
+- Sequence: alloc done -> BSP -> Stage 6 remainder -> LenaOS
+  compiling -> pause before inference accelerator. LenaOS
+  prerequisites: decision #7 (rustc fork vs riscvshape
+  interim), f64 inline asm via cg_clif, ELF/linker or
+  flat-linker growth with BSP BSS zeroing, std/pal scope
+  (likely no_std+alloc + own runtime), heap from BSP memory
+  map.
 
 ## 10. Decisions needing Jeff
 

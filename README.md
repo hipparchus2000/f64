@@ -35,18 +35,25 @@ wired), GPIO (out/oe/in/IRQ/set/clear), multicore-shaped
 PLIC-like external interrupt controller (priorities,
 per-context enable/threshold, claim/complete; four contexts
 shaped, context 0 wired; sources UART RX + GPIO + SD ready + PS/2 kbd/mouse),
-the existing UART and a read-only boot-ROM header stub — MMIO
-map in DECISIONS #17/#19/#20, flagged for Jeff, simulation only.
+the existing UART and the boot ROM — MMIO
+map in DECISIONS #17/#19/#20/#26, flagged for Jeff, simulation only.
 Stage 6d (DECISIONS #24): RAM sized 256 MiB DDR-class at 0 with a
 read-only DDR discovery stub at `0x10007000` (status/size/base),
 sparse simulation storage in model and testbench, `RAM_SIZE_BYTES`
 RTL generic (legacy 256 KiB default for directed fault tests);
-no Ethernet/audio/boot-ROM contents yet. Stage 6e (DECISIONS
+Stage 6e (DECISIONS
 #25): HDMI framebuffer display at `0x10008000` — shadow-latched
 mode registers (default 1280x720 XRGB8888, FB 16 MiB; RGB565
 also), scanout from physical RAM (not D-cache coherent, software
 cache-cleans), vsync sticky + PLIC source 6, frame counter and
-FNV-1a frame hash; no TMDS encoding yet (FPGA stage). Sv39-style paging: `ptbr` mode/ASID/root,
+FNV-1a frame hash; no TMDS encoding yet (FPGA stage).
+Stage 6f (DECISIONS #26): boot ROM image (928 bytes, generated
+from `boot/boot.s`) at `0x20000000` — reset vector at its base,
+header v2 (magic/version/RAM size/entry/SD image-load info),
+loads a checksummed kernel image from SD at fixed LBA 64 into
+RAM, cache-cleans + `fence.i`, jumps with boot args in a0–a3;
+fallback prints a reason code and parks in WFI. No
+Ethernet/audio yet. Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting
@@ -78,9 +85,9 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-657 checks, assembler 112, instruction suite 301 checks, 84
+665 checks, assembler 112, instruction suite 301 checks, 87
 directed GHDL programs (including 5 FP-specific, 6 SIMD-specific,
-10 paging-specific, 6 atomic-specific and 27 SoC-specific: the 9 Stage 6a programs
+10 paging-specific, 6 atomic-specific and 30 SoC-specific: the 9 Stage 6a programs
 plus 10 SD programs plus 4 PS/2 programs (kbd/mouse pop+TX,
 overflow/W1C/reset, PLIC sources 4/5, MMIO faults) — INIT/CMD17 pattern read, CMD24
 write/readback, error paths, empty slot, PLIC source-3
@@ -128,8 +135,13 @@ docs/DECISIONS.md, flagged for Jeff's review.
        (DECISIONS #19).
    6c. PS/2 keyboard + mouse (16-byte FIFOs, PLIC sources
        4/5) in simulation — done 19 Dec 2026
-       (DECISIONS #20). DDR/HDMI/Ethernet and the LenaOS BSP
-       remain.
+       (DECISIONS #20).
+   6d. DDR/RAM sizing (256 MiB, discovery stub) — done
+       19 Dec 2026 (DECISIONS #24).
+   6e. HDMI framebuffer display — done 19 Dec 2026
+       (DECISIONS #25).
+   6f. Boot ROM (reset vector, SD kernel load) — done
+       19 Dec 2026 (DECISIONS #26). Ethernet/audio remain.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
    Atomics (LR/SC/AMO) done 19 Dec 2026 (DECISIONS #21),
    ahead of `alloc` in Jeff's sequence.
@@ -144,9 +156,10 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/F64-ISA.md` — ISA definition draft
 - `docs/ARCHITECTURE.md` — architecture diagram (Stage 5)
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot-ROM header/SD-over-SPI) + GHDL testbench with behavioural SD card (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot ROM/SD-over-SPI/PS/2/DDR/display) + generated boot-ROM package + GHDL testbench with behavioural SD card (see rtl/README.md)
+- `boot/` — boot-ROM assembly source (generated image in golden/ + rtl/)
 - `programs/` — hello/fib/hangman assembly + .hex images
-- `tools/` — GHDL harness (directed + randomised vs golden model)
+- `tools/` — GHDL harness (directed + randomised vs golden model) + boot-ROM image generator
 - `tests/` — test harness pattern inherited from polished f00
 
 ## Licence

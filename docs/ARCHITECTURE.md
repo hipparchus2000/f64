@@ -5,9 +5,10 @@
 Single-core out-of-order processor at Stage 5 (paging/TLB),
 18 Dec 2026, plus the Stage 6a/6b SoC simulation slices
 (19 Dec 2026: timer/RTC, GPIO, PLIC-like interrupt controller,
-boot-ROM header stub and SD-over-SPI controller with a
+boot ROM and SD-over-SPI controller with a
 512-byte sector buffer window behind the committed-MMIO bus,
-`rtl/f64_soc.vhd`, DECISIONS #17/#19, PS/2 #20) and LR/SC/AMO
+`rtl/f64_soc.vhd`, DECISIONS #17/#19, PS/2 #20, DDR #24,
+display #25, boot ROM image/reset vector #26) and LR/SC/AMO
 atomics serialised at commit (DECISIONS #21; diagram still shows
 the Stage 5 core).
 Simulation-verified against the Python golden model; no

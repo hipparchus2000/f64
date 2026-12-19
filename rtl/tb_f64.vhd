@@ -29,6 +29,11 @@
 -- 2-hex-digit byte per line injected into the SoC PS/2 FIFOs one
 -- byte per cycle after reset; host TX bytes reported as
 -- PS2_KBD_TX / PS2_MOUSE_TX hex lines in the output file.
+-- Stage 6f (DECISIONS #26): RESET_PC generic (0 = RAM-loaded
+-- directed tests, 536870912 = boot ROM at 0x20000000) and SD_FILE
+-- (one 2-hex-digit byte per line, initial SD card contents from
+-- LBA 0, overlaying the pattern; empty = pattern card).  Fetch
+-- from the ROM window is muxed from the SoC rom_fetch port.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -48,7 +53,9 @@ entity tb_f64 is
     SD_BLOCKS     : natural := 1024; -- modelled card blocks (512 B)
     PS2_KBD_FILE   : string := "ps2_kbd.hex";
     PS2_MOUSE_FILE : string := "ps2_mouse.hex";
-    RAM_SIZE_BYTES : natural := 262144
+    RAM_SIZE_BYTES : natural := 262144;
+    RESET_PC       : natural := 0;  -- 536870912 = boot ROM (#26)
+    SD_FILE        : string := "sd.hex"
   );
 end entity tb_f64;
 
@@ -128,6 +135,8 @@ architecture sim of tb_f64 is
   signal ps2_kbd_tx_data_s, ps2_mouse_tx_data_s
     : std_logic_vector(7 downto 0) := (others => '0');
   signal ps2_kbd_tx_valid_s, ps2_mouse_tx_valid_s : std_logic := '0';
+  signal rom_fetch_data_s : std_logic_vector(31 downto 0)
+    := (others => '0');
   signal fb_addr_s : std_logic_vector(63 downto 0) := (others => '0');
   signal fb_data_s : std_logic_vector(7 downto 0) := (others => '0');
   signal rx_count_r: natural := 0;
@@ -303,7 +312,8 @@ architecture sim of tb_f64 is
 begin
 
   dut : entity work.f64_core
-    generic map (RAM_SIZE_BYTES => RAM_SIZE_BYTES)
+    generic map (RAM_SIZE_BYTES => RAM_SIZE_BYTES,
+                 RESET_PC => RESET_PC)
     port map (
       clk => clk, rst => rst,
       imem_addr => imem_addr, imem_data => imem_data,
@@ -343,7 +353,8 @@ begin
       ps2_kbd_tx_valid => ps2_kbd_tx_valid_s,
       ps2_mouse_tx_data => ps2_mouse_tx_data_s,
       ps2_mouse_tx_valid => ps2_mouse_tx_valid_s,
-      fb_addr => fb_addr_s, fb_data => fb_data_s
+      fb_addr => fb_addr_s, fb_data => fb_data_s,
+      rom_fetch_addr => imem_addr, rom_fetch_data => rom_fetch_data_s
     );
 
   -- Display scanout read port (DECISIONS #25): combinational byte
@@ -567,11 +578,14 @@ begin
   end process sd_card_model;
 
   -- combinational instruction read
-  imem_read : process(imem_addr, ram_version_r)
+  imem_read : process(imem_addr, ram_version_r, rom_fetch_data_s)
     variable a : unsigned(63 downto 0);
   begin
     a := unsigned(imem_addr);
-    if a + 4 <= RAM_SIZE then
+    if a >= x"0000000020000000"
+       and a < x"0000000020010000" then
+      imem_data <= rom_fetch_data_s;      -- boot ROM (#26)
+    elsif a + 4 <= RAM_SIZE then
       imem_data <= ram_mem.read_byte(to_integer(a(27 downto 0)) + 3)
                  & ram_mem.read_byte(to_integer(a(27 downto 0)) + 2)
                  & ram_mem.read_byte(to_integer(a(27 downto 0)) + 1)
@@ -683,6 +697,19 @@ begin
         end loop;
         file_close(in_f);
         ps2_mouse_count_r <= idx;
+        file_open(in_f, SD_FILE, read_mode);
+        idx := 0;
+        while not endfile(in_f) loop
+          readline(in_f, l);
+          if l'length >= 2 then
+            byte_v := to_unsigned(hexval(l(1)) * 16 + hexval(l(2)), 8);
+            sd_card_mem.write_byte(idx / 512, idx mod 512,
+                                   std_logic_vector(byte_v));
+            sd_card_mem.mark_written(idx / 512);
+            idx := idx + 1;
+          end if;
+        end loop;
+        file_close(in_f);
         ram_version_r <= ram_version_r + 1;
       else
         a := unsigned(dmem_addr);

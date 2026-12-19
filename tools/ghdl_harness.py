@@ -57,6 +57,7 @@ from f64_model import (  # noqa: E402
     DISP_PERIOD, DISP_STATUS, DISP_STRIDE, DISP_WIDTH, fnv1a32,
     SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
+    BOOTROM_VERSION, BOOT_IMAGE_LBA, make_sd_image,
     UART_DATA,
     SD_STATUS, SYS_FUNCT, TIMER_BASE, UNARY_ALU, Trap,
     sd_pattern_byte,
@@ -89,6 +90,7 @@ class Ghdl:
         ghdl = ghdl_path()
         for cmd in (
             [ghdl, "-a", "--std=08", f"--workdir={self.build}",
+             str(ROOT / "rtl/f64_bootrom_pkg.vhd"),
              str(ROOT / "rtl/f64_core.vhd"), str(ROOT / "rtl/f64_soc.vhd"),
              str(ROOT / "rtl/tb_f64.vhd")],
             [ghdl, "-e", "--std=08", f"--workdir={self.build}", "tb_f64"],
@@ -100,7 +102,8 @@ class Ghdl:
                                    f"{r.stdout}{r.stderr}")
 
     def run(self, words, input_bytes=b"", max_cycles=100000,
-            generics=None, ps2_kbd=b"", ps2_mouse=b"", timeout=300):
+            generics=None, ps2_kbd=b"", ps2_mouse=b"", timeout=300,
+            sd_card=b""):
         prog = self.build / "prog.hex"
         inp = self.build / "input.hex"
         out = self.build / "output.txt"
@@ -110,10 +113,13 @@ class Ghdl:
         mouse = self.build / "ps2_mouse.hex"
         kbd.write_text("".join(f"{b:02x}\n" for b in ps2_kbd))
         mouse.write_text("".join(f"{b:02x}\n" for b in ps2_mouse))
+        sd = self.build / "sd.hex"
+        sd.write_text("".join(f"{b:02x}\n" for b in sd_card))
         cmd = [ghdl_path(), "-r", "--std=08", f"--workdir={self.build}",
                "tb_f64", f"-gPROG_FILE={prog}", f"-gINPUT_FILE={inp}",
                f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}",
-               f"-gPS2_KBD_FILE={kbd}", f"-gPS2_MOUSE_FILE={mouse}"]
+               f"-gPS2_KBD_FILE={kbd}", f"-gPS2_MOUSE_FILE={mouse}",
+               f"-gSD_FILE={sd}"]
         for key, value in (generics or {}).items():
             cmd.append(f"-g{key}={value}")
         cmd.append("--ieee-asserts=disable")
@@ -1989,10 +1995,10 @@ def directed_programs():
     #     boot-ROM header; commit-trace-exact vs the golden model.
     p = Prog()
     lui_base(p, 10, BOOTROM_BASE)
-    p.emit(enc_i("LD", 1, 10, 0))                       # magic
-    p.emit(enc_i("LD", 2, 10, 8))                       # version 1
-    p.emit(enc_i("LD", 3, 10, 0x28))                    # soc base
-    p.emit(enc_i("LD", 4, 10, 0x30))                    # harts wired 1
+    p.emit(enc_i("LD", 1, 10, 8))                       # magic (v2 +8)
+    p.emit(enc_i("LD", 2, 10, 0x10))                    # version 2
+    p.emit(enc_i("LD", 3, 10, 0x30))                    # soc base
+    p.emit(enc_i("LD", 4, 10, 0x38))                    # harts wired 1
     lui_base(p, 10, GPIO_BASE)
     p.li20(5, 0x5A).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
     p.li20(5, 0xFF).emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
@@ -2009,7 +2015,8 @@ def directed_programs():
         trace_golden=True,
         expected={"halted": 1, "cause": 3, "gpio_out": 0xF0,
                   "gpio_oe": 0xFF, "dcache_hits": 0, "dcache_misses": 0,
-                  "regs": {1: BOOTROM_MAGIC, 2: 1, 3: 0x10000000, 4: 1,
+                  "regs": {1: BOOTROM_MAGIC, 2: BOOTROM_VERSION,
+                           3: 0x10000000, 4: 1,
                            6: 0x5A, 7: 0xFA, 8: 0xF0, 9: 0x80}}))
 
     # 53. GPIO external inputs (buttons, TB generic): pins read the
@@ -2891,7 +2898,7 @@ def directed_programs():
     p.emit(enc_i("LD", 1, 10, DDR_STATUS - DDR_BASE))    # 0x103
     p.emit(enc_i("LD", 2, 10, DDR_SIZE - DDR_BASE))      # 256 MiB
     p.emit(enc_i("LD", 3, 10, DDR_RAM_BASE - DDR_BASE))  # 0
-    p.emit(enc_i("LD", 4, 11, 0x40))                     # bootrom size
+    p.emit(enc_i("LD", 4, 11, 0x48))                     # bootrom ram size
     emit_poke64(p, 0x200000, 0x1122334455667788)
     emit_li(p, 12, 0x200000).emit(enc_i("LD", 5, 12, 0))
     emit_poke64(p, 0x3F0000 - 8, 0xDEADBEEFBEEF005A)
@@ -3033,6 +3040,52 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {3: 8, 4: 0, 5: 0b1111, 7: 0, 9: 1,
                            20: 3, 21: 3, 22: 3}}))
+
+    # ---- Stage 6f boot ROM (DECISIONS #26) ----
+    # Payload at 0x10000: print "kernel OK\n", s0=0xB007, check
+    # boot args into s1..s3, ebreak; padded with a pattern past
+    # one sector (700-byte payload: 2 sectors, partial tail) so
+    # multi-sector load + checksum + cache-clean/fence.i all run.
+    payload_p = Prog()
+    lui_base(payload_p, 5, UART_DATA)
+    for ch in b"kernel OK\n":
+        payload_p.li20(10, ch).emit(enc_s("SB", 10, 5, 0))
+    payload_p.li20(8, 0xB007)
+    payload_p.emit(enc_alu_r("ADD", 9, 11, 0))          # s1 = a1
+    payload_p.emit(enc_alu_r("ADD", 18, 12, 0))         # s2 = a2
+    payload_p.emit(enc_alu_r("ADD", 19, 13, 0))         # s3 = a3
+    payload_p.emit(EBREAK)
+    payload = b"".join(w.to_bytes(4, "little")
+                        for w in payload_p.build())
+    payload += bytes((i * 7 + 3) & 0xFF
+                     for i in range(700 - len(payload)))
+    # 85. Boot from a valid SD image: banner + payload UART,
+    #     trace-exact (SD waits are WFI-on-DONE, BUSY unobserved).
+    progs.append(dict(
+        name="soc_boot_sd_image", words=[], input=b"", boot=True,
+        sd_card=make_sd_image(payload, 0x10000),
+        trace_golden=True, max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 3,
+                  "uart": "f64 boot\nkernel OK\n",
+                  "regs": {8: 0xB007, 9: BOOTROM_BASE, 18: 262144,
+                           19: 0x10000}}))
+    # 86/87. Fallback: bad magic (pattern card) and checksum
+    #     mismatch park in WFI in ROM; trace-exact prefix (the
+    #     parked WFI never commits in RTL, golden steps exactly
+    #     the RTL commit count), UART + code in a0 exact.
+    progs.append(dict(
+        name="soc_boot_bad_magic", words=[], input=b"", boot=True,
+        trace_golden=True, trace_prefix=True, max_cycles=30000,
+        expected={"halted": 0, "sd_reads": 1,
+                  "uart": "f64 boot\nno valid image (2)\n",
+                  "regs": {10: 2}}))
+    progs.append(dict(
+        name="soc_boot_bad_checksum", words=[], input=b"", boot=True,
+        sd_card=make_sd_image(payload, 0x10000, checksum=123),
+        trace_golden=True, trace_prefix=True, max_cycles=45000,
+        expected={"halted": 0, "sd_reads": 3,
+                  "uart": "f64 boot\nno valid image (4)\n",
+                  "regs": {10: 4}}))
 
     return progs
 
@@ -3523,7 +3576,9 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
         elif kind < 0.62:                     # boot-ROM / DDR discovery
             if rng.random() < 0.5:
                 p.emit(enc_i("LD", rd, 31, rng.choice(
-                    [0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40])))
+                    [0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40,
+                     0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80,
+                     0x88, 0x100])))
             else:
                 p.emit(enc_i("LD", rd, 24, rng.choice(
                     [DDR_STATUS, DDR_SIZE, DDR_RAM_BASE]) - DDR_BASE))
@@ -3657,7 +3712,8 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
 
 def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=1024,
-                 ps2_kbd=b"", ps2_mouse=b"", mem_size=262144):
+                 ps2_kbd=b"", ps2_mouse=b"", mem_size=262144,
+                 boot=False, sd_card=None, step_limit=1000000):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
     in the same convention the RTL trace file uses.  With dispatch,
@@ -3666,10 +3722,13 @@ def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
     cpu = F64(mem_size=mem_size, dispatch_traps=dispatch,
               uart_in=uart_in, gpio_in=gpio_in,
               sd_present=sd_present, sd_blocks=sd_blocks,
+              sd_card=sd_card,
               ps2_kbd_in=ps2_kbd, ps2_mouse_in=ps2_mouse)
     cpu.load_program(words)
+    if boot:
+        cpu.pc = BOOTROM_BASE       # reset vector (#26)
     trace = []
-    for _ in range(1000000):
+    for _ in range(step_limit):
         pc = cpu.pc
         before = len(cpu.trace)
         traps_before = cpu.trap_count
@@ -3714,11 +3773,15 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
             "".join(f"{b:02x}\n" for b in prog["input"]))
         (tests_dir / f"{prog['name']}.expected.json").write_text(
             json.dumps(prog["expected"], indent=2) + "\n")
+        generics = dict(prog.get("generics") or {})
+        if prog.get("boot"):
+            generics["RESET_PC"] = BOOTROM_BASE
         result = ghdl.run(prog["words"], prog["input"],
                           max_cycles=prog.get("max_cycles", 100000),
-                          generics=prog.get("generics"),
+                          generics=generics,
                           ps2_kbd=prog.get("ps2_kbd", b""),
-                          ps2_mouse=prog.get("ps2_mouse", b""))
+                          ps2_mouse=prog.get("ps2_mouse", b""),
+                          sd_card=prog.get("sd_card", b""))
         errors = check_expected(result, prog["expected"])
         if prog.get("trace_golden") or prog.get("trace_dispatch"):
             _, gold = golden_trace(
@@ -3731,7 +3794,11 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 .get("SD_BLOCKS", 1024),
                 ps2_kbd=prog.get("ps2_kbd", b""),
                 ps2_mouse=prog.get("ps2_mouse", b""),
-                mem_size=prog.get("mem_size", 262144))
+                mem_size=prog.get("mem_size", 262144),
+                boot=bool(prog.get("boot")),
+                sd_card=prog.get("sd_card"),
+                step_limit=(len(result["trace"])
+                            if prog.get("trace_prefix") else 1000000))
             errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
@@ -3872,6 +3939,10 @@ def main(argv=None):
     ap.add_argument("--gpio-in", type=lambda x: int(x, 0), default=0)
     ap.add_argument("--ps2-kbd-hex", default="")
     ap.add_argument("--ps2-mouse-hex", default="")
+    ap.add_argument("--boot", action="store_true",
+                    help="reset PC = boot ROM 0x20000000 (#26)")
+    ap.add_argument("--sd-hex-file",
+                    help="initial SD card bytes (2 hex digits/line)")
     ap.add_argument("--ext-irq-cycle", type=int, default=-1,
                     help="assert irq_external from this cycle (TB hook)")
     args = ap.parse_args(argv)
@@ -3897,11 +3968,19 @@ def main(argv=None):
                 "GPIO_IN": args.gpio_in}
     if args.ext_irq_cycle >= 0:
         generics["EXT_IRQ_CYCLE"] = args.ext_irq_cycle
+    if args.boot:
+        generics["RESET_PC"] = BOOTROM_BASE
+    sd_card = b""
+    if args.sd_hex_file:
+        sd_card = bytes(
+            int(line.strip(), 16)
+            for line in Path(args.sd_hex_file).read_text().splitlines()
+            if line.strip())
     result = Ghdl().run(words, input_bytes, max_cycles=args.max_cycles,
                         generics=generics,
                         ps2_kbd=bytes.fromhex(args.ps2_kbd_hex),
                         ps2_mouse=bytes.fromhex(args.ps2_mouse_hex),
-                        timeout=args.timeout)
+                        timeout=args.timeout, sd_card=sd_card)
     print(f"halted={result['halted']} pc={result['pc']:#x} "
           f"cause={result['cause']:#x} uart={result['uart']!r} "
           f"cycles={result['cycles']} "

@@ -77,6 +77,7 @@ from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
                        GPIO_OUT_SET, GPIO_OUT_CLEAR, PLIC_BASE,
                        PLIC_PRIORITY, PLIC_PENDING, PLIC_ENABLE,
                        PLIC_THRESHOLD, PLIC_CLAIM, BOOTROM_BASE,
+                       BOOT_IMAGE_LBA, DDR_BASE, DDR_SIZE, DISP_BASE,
                        SD_BASE, SD_CONTROL, SD_STATUS, SD_LBA,
                        SD_IRQ_ENABLE, SD_CAPACITY, SD_CLK_DIV,
                        SD_BUFFER, PS2_BASE, PS2_PORTS)
@@ -101,6 +102,10 @@ PREDEFINED = {
     "gpio_out_clear": GPIO_OUT_CLEAR,
     "plic_base": PLIC_BASE, "plic_pending": PLIC_PENDING,
     "bootrom_base": BOOTROM_BASE,
+    "bootrom_entry": BOOTROM_BASE,
+    "boot_image_lba": BOOT_IMAGE_LBA,
+    "ddr_base": DDR_BASE, "ddr_size": DDR_SIZE,
+    "disp_base": DISP_BASE,
     "sd_base": SD_BASE, "sd_control": SD_CONTROL,
     "sd_status": SD_STATUS, "sd_lba": SD_LBA,
     "sd_irq_enable": SD_IRQ_ENABLE, "sd_capacity": SD_CAPACITY,
@@ -1217,7 +1222,7 @@ def self_test():
             sd   a0, gpio_oe-gpio_base(t0)
             ld   a1, gpio_in-gpio_base(t0)
             li   t1, bootrom_base
-            ld   a2, 0(t1)
+            ld   a2, 8(t1)   ; header v2 magic at +8 (#26)
             li   t2, timer_base
             ld   a3, mtime_freq-timer_base(t2)
             li   t3, plic_base

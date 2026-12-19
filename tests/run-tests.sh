@@ -3,6 +3,7 @@
 # directed suite, and UART programs (exact output, .hex emission).
 set -e
 cd "$(dirname "$0")/.."
+python3 tools/make_bootrom.py --check
 python3 golden/f64_model.py
 python3 golden/f64_asm.py
 python3 tests/instruction_suite.py

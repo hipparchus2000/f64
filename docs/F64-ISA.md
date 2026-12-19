@@ -450,7 +450,9 @@ libm in software, as everywhere sane.
 
 Two modes: **S** (supervisor — LenaOS kernel, boot firmware) and
 **U** (user — sandboxed apps). Reset enters S with interrupts off,
-paging off, PMP off, all GPRs zero, **PC = 0, RAM at 0, UART data at `0x10000000`** (store = TX
+paging off, PMP off, all GPRs zero, **PC = `0x20000000` (boot-ROM
+reset vector, Stage 6f DECISIONS #26; RAM-loaded simulation tests
+may override the reset PC), RAM at 0, UART data at `0x10000000`** (store = TX
 byte, load = RX byte consumed, 0 if none) and **UART status at
 `0x10000008`** (bit0 RX-ready, bit1 TX-ready = 1; read-only) — the
 Stage 1 boot map (DECISIONS #10). Stage 6a (DECISIONS #17, flagged
@@ -460,8 +462,12 @@ for Jeff, simulation slice) adds the SoC map: timer/RTC
 `0x10002000`, a PLIC-like external interrupt controller
 (priorities, pending, four contexts shaped with claim/complete,
 hart/context 0 wired; source 1 = UART RX, 2 = GPIO, 3 = SD
-ready) at `0x10003000`, and a read-only boot-ROM header stub at
-`0x20000000` (fetch faults; no ROM image yet; moved from `0x0F000000` in #24, inside the 256 MiB RAM). Stage 6b
+ready) at `0x10003000`, and the boot ROM at `0x20000000`
+(moved from `0x0F000000` in #24; real image Stage 6f #26: reset
+vector at its base, header v2 at +0x08 — magic/version/RAM
+size/entry/SD image-load info — loads read the image, stores
+fault, fetch allowed; it loads a kernel from the SD image at
+fixed LBA 64, see DECISIONS #26). Stage 6b
 (DECISIONS #19, flagged for Jeff) adds an SD-over-SPI controller
 at `0x10005000`: write-only control (INIT/READ/WRITE commands),
 status (BUSY/DONE/ERROR, write-1-to-clear), LBA, IRQ enable,
@@ -476,7 +482,7 @@ access-fault. Aligned accesses only. Stage 6d (DECISIONS #24,
 flagged for Jeff) sizes RAM at **256 MiB DDR-class at 0**
 (`[0, 0x10000000)`) and adds a read-only DDR discovery stub at
 `0x10007000` (status init-done/version, size, RAM base; boot-ROM
-header `+0x40` repeats the size) — smaller boards/sims report
+header `+0x48` repeats the size) — smaller boards/sims report
 their configured size there. Real DDR training is boot-ROM/board
 work; no latency model yet. There is no machine
 mode: firmware is S-mode code, and the boot ROM is just the first
@@ -746,14 +752,16 @@ and flagged for Jeff. Summary:
 8. **Crypto** — CRC32C + CLMUL first when LUTs allow; none in Stage 1.
 9. **Deterministic freeze** — `sstatus.CFREEZE` implemented in the
    model (and the shared RTL contract).
-10. **Boot map (Stage 1)** — reset PC 0, RAM at 0, UART at
-    `0x10000000`/`0x10000008`; board/DDR map deferred.
+10. **Boot map** — reset PC = boot ROM `0x20000000` (#26,
+    supersedes Stage 1 PC 0), RAM at 0, UART at
+    `0x10000000`/`0x10000008`.
 11. **Name** — repo `f64`, prose f00/64, keep.
 
 Implementation-stage corners are recorded the same way:
 #12 caches, #13 OOO rename/serialisation, #14 scalar FP,
 #15 SIMD, #16 paging/TLB, #17 Stage 6a SoC MMIO map, #18
 inference-before-blitter spine order (Jeff), #19 Stage 6b
-SD-over-SPI, #20 Stage 6c PS/2, #21 atomics — all in
+SD-over-SPI, #20 Stage 6c PS/2, #21 atomics, #24 DDR/RAM
+sizing, #25 HDMI display, #26 boot ROM — all in
 `docs/DECISIONS.md`, flagged for Jeff except #18, which is
 Jeff's own call.

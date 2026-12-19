@@ -1,5 +1,5 @@
 -- f64 Stage 6a/6b/6c SoC slice (simulation): timer/RTC, GPIO, PLIC-like
--- external interrupt controller, boot-ROM header stub and (6b) an
+-- external interrupt controller, boot ROM and (6b) an
 -- SD-over-SPI controller, alongside the existing UART (whose RX/TX
 -- queue stays in the testbench; only its RX-ready level enters here
 -- as PLIC source 1).
@@ -43,8 +43,12 @@
 --              1 byte/clock via fb_addr/fb_data (TB multiport; FPGA
 --              = arbitrated DDR channel, TMDS is FPGA-stage).
 --              Not D-cache coherent: software cache-cleans the FB.
---   0x20000000 boot ROM header stub (moved #24) (read-only, fetch faults in core;
---              +0x40 = RAM size, same generic)
+--   0x20000000 boot ROM (moved #24; Stage 6f #26): generated image
+--              (rtl/f64_bootrom_pkg.vhd, identical bytes to the
+--              golden model), reset vector at base, header v2 at
+--              +0x08, RAM-size field +0x48 = RAM_SIZE_BYTES generic;
+--              loads read the image (zero past its end), stores
+--              fault in the core, fetch via rom_fetch_* port
 --
 -- Registers are 8-byte slots; the core only drives this bus for a
 -- committed MMIO access (serialised at commit, never speculative),
@@ -63,6 +67,7 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+use work.f64_bootrom_pkg.all;
 
 entity f64_soc is
   generic (
@@ -70,7 +75,7 @@ entity f64_soc is
                                 -- CAPACITY reads this after INIT, in
                                 -- place of a CSD parse (DECISIONS #19)
     RAM_SIZE_BYTES : natural := 262144  -- configured RAM (#24);
-                                -- DDR SIZE / boot-ROM +0x40 report it
+                                -- DDR SIZE / boot-ROM +0x48 report it
   );
   port (
     clk : in std_logic;
@@ -108,7 +113,12 @@ entity f64_soc is
     ps2_mouse_tx_valid : out std_logic;
     -- display scanout read port (DECISIONS #25)
     fb_addr : out std_logic_vector(63 downto 0);
-    fb_data : in  std_logic_vector(7 downto 0)
+    fb_data : in  std_logic_vector(7 downto 0);
+    -- boot-ROM fetch read port (DECISIONS #26): combinational
+    -- 4 little-endian bytes at rom_fetch_addr (TB muxes it into
+    -- the core imem path for addresses in the ROM window)
+    rom_fetch_addr : in  std_logic_vector(63 downto 0);
+    rom_fetch_data : out std_logic_vector(31 downto 0)
   );
 end entity f64_soc;
 
@@ -349,6 +359,21 @@ begin
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
 
+  -- Boot-ROM fetch port (#26): 4 bytes at the fetch address.
+  rom_fetch : process(all)
+    variable off : integer;
+  begin
+    rom_fetch_data <= (others => '0');
+    if unsigned(rom_fetch_addr) >= BOOTROM_BASE
+       and unsigned(rom_fetch_addr) < BOOTROM_BASE + 16#10000# then
+      off := to_integer(unsigned(rom_fetch_addr) - BOOTROM_BASE);
+      for i in 0 to 3 loop
+        rom_fetch_data(i * 8 + 7 downto i * 8) <=
+          std_logic_vector(bootrom_byte(off + i, RAM_SIZE_BYTES));
+      end loop;
+    end if;
+  end process;
+
   -- Combinational read decode + PLIC pending/candidate/irq_external.
   comb : process(all)
     variable addr    : u64;
@@ -412,18 +437,13 @@ begin
 
     rdata_v := (others => '0');
     hit_v := true;
-    if reg_slot(addr, BOOTROM_BASE, 16#00#, 16#40#) then
-      case to_integer(addr - BOOTROM_BASE) is
-        when 16#00# => rdata_v := x"31544F4F42343646";  -- "F64BOOT1" LE
-        when 16#08# => rdata_v := to_unsigned(1, 64);   -- header version
-        when 16#10# => rdata_v := BOOTROM_BASE;
-        when 16#18# => rdata_v := to_unsigned(16#10000#, 64);
-        when 16#20# => rdata_v := (others => '0');     -- RAM base
-        when 16#28# => rdata_v := x"0000000010000000";  -- SoC base
-        when 16#30# => rdata_v := to_unsigned(1, 64);   -- harts wired
-        when 16#38# => rdata_v := to_unsigned(4, 64);   -- harts shaped
-        when others => rdata_v := to_unsigned(RAM_SIZE_BYTES, 64);
-      end case;
+    if addr >= BOOTROM_BASE and addr < BOOTROM_BASE + 16#10000# then
+      -- Boot ROM (#26): 8 image bytes at addr, zero past the
+      -- image, RAM-size header field spliced from the generic.
+      for i in 0 to 7 loop
+        rdata_v(i * 8 + 7 downto i * 8) := bootrom_byte(
+          to_integer(addr - BOOTROM_BASE) + i, RAM_SIZE_BYTES);
+      end loop;
     elsif reg_slot(addr, DDR_BASE, 16#00#, 16#10#) then
       case to_integer(addr - DDR_BASE) is
         when 16#00# => rdata_v := to_unsigned(16#103#, 64);  -- status

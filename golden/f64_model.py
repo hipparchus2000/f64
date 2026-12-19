@@ -18,8 +18,9 @@ the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
                 timer/RTC (mtime/mtimecmp/msip per hart), GPIO and a
                 PLIC-like external interrupt controller (priorities,
                 per-context enables/thresholds, claim/complete; four
-                contexts shaped, hart 0 wired) and a boot-ROM header
-                stub (DECISIONS #17) and (Stage 6b, 19 Dec 2026) an
+                contexts shaped, hart 0 wired) and a boot ROM
+                (header stub DECISIONS #17; real image/reset vector
+                Stage 6f, DECISIONS #26) and (Stage 6b, 19 Dec 2026) an
                 SD-over-SPI controller (INIT/CMD17/CMD24 against a
                 modelled card, 512-byte sector buffer window, PLIC
                 source 3; DECISIONS #19), precise traps for illegal
@@ -76,6 +77,13 @@ NOP is ADDI r0, r0, 0.
 
 MASK64 = (1 << 64) - 1
 MASK32 = (1 << 32) - 1
+
+try:
+    from bootrom_image import BOOTROM_IMAGE, BOOTROM_IMAGE_SIZE
+except ImportError:  # imported as a package / from elsewhere
+    import os as _os, sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    from bootrom_image import BOOTROM_IMAGE, BOOTROM_IMAGE_SIZE
 
 # --------------------------------------------------------------------------
 # Encoding tables -- single source of truth, imported by f64_asm.py.
@@ -233,7 +241,7 @@ UART_STATUS = 0x10000008  # load: bit0 RX-ready, bit1 TX-ready (always 1)
 # Stage 6a SoC map (docs/DECISIONS.md #17, flagged for Jeff): simulation
 # slice of masterplan Stage 6 -- timer/RTC, GPIO and a multicore-shaped
 # PLIC-like external interrupt controller alongside the UART, plus a
-# boot-ROM header stub.  Each peripheral owns a 4 KiB page (PLIC two:
+# boot ROM (#26).  Each peripheral owns a 4 KiB page (PLIC two:
 # sources, then per-context blocks); registers are 8-byte slots and an
 # access must land exactly on a register base (size 1/2/4/8, naturally
 # aligned).  Loads return the low bytes of the register; stores merge
@@ -396,24 +404,58 @@ def sd_pattern_byte(lba, offset):
 _SD_PATTERN_BLOCKS = [
     bytes(sd_pattern_byte(lba, off) for off in range(SD_BLOCK_SIZE))
     for lba in range(256)]
-# Boot-ROM stub: 64 KiB window reserved at 0x20000000 (moved in
-# #24: 0x0F000000 lies inside the 256 MiB RAM), header registers
-# only for now (no ROM image, fetch faults, reset still PC 0 in RAM --
-# the real ROM contents/reset vector are a board decision, #17).
+# Boot ROM (Stage 6f, DECISIONS #26, flagged for Jeff): 64 KiB
+# read-only/executable window at 0x20000000 (moved in #24:
+# 0x0F000000 lies inside the 256 MiB RAM) holding the generated
+# image (boot/boot.s via tools/make_bootrom.py; identical bytes in
+# rtl/f64_bootrom_pkg.vhd).  Layout: +0x00 reset vector (jal over
+# the header -- reset PC is BOOTROM_BASE), header 8-byte fields
+# +0x08 magic "F64BOOT1", +0x10 version 2, +0x18 ROM base,
+# +0x20 ROM size, +0x28 RAM base, +0x30 SoC base, +0x38 harts
+# wired, +0x40 harts shaped, +0x48 RAM size (config-dependent,
+# spliced by _soc_read), +0x50 entry (= base), +0x58 SD image
+# header LBA, +0x60 recommended load address, +0x68 stack reserve
+# kept clear at RAM top, +0x70 header size, +0x78 image size;
+# code from +0x80.  Loads anywhere in the window read the image
+# (zero past its end, no vector loads), stores/atomics fault,
+# fetch is allowed.  The ROM loads a kernel image from SD: header
+# sector at BOOT_IMAGE_LBA (magic "F64IMG1", version, load, entry,
+# length, FNV-1a/32 checksum), payload sectors after it; see
+# boot/boot.s for the full contract and fallback codes.
 BOOTROM_BASE = 0x20000000
 BOOTROM_SIZE = 0x10000
 BOOTROM_MAGIC = int.from_bytes(b"F64BOOT1", "little")
-BOOTROM_HEADER = {
-    BOOTROM_BASE + 0x00: BOOTROM_MAGIC,
-    BOOTROM_BASE + 0x08: 1,               # header version
-    BOOTROM_BASE + 0x10: BOOTROM_BASE,
-    BOOTROM_BASE + 0x18: BOOTROM_SIZE,
-    BOOTROM_BASE + 0x20: 0,               # RAM base
-    BOOTROM_BASE + 0x28: SOC_BASE,
-    BOOTROM_BASE + 0x30: 1,               # harts wired
-    BOOTROM_BASE + 0x38: 4,               # harts shaped in the map
-    # +0x40 RAM size is config-dependent: _soc_read serves it.
-}
+BOOTROM_VERSION = 2
+BOOTROM_HEADER_SIZE = 0x80
+BOOTROM_ENTRY = BOOTROM_BASE
+BOOT_IMAGE_LBA = 64
+BOOT_IMAGE_MAGIC = int.from_bytes(b"F64IMG1\0", "little")
+BOOT_IMAGE_VERSION = 1
+BOOT_IMAGE_LOAD_DEFAULT = 0x1000
+BOOT_STACK_RESERVE = 0x10000
+
+
+def make_sd_image(payload, load_addr=BOOT_IMAGE_LOAD_DEFAULT,
+                  entry=None, magic=BOOT_IMAGE_MAGIC,
+                  version=BOOT_IMAGE_VERSION, checksum=None):
+    """SD card bytes with a bootable f64 image at BOOT_IMAGE_LBA
+    (header sector + payload sectors; pattern/zero elsewhere is
+    the caller's card model).  Keyword overrides exist so tests
+    can build bad-magic/bad-checksum cards."""
+    if entry is None:
+        entry = load_addr
+    if checksum is None:
+        checksum = fnv1a32(payload)
+    header = bytearray(SD_BLOCK_SIZE)
+    for off, val in ((0, magic), (8, version), (16, load_addr),
+                     (24, entry), (32, len(payload)),
+                     (40, checksum)):
+        header[off:off + 8] = (val & MASK64).to_bytes(8, "little")
+    card = bytearray(BOOT_IMAGE_LBA * SD_BLOCK_SIZE)
+    card += header
+    card += payload
+    card += bytes(-len(card) % SD_BLOCK_SIZE)
+    return bytes(card)
 
 
 def soc_register(pa):
@@ -425,7 +467,7 @@ def soc_register(pa):
         return ("uart_data", True, True)
     if pa == UART_STATUS:
         return ("uart_status", True, False)
-    if pa in BOOTROM_HEADER or pa == BOOTROM_BASE + 0x40:
+    if BOOTROM_BASE <= pa < BOOTROM_BASE + BOOTROM_SIZE:
         return ("bootrom", True, False)
     if pa in (DDR_STATUS, DDR_SIZE, DDR_RAM_BASE):
         return ("ddr_ro", True, False)
@@ -1144,7 +1186,7 @@ class F64:
     LR/SC/AMO atomics (DECISIONS #21), opt-in trap/interrupt
     dispatch.  No crypto yet."""
 
-    def __init__(self, mem_size=RAM_SIZE_DEFAULT, pc=0,
+    def __init__(self, mem_size=RAM_SIZE_DEFAULT, pc=BOOTROM_BASE,
                  dispatch_traps=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=SD_DEFAULT_BLOCKS,
                  sd_card=None, ps2_kbd_in=b"", ps2_mouse_in=b""):
@@ -1154,7 +1196,7 @@ class F64:
         self.vregs = [0] * 32         # 128-bit v0..v31 (scalar FP low)
         self.kregs = [0xFFFF] + [0] * 7   # mask k0..k7, k0 all-ones
         self.pc = pc
-        self.mode = "S"               # reset enters S, PC 0 (DECISIONS #10)
+        self.mode = "S"               # reset: S, PC=boot ROM (#26)
         self.dispatch_traps = dispatch_traps
         self.csrs = {name: 0 for name in CSR}
         # Reset stimecmp to "never" so no spurious timer interrupt fires
@@ -1523,10 +1565,16 @@ class F64:
             return self._uart_rx_pop()
         if pa == UART_STATUS:
             return self._uart_status()
-        if pa in BOOTROM_HEADER:
-            return BOOTROM_HEADER[pa]
-        if pa == BOOTROM_BASE + 0x40:
-            return self.mem_size
+        if BOOTROM_BASE <= pa < BOOTROM_BASE + BOOTROM_SIZE:
+            off = pa - BOOTROM_BASE
+            out = bytearray(8)
+            for i in range(8):
+                o = off + i
+                if 0x48 <= o < 0x50:      # RAM size, config-spliced
+                    out[i] = (self.mem_size >> (8 * (o - 0x48))) & 0xFF
+                elif o < BOOTROM_IMAGE_SIZE:
+                    out[i] = BOOTROM_IMAGE[o]
+            return int.from_bytes(out, "little")
         if pa == DDR_STATUS:
             return DDR_STATUS_VALUE
         if pa == DDR_SIZE:
@@ -1928,9 +1976,12 @@ class F64:
                              else CAUSE["STORE_ACCESS"])
                     raise Trap(cause, epc, addr)
                 return pa
+        if kind == "fetch" and BOOTROM_BASE <= pa \
+                and pa + size <= BOOTROM_BASE + BOOTROM_SIZE:
+            return pa
         if pa < 0 or pa + size > self.mem_size:
-            # Includes undefined MMIO offsets and fetch from MMIO /
-            # the boot-ROM stub window (DECISIONS #17).
+            # Includes undefined MMIO offsets and fetch from MMIO
+            # (fetch from the boot-ROM window is allowed, #26).
             cause = {"load": CAUSE["LOAD_ACCESS"],
                      "store": CAUSE["STORE_ACCESS"],
                      "fetch": CAUSE["FETCH_ACCESS"]}[kind]
@@ -2142,7 +2193,12 @@ class F64:
     def _step_inner(self):
         pc = self.pc
         pa = self._check(pc, 4, "fetch", pc)
-        word = int.from_bytes(self.mem[pa:pa + 4], "little")
+        if BOOTROM_BASE <= pa < BOOTROM_BASE + BOOTROM_SIZE:
+            off = pa - BOOTROM_BASE
+            word = int.from_bytes(
+                BOOTROM_IMAGE[off:off + 4].ljust(4, b"\0"), "little")
+        else:
+            word = int.from_bytes(self.mem[pa:pa + 4], "little")
         if word == 0:
             raise Trap(CAUSE["ILLEGAL"], pc, word)
         op = word >> 25
@@ -3565,7 +3621,7 @@ def self_test():
     cpu.step()
     check(cpu.csrs["scause"] == (1 << 63) | IRQ["SE"],
           "interrupt priority SE>ST>SS")
-    check(cpu.csrs["sepc"] == 0, "interrupt sepc = next pc")
+    check(cpu.csrs["sepc"] == BOOTROM_BASE, "interrupt sepc = reset pc")
     # sip software write: only SS sticks.
     cpu = _run_words([
         enc_u("LI20", 1, IRQ_MASK),
@@ -4305,21 +4361,33 @@ def self_test():
             check(t.cause == cause, label)
 
     cpu = F64(mem_size=1 << 20, uart_in=b"Q", gpio_in=0xA5)
-    # Boot-ROM header stub: magic/version/map, read-only, fetch faults.
-    check(cpu.read_mem(BOOTROM_BASE, 8) == BOOTROM_MAGIC,
+    # Boot ROM (#26): reset vector + header v2, read-only, fetchable.
+    check(cpu.pc == BOOTROM_BASE, "boot: reset PC is ROM base")
+    check(cpu.read_mem(BOOTROM_BASE + 8, 8) == BOOTROM_MAGIC,
           "soc: bootrom magic")
-    check(cpu.read_mem(BOOTROM_BASE + 8, 8) == 1, "soc: bootrom version")
-    check(cpu.read_mem(BOOTROM_BASE + 0x28, 8) == SOC_BASE,
+    check(cpu.read_mem(BOOTROM_BASE + 0x10, 8) == BOOTROM_VERSION,
+          "soc: bootrom version 2")
+    check(cpu.read_mem(BOOTROM_BASE + 0x30, 8) == SOC_BASE,
           "soc: bootrom soc_base")
-    check(cpu.read_mem(BOOTROM_BASE + 0x30, 8) == 1
-          and cpu.read_mem(BOOTROM_BASE + 0x38, 8) == 4,
+    check(cpu.read_mem(BOOTROM_BASE + 0x38, 8) == 1
+          and cpu.read_mem(BOOTROM_BASE + 0x40, 8) == 4,
           "soc: bootrom wired/shaped harts")
+    check(cpu.read_mem(BOOTROM_BASE + 0x48, 8) == 1 << 20,
+          "soc: bootrom ram size = configured mem_size")
+    check(cpu.read_mem(BOOTROM_BASE + 0x50, 8) == BOOTROM_ENTRY
+          and cpu.read_mem(BOOTROM_BASE + 0x58, 8) == BOOT_IMAGE_LBA
+          and cpu.read_mem(BOOTROM_BASE + 0x60, 8)
+          == BOOT_IMAGE_LOAD_DEFAULT
+          and cpu.read_mem(BOOTROM_BASE + 0x78, 8)
+          == BOOTROM_IMAGE_SIZE,
+          "soc: bootrom entry/image-load info")
+    check(cpu.read_mem(BOOTROM_BASE + 0x8000, 8) == 0,
+          "soc: bootrom past image reads zero")
     expect_access(cpu, lambda: cpu.write_mem(BOOTROM_BASE, 8, 1),
                   CAUSE["STORE_ACCESS"], "soc: bootrom store faults")
-    check(cpu.read_mem(BOOTROM_BASE + 0x40, 8) == 1 << 20,
-          "soc: bootrom ram size = configured mem_size")
-    expect_access(cpu, lambda: cpu.read_mem(BOOTROM_BASE + 0x48, 8),
-                  CAUSE["LOAD_ACCESS"], "soc: bootrom undefined offset faults")
+    expect_access(
+        cpu, lambda: cpu.read_mem(BOOTROM_BASE + BOOTROM_SIZE, 8),
+        CAUSE["LOAD_ACCESS"], "soc: past bootrom window faults")
     # DDR stub (#24): discovery reflects the configured size.
     check(cpu.read_mem(DDR_STATUS, 8) == DDR_STATUS_VALUE
           and cpu.read_mem(DDR_SIZE, 8) == 1 << 20
@@ -4343,9 +4411,45 @@ def self_test():
     check(big.read_mem(0x8000000, 8) == 0, "ddr: unwritten RAM is 0")
     expect_access(big, lambda: big.read_mem(0x30000000, 8),
                   CAUSE["LOAD_ACCESS"], "ddr: past RAM+MMIO faults")
-    expect_access(cpu, lambda: cpu._check(BOOTROM_BASE, 4, "fetch",
-                                          BOOTROM_BASE),
-                  CAUSE["FETCH_ACCESS"], "soc: bootrom fetch faults (stub)")
+    check(cpu._check(BOOTROM_BASE, 4, "fetch", BOOTROM_BASE)
+          == BOOTROM_BASE, "boot: ROM fetch allowed")
+    # Boot ROM end-to-end (#26): valid SD image loads + jumps,
+    # bad magic / bad checksum / no card park with a code in a0.
+    # Payload: print "K\n", s0=0xB007, ebreak; padded past one
+    # sector with a pattern so the checksum covers 2 sectors and
+    # a partial-sector tail.  Fallback parks in WFI, so run a
+    # bounded number of steps and check UART + code + ROM PC.
+    _payload = b"".join(w.to_bytes(4, "little") for w in (
+        enc_u("LUI", 5, UART_DATA >> 12), enc_u("LI20", 10, 75),
+        enc_s("SB", 10, 5, 0), enc_u("LI20", 10, 10),
+        enc_s("SB", 10, 5, 0), enc_u("LI20", 8, 0xB007),
+        enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])))
+    _payload += bytes(range(200))
+    _boot = F64(mem_size=262144,
+                sd_card=make_sd_image(_payload, 0x10000))
+    check(_boot.run(max_steps=100000) == "ebreak"
+          and bytes(_boot.uart_out) == b"f64 boot\nK\n"
+          and _boot.regs[8] == 0xB007
+          and _boot.regs[11] == BOOTROM_BASE
+          and _boot.regs[12] == 262144
+          and _boot.regs[13] == 0x10000,
+          "boot: SD image loads, jumps, boot args a1/a2/a3")
+    for _card, _present, _code, _label in (
+            (None, True, 2, "pattern card bad magic"),
+            (make_sd_image(_payload, 0x10000, checksum=123),
+             True, 4, "checksum mismatch"),
+            (make_sd_image(_payload, 0x800), True, 3,
+             "load address below reserve"),
+            (None, False, 1, "no card")):
+        _cpu = F64(mem_size=262144, sd_card=_card,
+                   sd_present=_present)
+        _cpu.run(max_steps=20000)
+        check(bytes(_cpu.uart_out)
+              == b"f64 boot\nno valid image (%d)\n" % _code
+              and _cpu.regs[10] == _code
+              and BOOTROM_BASE <= _cpu.pc
+              < BOOTROM_BASE + BOOTROM_SIZE,
+              f"boot: fallback {_label} parks in ROM")
     # Timer: freq, compare reset/readback, partial-store merge, expiry.
     check(cpu.read_mem(MTIME_FREQ, 8) == MTIME_FREQ_HZ, "soc: mtime_freq")
     check(cpu.read_mem(MTIMECMP[0], 8) == MASK64, "soc: mtimecmp reset ~0")

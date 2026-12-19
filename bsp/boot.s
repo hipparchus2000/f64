@@ -9,8 +9,11 @@
 ; lui+addi pairs so shim symbol offsets never shift with layout). Everything else in
 ; the BSP is Rust.
 ;
-; Boot contract (CRANELIFT-ABI.md section 6): reset enters S mode,
-; RAM at 0. _boot_entry sets sp/gp/tp, sstatus.FS/VS, stvec,
+; Boot contract (CRANELIFT-ABI.md section 6, DECISIONS #26):
+; reset enters the boot ROM (S mode), which loads this image
+; from SD and jumps here with a0=hartid, a1=boot-ROM base,
+; a2=RAM size, a3=load address, sp=RAM top. _boot_entry sets
+; sp/gp/tp, sstatus.FS/VS, stvec,
 ; sscratch (trap stack top), zeroes BSS, calls Rust _start, and
 ; returns to the harness stub, which executes ebreak. .data needs
 ; no relocation copy in simulation (load address == run address,

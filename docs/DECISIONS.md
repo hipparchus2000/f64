@@ -1038,3 +1038,99 @@ Stage 6 remainder slice 2 (DDR #24 → HDMI → Ethernet/audio/boot ROM).
   and PLIC source 6 as fixed points; what it still owes is the
   ROM image/reset vector, DDR training on real boards, and
   loading LenaOS/BSP images (SD #19 is the obvious source).
+
+## #26 Boot ROM completion, Stage 6f (19 Dec 2026, flagged for Jeff)
+
+Stage 6 remainder slice 3 (DDR #24 → HDMI #25 → boot ROM →
+Ethernet/audio). Supersedes the #17 header stub and the Stage 1
+reset-PC-0 contract (#10).
+
+- **ROM image.** `boot/boot.s` assembled by the golden assembler
+  at origin `0x20000080`; `tools/make_bootrom.py` prepends the
+  header and emits identical bytes to `golden/bootrom_image.py`
+  (model) and `rtl/f64_bootrom_pkg.vhd` (SoC ROM);
+  `tests/run-tests.sh` runs `--check` so the generated files
+  cannot drift from the source. Image is 928 bytes in the 64 KiB
+  window at `0x20000000`. Loads anywhere in the window read the
+  image (zero past its end; no vector loads, as other MMIO),
+  stores and atomics fault, fetch is allowed (I-cache fills via
+  the SoC `rom_fetch` port muxed in the testbench; on FPGA this
+  is a ROM/BRAM read port).
+- **Reset vector + header v2.** Reset PC = `0x20000000` (model
+  default; RTL core `RESET_PC` generic defaults there, the
+  testbench passes 0 for RAM-loaded directed tests). `+0x00` is
+  a `jal` over the header, so header fields shift by 8 from the
+  v1 stub: `+0x08` magic `F64BOOT1`, `+0x10` version 2, `+0x18`
+  ROM base, `+0x20` ROM size, `+0x28` RAM base, `+0x30` SoC
+  base, `+0x38` harts wired, `+0x40` harts shaped, `+0x48` RAM
+  size (configured size spliced in by model/SoC, as #24's
+  `+0x40` was), `+0x50` entry (= ROM base), `+0x58` SD image
+  LBA, `+0x60` recommended load address, `+0x68` stack reserve,
+  `+0x70` header size, `+0x78` image size; code at `+0x80`.
+  *Flagged: the v1→v2 offset shift breaks nothing external (the
+  stub had no consumers outside this repo, all updated), but it
+  is a header ABI change for Jeff to approve.*
+- **SD kernel image format.** Header sector at fixed **LBA 64**
+  (leaves LBA 0–63 for an MBR/partition table; payload from LBA
+  65), 8-byte fields: magic `F64IMG1\0`, version 1, load
+  address, entry, payload length, FNV-1a/32 checksum over the
+  payload, rest zero. Validation: load 8-aligned and ≥ `0x1000`
+  (BSP shim placement), entry 4-aligned inside the image,
+  length non-zero, image ends ≥ 64 KiB below RAM top (that
+  reserve is the boot/kernel stack; recommended load `0x1000`).
+  `make_sd_image()` in the golden model builds cards; the
+  harness/TB `SD_FILE` injects initial card contents.
+  *Flagged: LBA 64, load-address floor/reserve and FNV-1a (not
+  CRC32C — crypto extension is still stubbed, and the ROM must
+  not depend on it) are Jeff's to move.*
+- **Boot sequence.** Banner `f64 boot`, RAM size discovered from
+  the DDR stub, `sp` = RAM top, SD INIT, header read + validate,
+  payload sectors copied to RAM (partial final sector handled),
+  checksum verified in RAM, loaded lines cache-cleaned,
+  `fence.i`, jump to entry with **a0 = hartid, a1 = boot-ROM
+  base, a2 = RAM size, a3 = load address**, S mode, paging/PMP
+  off, interrupts masked. SD completion is awaited by WFI on
+  the PLIC source-3 DONE level (`sie`=SE, `sstatus.SIE`=0), so
+  BUSY duration is never observed and model/RTL commit traces
+  agree exactly — the same determinism trick as the #19 WFI
+  settle, without the fixed 12k-cycle wait. Real DDR training
+  remains board work (init-done at reset in simulation, #24).
+- **Fallback.** Any failure prints `no valid image (n)` —
+  1 SD error/no card, 2 bad magic, 3 bad header, 4 bad
+  checksum — leaves `n` in a0 and parks in WFI (`sie`=ST,
+  `mtimecmp`=~0). No retry loop, no UART loader, no netboot:
+  *flagged — a recovery loader is a board decision, and the
+  parked WFI is the honest simulation behaviour.*
+- **BSP/docs.** BSP `boot` module (header readers, image
+  constants, FNV-1a), `memmap::BOOTROM_SIZE`, boot.s/README
+  entry contract; assembler symbols `bootrom_entry`,
+  `boot_image_lba`, `ddr_base/size`, `disp_base`; ISA doc reset
+  contract updated.
+- **Verification (19 Dec 2026).** Full `tests/run-tests.sh`
+  pass (3m00s): boot-ROM `--check`, golden model **665 checks**
+  (was 657; header v2, reset PC, valid boot to payload with
+  boot args, bad-magic/checksum/header/no-card fallback),
+  assembler 112, instruction suite 301, 4 program cases,
+  **87 directed GHDL programs** (3 new, all trace-exact:
+  `soc_boot_sd_image` — 700-byte pattern payload over 2 sectors
+  to RAM at `0x10000`, UART `f64 boot` + `kernel OK`, boot args
+  in s1–s3, 8,850 commits/35,390 cycles; `soc_boot_bad_magic`
+  — pattern card, fallback (2), trace-exact prefix to the
+  parked WFI; `soc_boot_bad_checksum` — fallback (4), likewise),
+  24 randomised / 7,131 commits, 8 paging-randomised / 4,396,
+  8 SoC-randomised / 4,371 (boot-ROM header/code offsets added
+  to the read mix), 4 GHDL program cases. BSP `cargo check`
+  clean (host). No BSP gate re-run (directed programs cover the
+  contract, as #24/#25; booting the BSP image itself from SD is
+  the LenaOS-compiling milestone's job).
+- **Next slice (Ethernet) readiness.** Nothing in the boot path
+  blocks it: next free SoC page is `0x10009000`, PLIC source 7
+  is free, the DMA coherency contract already exists (software
+  `CACHE clean/invalidate` around device buffers, ISA §10 —
+  SD PIO needed none, Ethernet DMA will), and the ROM loads the
+  kernel from SD only, so Ethernet is a kernel/BSP driver
+  concern, not a boot concern (no netboot unless Jeff asks).
+  Audio likewise untouched. What Ethernet still owes: MAC/PHY
+  model choice (RMII/MII pins are FPGA-stage), descriptor ring
+  vs PIO buffer window (SD's 512-byte window is the precedent),
+  and a TB packet peer.

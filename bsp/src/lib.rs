@@ -1,9 +1,9 @@
 //! f64 board support package — simulation SoC (19 Dec 2026).
 //!
-//! Hardware contract: DECISIONS #17 (UART/timer/GPIO/PLIC/boot-ROM
-//! stub), #19 (SD-over-SPI), #20 (PS/2), #21 (atomics), #24
-//! (256 MiB DDR RAM + discovery stub), #25 (HDMI framebuffer
-//! display). Every
+//! Hardware contract: DECISIONS #17 (UART/timer/GPIO/PLIC), #19
+//! (SD-over-SPI), #20 (PS/2), #21 (atomics), #24 (256 MiB DDR RAM
+//! + discovery stub), #25 (HDMI framebuffer display), #26 (boot
+//! ROM: reset vector, SD kernel image). Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
 //!
@@ -27,7 +27,7 @@ use core::ptr::{read_volatile, write_volatile};
 pub mod memmap {
     //! Simulation memory map. RAM at 0, 256 MiB DDR-class
     //! (DECISIONS #24; smaller boards report their real size via
-    //! `ddr::size()` / boot-ROM +0x40 — heap/stack below stay in
+    //! `ddr::size()` / boot-ROM +0x48 — heap/stack below stay in
     //! low RAM so the BSP gate layout is unchanged, LenaOS carves
     //! the rest).  Top of RAM is 0x1000_0000, just under the UART.
     pub const RAM_BASE: usize = 0;
@@ -48,7 +48,8 @@ pub mod memmap {
     pub const PS2_BASE: usize = 0x1000_6000;
     pub const DDR_BASE: usize = 0x1000_7000;
     pub const DISP_BASE: usize = 0x1000_8000;
-    pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24: was inside 256 MiB RAM
+    pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24, image #26
+    pub const BOOTROM_SIZE: usize = 0x1_0000;
 }
 
 // ---------------------------------------------------------------- MMIO
@@ -403,6 +404,48 @@ pub mod ddr {
     pub fn size() -> usize { unsafe { mmio_read64(DDR_BASE + 0x08) as usize } }
     pub fn ram_base() -> usize {
         unsafe { mmio_read64(DDR_BASE + 0x10) as usize }
+    }
+}
+
+// ---------------------------------------------------------------- Boot
+pub mod boot {
+    //! Boot ROM (DECISIONS #26): reset PC = BOOTROM_BASE, header
+    //! v2 (8-byte fields from +0x08), SD kernel image at fixed
+    //! LBA 64. Entry contract: S mode, paging/PMP off, interrupts
+    //! masked, sp = RAM top, a0 = hartid, a1 = BOOTROM_BASE,
+    //! a2 = RAM size, a3 = image load address. The ROM has
+    //! already cache-cleaned the image and executed fence.i.
+    //! Fallback (no valid image) prints the reason code and parks
+    //! in WFI; it never reaches the kernel.
+    use super::memmap::BOOTROM_BASE;
+    use super::mmio_read64;
+
+    pub const MAGIC: u64 = 0x3154_4f4f_4234_3646; // "F64BOOT1"
+    pub const HEADER_VERSION: u64 = 2;
+    pub const IMAGE_LBA: u32 = 64;
+    pub const IMAGE_MAGIC: u64 = 0x3147_4d49_4934_3646; // "F64IMG1"
+    pub const IMAGE_VERSION: u64 = 1;
+    pub const IMAGE_LOAD_DEFAULT: usize = 0x1000;
+    pub const STACK_RESERVE: usize = 0x1_0000;
+
+    fn field(off: usize) -> u64 {
+        unsafe { mmio_read64(BOOTROM_BASE + off) }
+    }
+    pub fn magic_ok() -> bool { field(0x08) == MAGIC }
+    pub fn header_version() -> u64 { field(0x10) }
+    pub fn ram_size() -> usize { field(0x48) as usize }
+    pub fn entry() -> usize { field(0x50) as usize }
+    pub fn image_lba() -> u32 { field(0x58) as u32 }
+    pub fn image_load_default() -> usize { field(0x60) as usize }
+    pub fn image_size() -> usize { field(0x78) as usize }
+
+    /// FNV-1a/32, the SD image payload checksum.
+    pub fn fnv1a32(data: &[u8]) -> u32 {
+        let mut h: u32 = 2166136261;
+        for &b in data {
+            h = (h ^ b as u32).wrapping_mul(16777619);
+        }
+        h
     }
 }
 

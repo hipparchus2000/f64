@@ -69,8 +69,9 @@
 -- harness/BSP elaborations pass 268435456), UART 0x10000000,
 -- timer 0x10001000, GPIO 0x10002000, PLIC 0x10003000, SD-over-SPI
 -- 0x10005000 (512-byte buffer window at +0x200), PS/2 0x10006000,
--- DDR stub 0x10007000 (RO status/size/base), boot-ROM header stub
--- 0x20000000 (moved #24, was inside 256 MiB RAM); else
+-- DDR stub 0x10007000 (RO status/size/base), boot ROM 0x20000000
+-- (moved #24; Stage 6f #26: real image, reset vector at its base,
+-- loads read it, stores fault, fetch allowed); else
 -- faults.  The peripherals themselves live in rtl/f64_soc.vhd
 -- (UART queue in the testbench); the core only decodes which
 -- addresses are loadable/storable MMIO so traps are precise and
@@ -83,7 +84,9 @@ use std.textio.all;
 
 entity f64_core is
   generic (
-    RAM_SIZE_BYTES : natural := 262144  -- see header (#24)
+    RAM_SIZE_BYTES : natural := 262144;  -- see header (#24)
+    RESET_PC : natural := 536870912  -- 0x20000000 boot ROM (#26);
+                                -- TB passes 0 for RAM-loaded tests
   );
   port (
     clk : in std_logic;
@@ -156,7 +159,8 @@ architecture rtl of f64_core is
   function mmio_load_ok(addr : u64) return boolean is
   begin
     return addr = UART_DATA or addr = UART_STAT
-      or reg_slot(addr, BOOTROM_BASE, 16#00#, 16#40#)      -- header
+      or (addr >= BOOTROM_BASE                              -- ROM (#26)
+          and addr < BOOTROM_BASE + 16#10000#)
       or reg_slot(addr, DDR_BASE, 16#00#, 16#10#)          -- DDR RO
       or reg_slot(addr, DISP_BASE, 16#00#, 16#50#)         -- display (#25)
       or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
@@ -3825,7 +3829,7 @@ begin
         res_valid_v := false; res_line_v := (others => '0');
         halted_v := false; halt_pc_v := (others => '0');
         cause_v := (others => '0');
-        pc_fetch_v := (others => '0');
+        pc_fetch_v := to_unsigned(RESET_PC, 64);
         fq_count_v := 0; fetch_stop_v := false; i_missed_v := false;
         rob_head_v := 0; rob_tail_v := 0; rob_count_v := 0;
         for i in 0 to ROB_N - 1 loop rob_v(i) := ROB_EMPTY; end loop;
@@ -3851,11 +3855,11 @@ begin
         dtlb_v := (others => TLB_EMPTY);
         itlb_rr_v := 0; dtlb_rr_v := 0;
         walk_active_v := false; walk_done_v := false;
-        imem_addr_r <= (others => '0');
+        imem_addr_r <= std_logic_vector(to_unsigned(RESET_PC, 64));
         dmem_addr_r <= (others => '0');
         dmem_wdata_r <= (others => '0');
         dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";
-        dbg_pc_r <= (others => '0');
+        dbg_pc_r <= std_logic_vector(to_unsigned(RESET_PC, 64));
         dbg_halted_r <= '0';
         dbg_cause_r <= (others => '0');
         ic_hits_r <= (others => '0'); ic_misses_r <= (others => '0');
@@ -4511,7 +4515,10 @@ begin
                   or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
                                fpa_v + 3, 2) then
               ffault_v := true; fcause_v := to_unsigned(1, 64);
-            elsif fpa_v >= to_unsigned(RAM_SIZE, 64) then
+            elsif fpa_v >= to_unsigned(RAM_SIZE, 64)
+                  and not (fpa_v >= BOOTROM_BASE
+                           and fpa_v + 4 <= BOOTROM_BASE + 16#10000#)
+                  then
               ffault_v := true; fcause_v := to_unsigned(1, 64);
             end if;
           end if;

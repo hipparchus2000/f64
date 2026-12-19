@@ -1,0 +1,8 @@
+{
+  "halted": 0,
+  "sd_reads": 3,
+  "uart": "f64 boot\nno valid image (4)\n",
+  "regs": {
+    "10": 4
+  }
+}

@@ -1,7 +1,7 @@
 # f64 BSP — board support package (simulation SoC)
 
 Rust `no_std` crate for the f64 SoC simulation map
-(DECISIONS #17/#19/#20/#21), plus `boot.s`, the hand-assembled
+(DECISIONS #17/#19/#20/#21/#24/#25/#26), plus `boot.s`, the hand-assembled
 boot/trap/CSR shim. Gate-verified 19 Dec 2026 on the golden model
 (toolchain `hello-bsp/`, exact UART, instret 319863).
 
@@ -24,6 +24,10 @@ placed by the flat linker. Everything else is Rust.
   #17/#19/#20/#24.
 - `ddr` — DDR discovery stub: status/init-done/size/ram-base.
   Flagged simulation choices, not a frozen board ABI.
+- `boot` — boot-ROM header v2 readers + SD image constants
+  (LBA 64, FNV-1a/32) and the entry contract (#26).
+- `display` — HDMI framebuffer controller (#25): mode config,
+  cache-clean present, vsync wait, frame hash.
 - `uart` — TX/RX + `core::fmt::Write` (`uprintln!` macro).
 - `timer` — mtime/mtimecmp/msip (hart 0 wired).
 - `gpio` — out/oe/in/irq-mask/status/set/clear.
@@ -45,12 +49,16 @@ placed by the flat linker. Everything else is Rust.
 
 ## Boot contract
 
-Reset S mode, RAM at 0. Shim `_boot_entry` sets sp/gp/tp,
+Reset enters the boot ROM (#26), which loads the image from SD
+(LBA 64 header + payload, FNV-1a/32 checked) and jumps to the
+entry with a0=hartid, a1=boot-ROM base, a2=RAM size,
+a3=load address, sp=RAM top. Shim `_boot_entry` sets sp/gp/tp,
 `sstatus.FS/VS=1`, `stvec`, `sscratch` (trap stack), zeroes BSS,
 calls Rust `_start`, clears `stvec`, returns to the harness stub
 whose `ebreak` halts. `.data` needs no relocation copy in
-simulation (load == run address); a ROM/XIP board image adds
-that copy in the shim. Nested traps are not supported (SIE
+simulation (load == run address); the boot ROM loads the flat
+image to its SD-header load address, so no relocation copy is
+needed unless the image is linked elsewhere. Nested traps are not supported (SIE
 clears on entry; handler must not fault).
 
 ## Limits

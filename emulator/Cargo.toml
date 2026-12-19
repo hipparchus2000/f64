@@ -1,0 +1,18 @@
+[package]
+name = "f64-emu"
+version = "0.1.0"
+edition = "2021"
+description = "Rust emulator for the f64 CPU + SoC, ported from the Python golden model"
+license = "MIT"
+
+[lib]
+name = "f64_emu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "f64-emu"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+debug = false

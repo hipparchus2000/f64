@@ -1395,3 +1395,45 @@ port plan: LenaOS `docs/PORT-F64.md` (214,900-line kernel+shared,
   the Python model); direct load only. *Flagged: image-size
   budget, heap window, fb carve-out, FP/vector save policy and
   the riscv64-name-for-f64 interim are Jeff's to move.*
+
+## #30 Rust emulator — golden model ported, trace-diffed (19 Dec 2026, flagged for Jeff)
+
+Jeff's sequence: Stage 6 remainder (#24–#28) → LenaOS compiling
+(#29) → Rust emulator (#23) → **pause before the inference
+accelerator** (not started).
+
+- **Where/why.** `emulator/` crate in this repo (not LenaOS): the
+  emulator is a second implementation of the f64 specification, so
+  it lives beside the golden model and RTL it is diffed against;
+  LenaOS consumes the binary as a release variant (#23). No external
+  crates (PNG dump, CRC-32 and exact FP rounding are in-tree), stable
+  Rust, library + `f64-emu` CLI.
+- **Reference rule.** The Python golden model remains the
+  specification. The port mirrors it deliberately, quirks included
+  (SPP polarity, merge-on-store MMIO, WFI fast-forward,
+  timing-dependent BUSY/streaming counters). Disagreement = Rust bug.
+- **Surface.** Full ISA (integer/R3, FP exact rounding all modes +
+  FTZ + canonical NaN, 128-bit SIMD/masks, LR/SC/AMO, PMP, paging/
+  TLB, CSR) and full Stage 6 SoC (UART, timer/RTC, GPIO, PLIC 1–8,
+  SD-SPI, PS/2, DDR 256 MiB discovery, HDMI fb scanout/hash, boot
+  ROM embedded from `golden/bootrom_image.py`, Ethernet, audio).
+  CLI: flat image load / SD card boot-ROM path, serial stdio,
+  commit-trace and final-state dumps, framebuffer PNG.
+- **Gate (19 Dec 2026).** `emulator/trace_diff.py`: all 93 directed
+  `rtl/tests` programs + 200 randomised programs (integer/FP/SIMD/
+  atomics/CSR/deterministic SoC MMIO, fixed seeds) + boot-ROM SD
+  boot — commit trace, UART and final state identical to Python,
+  294 cases / 285,619 commits. Two real bugs found and fixed by the
+  diff (FCLASS normal sign bit; FMA/add truncation-to-zero sign and
+  subnormal div/sqrt precision). LenaOS f64 image: UART at instret
+  2,670,000 byte-identical to the golden model; speed 0.036 MIPS
+  (Python, 74.8 s) → 24.3 MIPS (Rust, 0.11 s) on that workload,
+  ~680×; ~25–27 MIPS sustained over 200M instructions into browser
+  initialisation, well past the Python model's practical reach.
+- **Limits, flagged.** Interpreter only, no JIT (~25 MIPS; block
+  translation if desktop interaction needs it); single hart; crypto
+  traps illegal as specified; Ethernet/audio/PS2 peer injection via
+  library API, not CLI; serial input polled per 1M-instruction
+  chunk. *Flagged for Jeff: crate location, reference rule, and
+  whether ~25 MIPS is enough for the LenaOS release variant or a
+  JIT slice comes before/after the inference accelerator.*

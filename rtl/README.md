@@ -43,9 +43,15 @@ The core is simulation-grade RTL in the same spirit as the earlier
 stages: one clocked process holds the microarchitectural state in
 variables and steps the machine phase by phase each cycle (cache FSM
 beat → MMIO completion → interrupt check → commit → issue/execute →
-rename/dispatch → fetch → port drive). That is a faithful cycle
-model of the structures below, not a synthesis-ready datapath; no
-synthesis or timing closure has been attempted.
+rename/dispatch → fetch → port drive). Synthesisable-core refactor
+slices 1-3 (19 Dec 2026, DECISIONS #33, rtl/SYNTHESIS.md): no
+simulation constructs remain in f64_core.vhd/f64_soc.vhd (commit
+trace leaves on registered ports, bounded loops, shift-form
+dynamic reads, sticky-narrowed FP alignment) and the SoC
+synthesises under GHDL --synth; the core still OOMs GHDL synth
+(combinational FP/div/sqrt/vector + variable-array structures),
+so it is not yet a synthesis-ready datapath and no timing
+closure has been attempted.
 
 ## Files
 
@@ -252,8 +258,9 @@ programs including branches, loads and stores. This is the
 masterplan's "commit trace from Stage 3 day one" and it is the
 strongest evidence the OOO machinery is precise: any wrong-path
 commit, lost wakeup, forwarding error or rename bug shows up as a
-trace divergence at the exact commit. The file write is
-simulation-only and would be removed for synthesis.
+trace divergence at the exact commit. Since DECISIONS #33 the
+core itself writes no file: commits/markers leave on registered
+trace ports and the testbench renders the identical trace file.
 
 ## Memory interface and SoC map
 
@@ -314,10 +321,11 @@ is exactly what the non-blocking cache/LSQ work would then be for.
 
 - **Simulation-grade structure.** One clocked process with variable
   state; cache arrays are variables, not inferred BRAM with
-  synchronous read. No synthesis, timing closure or FPGA run has
-  been attempted. A synthesisable version needs the usual
+  synchronous read. Synthesis measured 19 Dec (DECISIONS #33):
+  SoC passes GHDL --synth, core OOMs it; no timing closure or
+  FPGA run. A synthesisable version needs the usual
   decomposition (registered cache reads change hit latency and
-  pipeline timing).
+  pipeline timing) plus multi-cycle FP/div/vector units.
 - **Multiply/divide, FP and SIMD combinational in execute**, as
   before. Correct in simulation, not a realistic FPGA timing path
   for 64-bit divide, the exact-integer FP datapath (which aligns

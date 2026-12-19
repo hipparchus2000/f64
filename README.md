@@ -121,7 +121,11 @@ multiply/divide, FP and SIMD combinational in execute
 FPGA-stage work),
 cache-miss handling
 blocking for the memory port (ALU/dispatch/commit continue during
-fills), simulation-grade structure with no synthesis/timing/FPGA
+fills), simulation-grade structure; synthesisable-core refactor
+slices 1-3 landed 19 Dec (trace ports/no textio in core, bounded
+loops, shift-form dynamic reads, sticky-narrowed FP alignment;
+SoC synthesises under GHDL --synth, core still OOMs GHDL synth
+at 6 GiB -- rtl/SYNTHESIS.md, DECISIONS #33), no timing/FPGA
 run yet. ISA open questions and design choices are in
 docs/DECISIONS.md, flagged for Jeff's review.
 

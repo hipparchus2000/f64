@@ -4,12 +4,19 @@
 -- RTL in the same spirit as Stages 1-2: one clocked process holds the
 -- microarchitectural state in variables and steps the machine phase
 -- by phase each cycle (commit -> issue/execute -> dispatch -> fetch,
--- with wakeup broadcast at execute).  That is a faithful cycle model
--- of the structures below, not a synthesis-ready datapath: no
--- synthesis/timing closure has been attempted, multiply/divide are
--- combinational in execute, and the commit-trace file write is
--- simulation-only.  Entity ports are identical to Stage 2, so the
--- testbench interface is unchanged.
+-- with wakeup broadcast at execute).  Synthesisable-core refactor
+-- slice 1 (19 Dec 2026, DECISIONS #33): the simulation-only commit
+-- trace file write is gone -- commits/markers leave on registered
+-- trace ports and the testbench writes the trace file, byte-identical
+-- format, so the golden trace-diff gate is unchanged.  No textio or
+-- other simulation constructs remain in this file.  Still honest:
+-- multiply/divide/FP are combinational in execute and the structures
+-- are variable arrays (registers + muxes, not inferred BRAM), so
+-- resource/Fmax -- measured in rtl/SYNTHESIS.md -- is not
+-- yet board-ready; timing closure has not been attempted.
+-- Dynamic slice reads are written as shift+resize throughout:
+-- GHDL 4.1 --synth crashes (CONSTRAINT_ERROR) on
+-- v((off+i)*8+7 downto (off+i)*8) reads; writes are fine.
 --
 -- Microarchitecture (see rtl/README.md for the full description):
 --   * Fetch 2/cycle into an 8-entry fetch queue, predicted by a
@@ -42,11 +49,13 @@
 --     miss-under-miss), but ALU/branch issue, dispatch and commit of
 --     non-memory instructions continue during a fill.
 --
--- Commit trace (simulation only): every committed instruction writes
--- one line "C <pc> <rd> <value>" (rd = -1 when nothing is written)
--- to f64_commit_trace.txt in the simulator's working directory, plus
--- "# rob_full" / "# mispredict" marker lines.  The harness diffs the
--- trace against the golden model stepping instruction by instruction.
+-- Commit trace ports: up to 2 commits/cycle on trace_valid(0/1)
+-- slots (pc, signed rd -- -1 = no write, 32+vd / 64+kd as before,
+-- 128-bit value, trace_wide = FP/vector 128-bit form), plus
+-- trace_mispredict / trace_rob_full marker pulses, all registered.
+-- The testbench renders them to f64_commit_trace.txt in the exact
+-- old format ("C <pc> <rd> <value>", "# rob_full", "# mispredict
+-- pc=..."); the harness diffs that against the golden model.
 --
 -- Stage 4a added scalar IEEE FP; Stage 4b (18 Dec 2026) adds
 -- 128-bit SIMD (VLD/VST masked, lane arithmetic, VDOT.S8/U8S8,
@@ -80,7 +89,6 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
-use std.textio.all;
 
 entity f64_core is
   generic (
@@ -118,7 +126,20 @@ entity f64_core is
     dbg_icache_hits   : out std_logic_vector(63 downto 0);
     dbg_icache_misses : out std_logic_vector(63 downto 0);
     dbg_dcache_hits   : out std_logic_vector(63 downto 0);
-    dbg_dcache_misses : out std_logic_vector(63 downto 0)
+    dbg_dcache_misses : out std_logic_vector(63 downto 0);
+    -- commit trace (registered; see header).  rd is signed 8-bit:
+    -- -1 no write, 0..31 GPR, 32+vd FP/vector, 64+kd mask.
+    trace_valid        : out std_logic_vector(1 downto 0);
+    trace_wide         : out std_logic_vector(1 downto 0);
+    trace_pc0          : out std_logic_vector(63 downto 0);
+    trace_pc1          : out std_logic_vector(63 downto 0);
+    trace_rd0          : out std_logic_vector(7 downto 0);
+    trace_rd1          : out std_logic_vector(7 downto 0);
+    trace_val0         : out std_logic_vector(127 downto 0);
+    trace_val1         : out std_logic_vector(127 downto 0);
+    trace_mispredict   : out std_logic;
+    trace_mispredict_pc : out std_logic_vector(63 downto 0);
+    trace_rob_full     : out std_logic
   );
 end entity f64_core;
 
@@ -257,23 +278,14 @@ architecture rtl of f64_core is
   signal dc_hits_r, dc_misses_r : u64 := (others => '0');
   signal regs_sig : regfile_t := (others => (others => '0'));
 
-  -- simulation-only commit trace (see header)
-  file trace_f : text open write_mode is "f64_commit_trace.txt";
-
-  function hex64(v : u64) return string is
-    constant digits : string := "0123456789abcdef";
-    variable s : string(1 to 16);
-  begin
-    for i in 0 to 15 loop
-      s(i + 1) := digits(to_integer(v(63 - i * 4 downto 60 - i * 4)) + 1);
-    end loop;
-    return s;
-  end function;
-
-  function hex128(v : u128) return string is
-  begin
-    return hex64(v(127 downto 64)) & hex64(v(63 downto 0));
-  end function;
+  signal trace_valid_r : std_logic_vector(1 downto 0) := "00";
+  signal trace_wide_r  : std_logic_vector(1 downto 0) := "00";
+  signal trace_pc0_r, trace_pc1_r : u64 := (others => '0');
+  signal trace_rd0_r, trace_rd1_r : signed(7 downto 0) := (others => '0');
+  signal trace_val0_r, trace_val1_r : u128 := (others => '0');
+  signal trace_mispredict_r : std_logic := '0';
+  signal trace_mispredict_pc_r : u64 := (others => '0');
+  signal trace_rob_full_r : std_logic := '0';
 
   -- decode classification helpers (opcode = instr[31:25])
   function op_of(instr : std_logic_vector(31 downto 0)) return integer is
@@ -373,7 +385,8 @@ architecture rtl of f64_core is
         match := shift_right(addr, 2) = addrs(i);
       elsif mode = 3 then                             -- NAPOT
         t := 0;
-        while t < 62 and addrs(i)(t) = '1' loop
+        for k in 0 to 61 loop          -- bounded form of while
+          exit when t >= 62 or addrs(i)(t) = '0';
           t := t + 1;
         end loop;
         match := shift_right(shift_right(addr, 2), t + 1)
@@ -760,14 +773,14 @@ architecture rtl of f64_core is
           return (bits => fp_inf_bits(fmt, sign),
                   flags => "00101");   -- OF|NX
         else                           -- largest finite
-          bits := shift_left(to_unsigned(2 * bias, 64), p - 1);
-          bits(p - 2 downto 0) := (others => '1');
+          bits := shift_left(to_unsigned(2 * bias, 64), p - 1)
+                  or (shift_left(to_unsigned(1, 64), p - 1) - 1);
           bits(nbits - 1) := sign;
           return (bits => fp_box(fmt, bits), flags => "00101");
         end if;
       end if;
       bits := shift_left(to_unsigned(e_unb + bias, 64), p - 1)
-              or resize(sig(p - 2 downto 0), 64);
+              or (sig and (shift_left(to_unsigned(1, 64), p - 1) - 1));
       bits(nbits - 1) := sign;
       return (bits => fp_box(fmt, bits), flags => flags);
     end if;
@@ -789,11 +802,21 @@ architecture rtl of f64_core is
   function fp_addsub(fmt : integer; a : fp_val_t; b : fp_val_t;
                      rm : integer; ftz : boolean) return fp_res_t is
     variable exp   : integer;
-    variable ma    : unsigned(4095 downto 0);
-    variable mb    : unsigned(4095 downto 0);
-    variable total : signed(4096 downto 0);
-    variable mag   : unsigned(4095 downto 0);
+    -- Sticky-narrowed alignment (DECISIONS #33): align to the
+    -- larger exponent with 160 bits below it, truncating the
+    -- smaller operand and remembering the lost fraction as
+    -- sticky.  Exact for rounding: truncation only happens when
+    -- exponents differ by >160, so no cancellation can bring the
+    -- lost bits near the guard position; the sign-aware sticky
+    -- adjustment below makes fp_round see the exact magnitude
+    -- interval.  (Was exact 4096-bit alignment -- synthesis OOM.)
+    variable ma    : unsigned(319 downto 0);
+    variable mb    : unsigned(319 downto 0);
+    variable total : signed(320 downto 0);
+    variable mag   : unsigned(319 downto 0);
     variable sign  : std_logic;
+    variable sticky : boolean := false;
+    variable eps_sign : std_logic := '0';
   begin
     if a.kind = 3 or b.kind = 3 then
       if (a.kind = 3 and not a.quiet) or (b.kind = 3 and not b.quiet) then
@@ -816,31 +839,60 @@ architecture rtl of f64_core is
       if rm = 2 and a.sign /= b.sign then sign := '1'; end if;
       return (bits => fp_zero_bits(fmt, sign), flags => "00000");
     end if;
-    if a.exp < b.exp then exp := a.exp; else exp := b.exp; end if;
-    ma := shift_left(resize(a.mant, 4096), a.exp - exp);
-    mb := shift_left(resize(b.mant, 4096), b.exp - exp);
-    if a.sign = '1' then
-      total := -signed(resize(ma, 4097));
+    if a.kind = 0 then
+      return fp_round(fmt, b.sign, b.mant, b.exp, false, rm, ftz);
+    end if;
+    if b.kind = 0 then
+      return fp_round(fmt, a.sign, a.mant, a.exp, false, rm, ftz);
+    end if;
+    if a.exp > b.exp then exp := a.exp - 160;
+    else exp := b.exp - 160; end if;
+    if a.exp >= exp then
+      ma := shift_left(resize(a.mant, 320), a.exp - exp);
     else
-      total := signed(resize(ma, 4097));
+      ma := shift_right(resize(a.mant, 320), exp - a.exp);
+      sticky := a.mant /= 0 and (exp - a.exp >= 64 or
+        (a.mant and (shift_left(to_unsigned(1, 64), exp - a.exp) - 1))
+          /= 0);
+      eps_sign := a.sign;
+    end if;
+    if b.exp >= exp then
+      mb := shift_left(resize(b.mant, 320), b.exp - exp);
+    else
+      mb := shift_right(resize(b.mant, 320), exp - b.exp);
+      sticky := b.mant /= 0 and (exp - b.exp >= 64 or
+        (b.mant and (shift_left(to_unsigned(1, 64), exp - b.exp) - 1))
+          /= 0);
+      eps_sign := b.sign;
+    end if;
+    if a.sign = '1' then
+      total := -signed(resize(ma, 321));
+    else
+      total := signed(resize(ma, 321));
     end if;
     if b.sign = '1' then
-      total := total - signed(resize(mb, 4097));
+      total := total - signed(resize(mb, 321));
     else
-      total := total + signed(resize(mb, 4097));
+      total := total + signed(resize(mb, 321));
     end if;
-    if total = 0 then                  -- exact cancellation
+    if total = 0 and not sticky then   -- exact cancellation
       if rm = 2 then sign := '1'; else sign := '0'; end if;
       return (bits => fp_zero_bits(fmt, sign), flags => "00000");
     end if;
     if total < 0 then
       sign := '1';
-      mag := unsigned(resize(-total, 4096));
-    else
+      mag := unsigned(resize(-total, 320));
+    elsif total > 0 then
       sign := '0';
-      mag := unsigned(resize(total, 4096));
+      mag := unsigned(resize(total, 320));
+    else
+      sign := eps_sign;                -- magnitude is pure epsilon
+      mag := (others => '0');
     end if;
-    return fp_round(fmt, sign, mag, exp, false, rm, ftz);
+    if sticky and total /= 0 and eps_sign /= sign then
+      mag := mag - 1;                  -- |exact| = mag-1 + (1-eps)
+    end if;
+    return fp_round(fmt, sign, mag, exp, sticky, rm, ftz);
   end function;
 
   function fp_mul(fmt : integer; a : fp_val_t; b : fp_val_t;
@@ -934,7 +986,8 @@ architecture rtl of f64_core is
     rad  := shift_left(resize(mant, 384), 320);
     remv := rad;
     bitv := shift_left(to_unsigned(1, 384), 372);
-    while bitv /= 0 loop
+    for k in 0 to 186 loop             -- bitv = 1<<372, >>=2/iter
+      exit when bitv = 0;
       if remv >= root + bitv then
         remv := remv - (root + bitv);
         root := shift_right(root, 1) + bitv;
@@ -958,11 +1011,13 @@ architecture rtl of f64_core is
     variable prod_mant : unsigned(127 downto 0);
     variable prod_exp  : integer;
     variable exp       : integer;
-    variable mp        : unsigned(4095 downto 0);
-    variable mc        : unsigned(4095 downto 0);
-    variable total     : signed(4096 downto 0);
-    variable mag       : unsigned(4095 downto 0);
+    variable mp        : unsigned(319 downto 0);
+    variable mc        : unsigned(319 downto 0);
+    variable total     : signed(320 downto 0);
+    variable mag       : unsigned(319 downto 0);
     variable sign      : std_logic;
+    variable sticky    : boolean := false;
+    variable eps_sign  : std_logic := '0';
   begin
     prod_sign := a.sign xor b.sign;
     if variant >= 2 then prod_sign := not prod_sign; end if;
@@ -997,31 +1052,62 @@ architecture rtl of f64_core is
       if rm = 2 and prod_sign /= c_sign then sign := '1'; end if;
       return (bits => fp_zero_bits(fmt, sign), flags => "00000");
     end if;
-    if prod_exp < c.exp then exp := prod_exp; else exp := c.exp; end if;
-    mp := shift_left(resize(prod_mant, 4096), prod_exp - exp);
-    mc := shift_left(resize(c.mant, 4096), c.exp - exp);
-    if prod_sign = '1' then
-      total := -signed(resize(mp, 4097));
+    if prod_mant = 0 then
+      return fp_round(fmt, c_sign, c.mant, c.exp, false, rm, ftz);
+    end if;
+    if c.kind = 0 then
+      return fp_round(fmt, prod_sign, prod_mant, prod_exp,
+                      false, rm, ftz);
+    end if;
+    -- Sticky-narrowed alignment, as fp_addsub (DECISIONS #33).
+    if prod_exp > c.exp then exp := prod_exp - 160;
+    else exp := c.exp - 160; end if;
+    if prod_exp >= exp then
+      mp := shift_left(resize(prod_mant, 320), prod_exp - exp);
     else
-      total := signed(resize(mp, 4097));
+      mp := shift_right(resize(prod_mant, 320), exp - prod_exp);
+      sticky := prod_mant /= 0 and (exp - prod_exp >= 128 or
+        (prod_mant and
+          (shift_left(to_unsigned(1, 128), exp - prod_exp) - 1)) /= 0);
+      eps_sign := prod_sign;
+    end if;
+    if c.exp >= exp then
+      mc := shift_left(resize(c.mant, 320), c.exp - exp);
+    else
+      mc := shift_right(resize(c.mant, 320), exp - c.exp);
+      sticky := c.mant /= 0 and (exp - c.exp >= 64 or
+        (c.mant and (shift_left(to_unsigned(1, 64), exp - c.exp) - 1))
+          /= 0);
+      eps_sign := c_sign;
+    end if;
+    if prod_sign = '1' then
+      total := -signed(resize(mp, 321));
+    else
+      total := signed(resize(mp, 321));
     end if;
     if c_sign = '1' then
-      total := total - signed(resize(mc, 4097));
+      total := total - signed(resize(mc, 321));
     else
-      total := total + signed(resize(mc, 4097));
+      total := total + signed(resize(mc, 321));
     end if;
-    if total = 0 then
+    if total = 0 and not sticky then
       if rm = 2 then sign := '1'; else sign := '0'; end if;
       return (bits => fp_zero_bits(fmt, sign), flags => "00000");
     end if;
     if total < 0 then
       sign := '1';
-      mag := unsigned(resize(-total, 4096));
-    else
+      mag := unsigned(resize(-total, 320));
+    elsif total > 0 then
       sign := '0';
-      mag := unsigned(resize(total, 4096));
+      mag := unsigned(resize(total, 320));
+    else
+      sign := eps_sign;
+      mag := (others => '0');
     end if;
-    return fp_round(fmt, sign, mag, exp, false, rm, ftz);
+    if sticky and total /= 0 and eps_sign /= sign then
+      mag := mag - 1;
+    end if;
+    return fp_round(fmt, sign, mag, exp, sticky, rm, ftz);
   end function;
 
   -- -1/0/1, or 2 if unordered (either NaN).  -0 = +0.
@@ -1981,6 +2067,17 @@ begin
   dbg_icache_misses <= std_logic_vector(ic_misses_r);
   dbg_dcache_hits   <= std_logic_vector(dc_hits_r);
   dbg_dcache_misses <= std_logic_vector(dc_misses_r);
+  trace_valid <= trace_valid_r;
+  trace_wide  <= trace_wide_r;
+  trace_pc0   <= std_logic_vector(trace_pc0_r);
+  trace_pc1   <= std_logic_vector(trace_pc1_r);
+  trace_rd0   <= std_logic_vector(trace_rd0_r);
+  trace_rd1   <= std_logic_vector(trace_rd1_r);
+  trace_val0  <= std_logic_vector(trace_val0_r);
+  trace_val1  <= std_logic_vector(trace_val1_r);
+  trace_mispredict    <= trace_mispredict_r;
+  trace_mispredict_pc <= std_logic_vector(trace_mispredict_pc_r);
+  trace_rob_full      <= trace_rob_full_r;
   dbg_reg_data <= (others => '0') when dbg_reg_addr = "00000"
                   else std_logic_vector(
                          regs_sig(to_integer(unsigned(dbg_reg_addr))));
@@ -2244,30 +2341,46 @@ begin
     variable walk_table_v  : u64 := (others => '0');  -- table PA
     variable walk_asid_v   : unsigned(15 downto 0) := (others => '0');
 
+    -- Commit-trace slots for this cycle (max 2 commits/cycle by
+    -- construction: commit loop bound + MMIO completion sets
+    -- committed_v := 2).  Cleared at the top of each active cycle,
+    -- driven onto the registered trace ports in phase H.
+    variable trace_count_v : natural range 0 to 2 := 0;
+    variable trace_wide_v  : std_logic_vector(1 downto 0) := "00";
+    variable trace_pc0_v, trace_pc1_v : u64 := (others => '0');
+    variable trace_rd0_v, trace_rd1_v : integer range -1 to 71 := -1;
+    variable trace_val0_v, trace_val1_v : u128 := (others => '0');
+    variable trace_mispredict_v : boolean := false;
+    variable trace_mispredict_pc_v : u64 := (others => '0');
+    variable trace_rob_full_v : boolean := false;
+
     ----------------------------------------------------------------
     -- procedures (access the process variables above)
     ----------------------------------------------------------------
     procedure trace_commit(pc : u64; rd : integer; value : u64) is
-      variable l : line;
     begin
-      write(l, string'("C ") & hex64(pc) & " "
-               & integer'image(rd) & " " & hex64(value));
-      writeline(trace_f, l);
+      if trace_count_v = 0 then
+        trace_pc0_v := pc; trace_rd0_v := rd;
+        trace_val0_v := resize(value, 128); trace_wide_v(0) := '0';
+        trace_count_v := 1;
+      elsif trace_count_v = 1 then
+        trace_pc1_v := pc; trace_rd1_v := rd;
+        trace_val1_v := resize(value, 128); trace_wide_v(1) := '0';
+        trace_count_v := 2;
+      end if;
     end procedure;
 
     procedure trace_commit128(pc : u64; rd : integer; value : u128) is
-      variable l : line;
     begin
-      write(l, string'("C ") & hex64(pc) & " "
-               & integer'image(rd) & " " & hex128(value));
-      writeline(trace_f, l);
-    end procedure;
-
-    procedure trace_marker(msg : string) is
-      variable l : line;
-    begin
-      write(l, msg);
-      writeline(trace_f, l);
+      if trace_count_v = 0 then
+        trace_pc0_v := pc; trace_rd0_v := rd;
+        trace_val0_v := value; trace_wide_v(0) := '1';
+        trace_count_v := 1;
+      elsif trace_count_v = 1 then
+        trace_pc1_v := pc; trace_rd1_v := rd;
+        trace_val1_v := value; trace_wide_v(1) := '1';
+        trace_count_v := 2;
+      end if;
     end procedure;
 
     -- Rebuild the RAT from the surviving ROB (oldest to youngest, so
@@ -2551,9 +2664,9 @@ begin
       else dc_lru_v(set) := 0; end if;
       line_v := dc_data_v(set, way);
       for i in 0 to 7 loop
-        pte(i * 8 + 7 downto i * 8) := unsigned(line_v(
-          to_integer(pte_pa(4 downto 3)) * 64 + i * 8 + 7
-          downto to_integer(pte_pa(4 downto 3)) * 64 + i * 8));
+        pte(i * 8 + 7 downto i * 8) := resize(shift_right(
+          unsigned(line_v),
+          to_integer(pte_pa(4 downto 3)) * 64 + i * 8), 8);
       end loop;
       ppn := pte(53 downto 10);
       if pte(0) = '0' or pte(9 downto 8) /= "00"
@@ -3047,10 +3160,9 @@ begin
                   a_old := (others => '0');
                   for i in 0 to 7 loop
                     if i < a_size then
-                      a_old(i * 8 + 7 downto i * 8) := unsigned(
-                        a_line((to_integer(tpa(4 downto 0)) + i) * 8 + 7
-                               downto
-                               (to_integer(tpa(4 downto 0)) + i) * 8));
+                      a_old(i * 8 + 7 downto i * 8) := resize(
+                        shift_right(unsigned(a_line),
+                          (to_integer(tpa(4 downto 0)) + i) * 8), 8);
                     end if;
                   end loop;
                   if a_size = 4 then
@@ -3224,7 +3336,7 @@ begin
         predictor_update(e.pc, e.is_cond, was_taken, target, e.pred_ghr);
         rob_v(ri).done := true;
         if actual_next /= e.pred_next then
-          trace_marker("# mispredict pc=" & hex64(e.pc));
+          trace_mispredict_v := true; trace_mispredict_pc_v := e.pc;
           if e.is_cond then
             ghr_v := ((e.pred_ghr mod 256) * 2)
                      + boolean'pos(was_taken);
@@ -3396,16 +3508,16 @@ begin
             line_v := dc_data_v(set, way);
             chunk := (others => '0');
             for i in 0 to 7 loop
-              chunk(i * 8 + 7 downto i * 8) := unsigned(line_v(
-                to_integer(addr(4 downto 3)) * 64 + i * 8 + 7
-                downto to_integer(addr(4 downto 3)) * 64 + i * 8));
+              chunk(i * 8 + 7 downto i * 8) := resize(shift_right(
+                unsigned(line_v),
+                to_integer(addr(4 downto 3)) * 64 + i * 8), 8);
             end loop;
             raw := shift_right(chunk, to_integer(addr(2 downto 0)) * 8);
             raw128 := (others => '0');
             for i in 0 to 15 loop
-              raw128(i * 8 + 7 downto i * 8) := unsigned(line_v(
-                boolean'pos(addr(4) = '1') * 128 + i * 8 + 7
-                downto boolean'pos(addr(4) = '1') * 128 + i * 8));
+              raw128(i * 8 + 7 downto i * 8) := resize(shift_right(
+                unsigned(line_v),
+                boolean'pos(addr(4) = '1') * 128 + i * 8), 8);
             end loop;
             -- Store-to-load forwarding: merge bytes from every older
             -- uncommitted store (oldest first, youngest wins).  Issue
@@ -3890,8 +4002,14 @@ begin
         ic_hits_r <= (others => '0'); ic_misses_r <= (others => '0');
         dc_hits_r <= (others => '0'); dc_misses_r <= (others => '0');
         regs_sig <= (others => (others => '0'));
+        trace_count_v := 0; trace_wide_v := "00";
+        trace_mispredict_v := false; trace_rob_full_v := false;
+        trace_valid_r <= "00"; trace_wide_r <= "00";
+        trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
 
       elsif halted_v then
+        trace_valid_r <= "00"; trace_wide_r <= "00";
+        trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
         dmem_we_r <= '0';
         dmem_re_r <= '0';
         dbg_halted_r <= '1';
@@ -3960,6 +4078,8 @@ begin
         end if;
 
         committed_v := 0;
+        trace_count_v := 0; trace_wide_v := "00";
+        trace_mispredict_v := false; trace_rob_full_v := false;
 
         ----------------------------------------------------------
         -- Phase B: complete a serialised MMIO access driven last
@@ -4056,7 +4176,8 @@ begin
           -- starts its serialised port cycle here, serialising
           -- instructions execute here, traps dispatch here.
           --------------------------------------------------------
-          while committed_v < 2 and rob_count_v > 0 loop
+          for commit_iter in 0 to 1 loop  -- bounded: max 2 commits
+            exit when committed_v >= 2 or rob_count_v = 0;
             e_v := rob_v(rob_head_v);
             if e_v.trap then
               trap_dispatch(e_v.cause, e_v.tval, e_v.pc,
@@ -4233,11 +4354,12 @@ begin
         -- loss) and behind a serialising instruction.
         ----------------------------------------------------------
         dispatched_v := 0;
-        while dispatched_v < 2 and fq_count_v > 0 loop
+        for dispatch_iter in 0 to 1 loop  -- bounded: max 2 dispatch
+          exit when dispatched_v >= 2 or fq_count_v = 0;
           fq_e_v := fq_v(0);
           op_v := op_of(fq_e_v.instr);
           if rob_count_v = ROB_N then
-            trace_marker("# rob_full");
+            trace_rob_full_v := true;
             exit;
           end if;
           if serial_in_rob_v then
@@ -4521,8 +4643,9 @@ begin
         -- fetch waits; D-side fills do not block fetch hits.
         ----------------------------------------------------------
         fetched_v := 0;
-        while fetched_v < 2 and fq_count_v < FQ_N
-              and not fetch_stop_v and not halted_v loop
+        for fetch_iter in 0 to 1 loop  -- bounded: max 2 fetch
+          exit when fetched_v >= 2 or fq_count_v >= FQ_N
+                    or fetch_stop_v or halted_v;
           -- fetch fault check (misalign, then page fault, then PMP
           -- on the physical address, then bus)
           ffault_v := false;
@@ -4577,9 +4700,9 @@ begin
           end if;
           line_v := ic_data_v(set_v, way_v);
           for i in 0 to 3 loop
-            instr_v(i * 8 + 7 downto i * 8) := line_v(
-              to_integer(fpa_v(4 downto 2)) * 32 + i * 8 + 7
-              downto to_integer(fpa_v(4 downto 2)) * 32 + i * 8);
+            instr_v(i * 8 + 7 downto i * 8) := std_logic_vector(
+              resize(shift_right(unsigned(line_v),
+                to_integer(fpa_v(4 downto 2)) * 32 + i * 8), 8));
           end loop;
           if not i_missed_v then
             ic_hits_v := ic_hits_v + 1;
@@ -4651,9 +4774,9 @@ begin
         chunk_v := (others => '0');
         if beat_v <= 3 then
           for i in 0 to 7 loop
-            chunk_v(i * 8 + 7 downto i * 8) :=
-              wb_line_v(beat_v * 64 + i * 8 + 7
-                        downto beat_v * 64 + i * 8);
+            chunk_v(i * 8 + 7 downto i * 8) := std_logic_vector(
+              resize(shift_right(unsigned(wb_line_v),
+                                  beat_v * 64 + i * 8), 8));
           end loop;
         end if;
         if mmio_inflight_v then
@@ -4692,6 +4815,20 @@ begin
         ic_hits_r <= ic_hits_v; ic_misses_r <= ic_misses_v;
         dc_hits_r <= dc_hits_v; dc_misses_r <= dc_misses_v;
         regs_sig <= regs_v;
+        if trace_count_v >= 1 then trace_valid_r(0) <= '1';
+        else trace_valid_r(0) <= '0'; end if;
+        if trace_count_v >= 2 then trace_valid_r(1) <= '1';
+        else trace_valid_r(1) <= '0'; end if;
+        trace_wide_r <= trace_wide_v;
+        trace_pc0_r <= trace_pc0_v; trace_pc1_r <= trace_pc1_v;
+        trace_rd0_r <= to_signed(trace_rd0_v, 8);
+        trace_rd1_r <= to_signed(trace_rd1_v, 8);
+        trace_val0_r <= trace_val0_v; trace_val1_r <= trace_val1_v;
+        if trace_mispredict_v then trace_mispredict_r <= '1';
+        else trace_mispredict_r <= '0'; end if;
+        trace_mispredict_pc_r <= trace_mispredict_pc_v;
+        if trace_rob_full_v then trace_rob_full_r <= '1';
+        else trace_rob_full_r <= '0'; end if;
       end if;
     end if;
   end process core;

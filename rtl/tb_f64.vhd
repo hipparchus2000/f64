@@ -41,6 +41,11 @@
 -- link down.
 -- Stage 6h (DECISIONS #28): audio PCM peer -- aud_* frame stream
 -- captured byte-exact and reported as AUDIO_TX hex + frame count.
+-- Synthesisable-core slice 1 (DECISIONS #33): the core no longer
+-- writes f64_commit_trace.txt itself (that was the last simulation
+-- construct in f64_core.vhd); this TB renders the registered trace
+-- ports to that file, sampled on the falling edge, in the exact
+-- old format and intra-cycle order (commits, mispredict, rob_full).
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -186,6 +191,15 @@ architecture sim of tb_f64 is
   signal dbg_reg_addr : std_logic_vector(4 downto 0) := (others => '0');
   signal dbg_ic_hits, dbg_ic_misses, dbg_dc_hits, dbg_dc_misses
     : std_logic_vector(63 downto 0) := (others => '0');
+  signal trace_valid_s, trace_wide_s : std_logic_vector(1 downto 0)
+    := "00";
+  signal trace_pc0_s, trace_pc1_s, trace_mispredict_pc_s
+    : std_logic_vector(63 downto 0) := (others => '0');
+  signal trace_rd0_s, trace_rd1_s : std_logic_vector(7 downto 0)
+    := (others => '0');
+  signal trace_val0_s, trace_val1_s : std_logic_vector(127 downto 0)
+    := (others => '0');
+  signal trace_mispredict_s, trace_rob_full_s : std_logic := '0';
 
   -- Behavioural SD card storage: pattern-filled until a block is
   -- written, then the written bytes overlay it (DECISIONS #19).
@@ -346,8 +360,59 @@ begin
       dbg_pc => dbg_pc, dbg_halted => dbg_halted, dbg_cause => dbg_cause,
       dbg_reg_addr => dbg_reg_addr, dbg_reg_data => dbg_reg_data,
       dbg_icache_hits => dbg_ic_hits, dbg_icache_misses => dbg_ic_misses,
-      dbg_dcache_hits => dbg_dc_hits, dbg_dcache_misses => dbg_dc_misses
+      dbg_dcache_hits => dbg_dc_hits, dbg_dcache_misses => dbg_dc_misses,
+      trace_valid => trace_valid_s, trace_wide => trace_wide_s,
+      trace_pc0 => trace_pc0_s, trace_pc1 => trace_pc1_s,
+      trace_rd0 => trace_rd0_s, trace_rd1 => trace_rd1_s,
+      trace_val0 => trace_val0_s, trace_val1 => trace_val1_s,
+      trace_mispredict => trace_mispredict_s,
+      trace_mispredict_pc => trace_mispredict_pc_s,
+      trace_rob_full => trace_rob_full_s
     );
+
+  -- Commit-trace file writer (see header).  Falling-edge sample:
+  -- trace ports are registered on the rising edge, so they are
+  -- stable here, including the final halt cycle (no next rising
+  -- edge follows it in the stimulus loop).
+  trace_writer : process(clk)
+    file trace_f : text open write_mode is "f64_commit_trace.txt";
+    variable l : line;
+    procedure emit(pc : std_logic_vector(63 downto 0);
+                   rd : std_logic_vector(7 downto 0);
+                   val : std_logic_vector(127 downto 0);
+                   wide : std_logic) is
+    begin
+      if wide = '1' then
+        write(l, string'("C ") & hex64(pc) & " "
+                 & integer'image(to_integer(signed(rd))) & " "
+                 & hex64(val(127 downto 64))
+                 & hex64(val(63 downto 0)));
+      else
+        write(l, string'("C ") & hex64(pc) & " "
+                 & integer'image(to_integer(signed(rd))) & " "
+                 & hex64(val(63 downto 0)));
+      end if;
+      writeline(trace_f, l);
+    end procedure;
+  begin
+    if falling_edge(clk) then
+      if trace_valid_s(0) = '1' then
+        emit(trace_pc0_s, trace_rd0_s, trace_val0_s, trace_wide_s(0));
+      end if;
+      if trace_valid_s(1) = '1' then
+        emit(trace_pc1_s, trace_rd1_s, trace_val1_s, trace_wide_s(1));
+      end if;
+      if trace_mispredict_s = '1' then
+        write(l, string'("# mispredict pc=")
+                 & hex64(trace_mispredict_pc_s));
+        writeline(trace_f, l);
+      end if;
+      if trace_rob_full_s = '1' then
+        write(l, string'("# rob_full"));
+        writeline(trace_f, l);
+      end if;
+    end if;
+  end process;
 
   uart_rx_ready <= '1' when rx_idx_r < rx_count_r else '0';
 

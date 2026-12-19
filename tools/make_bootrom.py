@@ -107,7 +107,9 @@ package body f64_bootrom_pkg is
   begin
     if off >= 16#48# and off < 16#50# then
       rs := to_unsigned(ram_size, 64);
-      return rs((off - 16#48#) * 8 + 7 downto (off - 16#48#) * 8);
+      -- shift+resize, not a dynamic slice: GHDL --synth crashes on
+      -- rs((off-72)*8+7 downto (off-72)*8) (DECISIONS #33).
+      return resize(shift_right(rs, (off - 16#48#) * 8), 8);
     elsif off < BOOTROM_IMAGE_SIZE then
       return BOOTROM_IMAGE(off);
     else

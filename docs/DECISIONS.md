@@ -1538,3 +1538,63 @@ source, display CTRL write counts, first-exception record,
   identical. LenaOS x86_64 cargo check clean. Display tick
   hashing no longer div/mods per byte (halved MIPS with scanout
   on). Pause before inference accelerator stands; no JIT.
+
+## #33 Synthesisable-core refactor slices 1–3, trace-diff gated (19 Dec 2026)
+
+Jeff: "do f64 synthesisable-core refactor trace-diff gated"
+(single-core baseline folder, release procedure step 1). Slices,
+each gated by the GHDL harness directed + randomised commit-trace
+diff vs the golden model (93 directed + 8 randomised + 8
+paging-randomised + 8 SoC-randomised at `--random 8`):
+
+1. **Trace ports.** The commit-trace textio file write — the last
+   simulation construct in `f64_core.vhd` — is replaced by
+   registered trace ports (2 commit slots/cycle: pc, signed rd
+   -1/0..31/32+vd/64+kd, 128-bit value, wide flag; plus
+   mispredict/rob_full pulses). `tb_f64.vhd` renders
+   `f64_commit_trace.txt` byte-identical in format and
+   intra-cycle order (commits, mispredict, rob_full), sampled on
+   the falling edge so the halt cycle is captured.
+2. **Bounded loops, shift-form dynamic reads.** Five `while`
+   loops → bounded `for`+`exit` (PMP NAPOT scan, FP sqrt,
+   commit/dispatch/fetch 2-wide loops). GHDL 4.1 `--synth`
+   crashes (CONSTRAINT_ERROR, reproduced in isolation) on
+   dynamic slice *reads* `v((off+i)*8+7 downto (off+i)*8)`;
+   seven read sites (cache-line extracts in walker/load/atomic/
+   fetch/writeback, FP sig mask, largest-finite bits) rewritten
+   as shift+resize/mask, semantics identical. Same fix in
+   `bootrom_byte` via `tools/make_bootrom.py` (image unchanged,
+   `--check` clean).
+3. **Sticky-narrowed FP alignment.** `fp_addsub`/`fp_fma` exact
+   4096-bit alignment → 320-bit, aligning to the larger
+   exponent with 160 bits below it and a sign-aware sticky for
+   the truncated smaller operand (exact for rounding;
+   truncation only at exponent diff >160). Zero-operand
+   shortcuts preserve subnormal exactness.
+
+**Measured synthesis** (`tools/synth_check.py`, GHDL 4.1 LLVM
+`--synth --out=verilog`, Yosys 0.33; full detail
+`rtl/SYNTHESIS.md`): `f64_soc` **synthesises** — 9.96 MB
+Verilog netlist, boot ROM inferred ROM 928×8 replicated per
+read port, SD/eth/audio buffers RAM. Yosys `synth_ecp5` on it
+did not finish in 900 s on the shared 1.5-CPU box, so no SoC
+LUT count is claimed. `f64_core` **OOMs GHDL synth** at the
+6 GiB limit (~2 min, no netlist), including with `vec_exec`
+stubbed in a scratch copy — scalar FP/div/sqrt combinational
+datapaths plus variable-array ROB/IQ/LSQ/caches (registers +
+muxes, not BRAM) exceed it. No core LUT/FF/BRAM or Fmax is
+claimed; the 40–60 MHz proposal estimate remains unmeasured.
+
+**Next slices:** multi-cycle shared FP/div/sqrt + lane-serial
+vector execute (IQ-entry stall, architectural trace unchanged,
+cycle counts move), then synchronous-read RAM decomposition
+of caches/ROB/IQ (hit-latency/pipeline-timing change, same
+trace gate), then Yosys+nextpnr PnR/Fmax on a named part.
+
+*Flagged for Jeff: board decision still open and not made —
+ULX3S (ECP5-85, open toolchain, 32 MB SDRAM squeezes
+LenaOS+browser) vs Arty A7-100T class (Vivado, headroom) vs
+cheaper finished 85K-LUT-class board with SDRAM/HDMI/SD routed
+(his stated want). No hardware purchased. SoC simulation
+assumes 256 MiB DDR (#24); a hardware config will be smaller
+and discovered via BootInfo.*

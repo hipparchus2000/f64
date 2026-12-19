@@ -1,6 +1,7 @@
-# f64 Cranelift ABI — frozen for slice 1 (19 Dec 2026)
+# f64 Cranelift ABI — frozen for slice 1, slice 2 landed (19 Dec 2026)
 
-Status: **slice-1 freeze, flagged for Jeff.** This document freezes the
+Status: **slice-1 freeze plus slice-2 scalar FP + mem* state, flagged
+for Jeff.** This document freezes the
 calling convention the Cranelift backend (fork in
 `~/workspace/f64-toolchain/`, outside this repo) will implement, so
 backend work stops re-deciding it per session. Items marked
@@ -51,16 +52,17 @@ allocated. The backend must never allocate `r0`, `gp`, `tp`, or `k0`.
 - Scalar FP args: `v8`–`v15` in order, independent counter from
   integer args. f32 NaN-boxed in the low 32 bits.
 - 128-bit vector args: `v8`–`v15`, same counter as scalar FP.
-  **UNFROZEN:** mixed FP/vector counter sharing vs separate counters;
-  slice 1 (integer-only) does not depend on it, slice 2 must decide
-  before FP lowering lands.
+  Decided in slice 2: scalar FP and vectors share one counter and
+  one regalloc class (below), so mixed FP/vector args allocate
+  `v8`, `v9`, … in argument order regardless of kind.
 - Aggregates ≤ 16 bytes: passed in integer registers if all-integer
   (two regs max), else by reference to a caller-allocated copy.
   Aggregates > 16 bytes: by reference. **UNFROZEN:** exact aggregate
   classification mirroring Rust's `PassMode` — slice 3 decision,
   recorded here so slice 1 does not invent one.
-- Returns: integer/pointer in `a0` (second word `a1`), FP/vector in
-  `v8` (second `v9` for 128-bit pairs — **UNFROZEN**, slice 2).
+- Returns: integer/pointer in `a0` (second word `a1`), scalar FP in
+  `v8`, a second FP return in `v9`; a 128-bit vector return occupies
+  the whole of `v8` (no pair splitting).
 - **sret:** aggregates returned by memory take a hidden first integer
   argument in `a0` (pointer to caller-allocated result slot),
   shifting explicit integer args by one; the same pointer is returned
@@ -88,9 +90,11 @@ freezes it.
   positive offsets from its incoming `sp`.
 - Frame layout (callee): saved `ra`/`fp`/callee-saved regs at the
   top of the frame, locals below, outgoing args at the bottom.
-  `fp` (`s0`), when established, points at the saved-`ra` slot
-  (RISC-V convention) so frame chains walk uniformly. Leaf
-  functions may omit `fp` and `ra` saves.
+  `fp` (`s0`), when established, points at the saved-`fp` slot,
+  with saved `ra` at `fp+8` (Jeff, 19 Dec 2026: keep the code
+  convention, amend this doc to match — frame chains walk via
+  the saved-`fp` link at `0(fp)`). Leaf functions may omit `fp`
+  and `ra` saves.
 - Red zone: **none.** Interrupt/trap entry saves nothing to the
   interrupted stack (ISA §9.2, `sscratch` swap), but compiled code
   must not assume bytes below `sp` survive a call.
@@ -98,9 +102,67 @@ freezes it.
   load/store (ISA §6.3, DECISIONS #3 trap-and-emulate). The backend
   and the Rust target spec must declare strict alignment; unaligned
   accesses are lowered to byte sequences or library calls, never
-  emitted as single misaligned instructions. `memcpy`/`memset`/
-  `memmove`/`memcmp` are library calls in slice 1 (expansions are
-  slice 2).
+  emitted as single misaligned instructions. Slice 2 mem* state:
+  this Cranelift has no CLIF `memory_copy`/`memory_fill`/
+  `memory_move` opcode — dynamic or large copies are frontend
+  libcalls (`call_memcpy`/`call_memset`/`call_memmove`, lowered to
+  direct calls with args in `a0`–`a2`, result in `a0`), small fixed
+  copies are frontend load/store sequences, and `gen_memcpy`
+  (StructArg stack copy; sarg params currently panic loud, as on
+  riscv64/aarch64) inlines a byte copy up to 32 bytes and libcalls
+  above that. The runtime/`compiler_builtins` must provide
+  byte-safe `memcpy`/`memset`/`memmove`/`memcmp`: wide accesses in
+  a libcall would trap on unaligned buffers in bare metal, where
+  no trap-and-emulate firmware (DECISIONS #3) is running. Note the
+  backend emits a single LD/SD for a load/store whose `aligned`
+  flag is clear; architecturally that relies on trap-and-emulate
+  for misaligned addresses, so bare-metal code must only form
+  naturally-aligned accesses (frontend small-copy sequences with
+  proven alignment < access width are the known sharp edge).
+
+## 4a. Scalar FP (slice 2, landed 19 Dec 2026)
+
+- One regalloc2 Float class covers all of `v0`–`v31` (scalar FP in
+  the low halves, 128-bit vectors in the whole register; aarch64
+  model). The Vector class is empty, so a scalar value and a vector
+  value can never be allocated the same register independently.
+  Canonical Float type is F64 with one 8-byte spill slot (FSD/FLD);
+  the vector slice must flip canonical type to I8X16 and spill slots
+  to 2 together.
+- NaN-box invariant: every f32 value in a `v` register is NaN-boxed
+  by hardware (all f32-producing instructions box, FLW boxes), so
+  no backend fixup sequences exist. Moves preserve the box
+  (FSGNJ.D). f16 is unsupported everywhere.
+- Rounding: static RNE for arithmetic/conversions, RTZ for
+  float→int. FMA uses dynamic rounding only, which assumes
+  `fcsr.rm = RNE` — compiled code never writes `fcsr`, and the
+  boot/runtime contract is that `rm` stays RNE (flag/rm state is
+  caller-saved in effect: a callee may set exception flags).
+- Semantic sequences where Cranelift and ISA differ: `fmin`/`fmax`
+  are NaN-propagating (ordered check + fadd-NaN select; ISA
+  FMIN/FMAX return the non-NaN operand); `fcvt_*_sat` maps NaN→0
+  via an feq mask (ISA maps NaN→maximum; overflow saturates in
+  hardware); trapping `fcvt` is bounds-checked in ISLE;
+  ceil/floor/trunc/nearest go via an fcvt round-trip.
+- Callee-saved `v16`–`v23` are saved/restored **low-64 only**
+  (FSD/FLD), and FLD zeroes bits [127:64]. So a 128-bit vector in
+  `v16`–`v23` does **not** survive a call to a scalar-FP callee
+  that allocates that register. **OPEN, Jeff decision for the
+  vector slice:** save the full 128 bits in every prologue that
+  touches `v16`–`v23` (cost: wider saves for scalar code), or
+  declare the upper halves caller-saved (cost: vector code spills
+  around calls), or split the callee-saved set. Until decided,
+  vector code must treat [127:64] of `v16`–`v23` as caller-saved.
+- Gate 2 passed 19 Dec 2026: CLIF Leibniz pi (1000 terms, exact
+  bits 0x40091fef0a9265eb), Mandelbrot escape count 16 with fcmp
+  branch, f32 add + promote, fcvt, FMA helper with ten FP values
+  live across a nested call (callee-saved v16 save exercised),
+  twelve FP values live across the helper call in main, and
+  memcpy/memset/memmove libcalls on unaligned/overlapping buffers,
+  on the golden model with boot-stub `sstatus.FS=1`; UART
+  "FP gate ok", ebreak, instret 10462. Harness:
+  `f64-toolchain/gate/{gate2.clif,run_gate2.py}`, emitter
+  `src/main.rs` gate2 mode.
 
 ## 5. Relocations (flat-binary emitter, slice 1)
 
@@ -190,8 +252,8 @@ claimed.** No LenaOS compile claim rests on the interim lowering.
   f64 backend to a flat binary that runs on the golden model and
   matches assembler output byte-for-byte where the same code is
   expressed in assembly.
-- Slice 2: scalar FP + `mem*` expansions; freezes FP/vector arg
-  counters (§2).
+- Slice 2: scalar FP + `mem*` — **done 19 Dec 2026** (gate 2
+  above; FP/vector share one arg counter and regalloc class, §2/§4a).
 - Slice 3: `rustc_codegen_cranelift` fork + custom target spec +
   `compiler_builtins`; gate is `no_std` Rust hello. LenaOS
   compiling is a separate programme beyond slice 3.
@@ -206,3 +268,6 @@ claimed.** No LenaOS compile claim rests on the interim lowering.
    interim lowering only for hello).
 5. Fork pin/rebase appetite: Wasmtime release pin vs tracking main
    (slice 1 pins a release; rebase cadence is Jeff's call).
+6. Vector upper-half callee-save (§4a): full 128-bit saves vs
+   upper halves caller-saved vs split set — needed before the
+   vector slice, not before slice 3.

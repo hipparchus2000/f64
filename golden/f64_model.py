@@ -324,6 +324,22 @@ def _ps2_regs(base):
     return {"data": base, "status": base+8, "count": base+0x10,
             "irq_enable": base+0x18, "control": base+0x20}
 PS2_PORTS = [_ps2_regs(PS2_KBD_BASE), _ps2_regs(PS2_MOUSE_BASE)]
+# Stage 6d DDR controller stub (DECISIONS #24, flagged for Jeff):
+# RAM is 256 MiB at 0 by default (DDR-class; Arty 256 MB DDR3 in the
+# masterplan, LenaOS browser+desktop+inference headroom; a 32 MiB
+# ULX3S-class board is a smaller mem_size, discovered here, not a
+# different map).  The stub is discovery only: init is done at
+# reset in simulation (real training is boot-ROM/board work), all
+# registers read-only, SIZE reports the configured mem_size so
+# small simulation configs are honest.  STATUS bit0 init_done,
+# bit1 = DDR-class (vs SRAM/BRAM), bits[15:8] version=1.
+RAM_BASE = 0
+RAM_SIZE_DEFAULT = 256 * 1024 * 1024
+DDR_BASE = 0x10007000
+DDR_STATUS = DDR_BASE + 0x00     # RO: 1 | 2 | (1 << 8)
+DDR_SIZE = DDR_BASE + 0x08       # RO64 configured RAM bytes
+DDR_RAM_BASE = DDR_BASE + 0x10   # RO64 = 0
+DDR_STATUS_VALUE = 1 | 2 | (1 << 8)
 
 
 def sd_pattern_byte(lba, offset):
@@ -337,10 +353,11 @@ def sd_pattern_byte(lba, offset):
 _SD_PATTERN_BLOCKS = [
     bytes(sd_pattern_byte(lba, off) for off in range(SD_BLOCK_SIZE))
     for lba in range(256)]
-# Boot-ROM stub: 64 KiB window reserved at 0x0F000000, header registers
+# Boot-ROM stub: 64 KiB window reserved at 0x20000000 (moved in
+# #24: 0x0F000000 lies inside the 256 MiB RAM), header registers
 # only for now (no ROM image, fetch faults, reset still PC 0 in RAM --
 # the real ROM contents/reset vector are a board decision, #17).
-BOOTROM_BASE = 0x0F000000
+BOOTROM_BASE = 0x20000000
 BOOTROM_SIZE = 0x10000
 BOOTROM_MAGIC = int.from_bytes(b"F64BOOT1", "little")
 BOOTROM_HEADER = {
@@ -352,6 +369,7 @@ BOOTROM_HEADER = {
     BOOTROM_BASE + 0x28: SOC_BASE,
     BOOTROM_BASE + 0x30: 1,               # harts wired
     BOOTROM_BASE + 0x38: 4,               # harts shaped in the map
+    # +0x40 RAM size is config-dependent: _soc_read serves it.
 }
 
 
@@ -364,8 +382,10 @@ def soc_register(pa):
         return ("uart_data", True, True)
     if pa == UART_STATUS:
         return ("uart_status", True, False)
-    if pa in BOOTROM_HEADER:
+    if pa in BOOTROM_HEADER or pa == BOOTROM_BASE + 0x40:
         return ("bootrom", True, False)
+    if pa in (DDR_STATUS, DDR_SIZE, DDR_RAM_BASE):
+        return ("ddr_ro", True, False)
     if pa == MTIME:
         return ("mtime", True, True)
     if pa == MTIME_FREQ:
@@ -1006,6 +1026,64 @@ class Trap(Exception):
         self.tval = tval
 
 
+class SparseMem:
+    """Byte-addressable RAM backed by 4 KiB pages allocated on
+    write (DECISIONS #24): a 256 MiB default must not cost a
+    256 MiB zeroed bytearray per model instance.  Supports the
+    bytearray subset callers use: len, int/slice get (bytes) and
+    set.  Unwritten bytes read 0."""
+
+    PAGE = 4096
+
+    def __init__(self, size):
+        self.size = size
+        self.pages = {}
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.size)
+            assert step == 1, "SparseMem slice step"
+            out = bytearray(stop - start)
+            for off in range(0, len(out), self.PAGE):
+                addr = start + off
+                page = self.pages.get(addr // self.PAGE)
+                if page is not None:
+                    lo = addr % self.PAGE
+                    n = min(self.PAGE - lo, len(out) - off)
+                    out[off:off + n] = page[lo:lo + n]
+            return bytes(out)
+        if key < 0:
+            key += self.size
+        page = self.pages.get(key // self.PAGE)
+        return page[key % self.PAGE] if page is not None else 0
+
+    def __setitem__(self, key, value):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.size)
+            assert step == 1, "SparseMem slice step"
+            data = bytes(value)
+            assert len(data) == stop - start, "SparseMem slice size"
+            for off in range(0, len(data), self.PAGE):
+                addr = start + off
+                page = self.pages.get(addr // self.PAGE)
+                if page is None:
+                    page = self.pages[addr // self.PAGE] = \
+                        bytearray(self.PAGE)
+                lo = addr % self.PAGE
+                n = min(self.PAGE - lo, len(data) - off)
+                page[lo:lo + n] = data[off:off + n]
+            return
+        if key < 0:
+            key += self.size
+        page = self.pages.get(key // self.PAGE)
+        if page is None:
+            page = self.pages[key // self.PAGE] = bytearray(self.PAGE)
+        page[key % self.PAGE] = value
+
+
 class F64:
     """Golden model.  Flat RAM at 0 plus UART MMIO; S/U modes, PMP,
     scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), Sv39-style
@@ -1014,11 +1092,11 @@ class F64:
     LR/SC/AMO atomics (DECISIONS #21), opt-in trap/interrupt
     dispatch.  No crypto yet."""
 
-    def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
+    def __init__(self, mem_size=RAM_SIZE_DEFAULT, pc=0,
                  dispatch_traps=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=SD_DEFAULT_BLOCKS,
                  sd_card=None, ps2_kbd_in=b"", ps2_mouse_in=b""):
-        self.mem = bytearray(mem_size)
+        self.mem = SparseMem(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
         self.vregs = [0] * 32         # 128-bit v0..v31 (scalar FP low)
@@ -1273,6 +1351,14 @@ class F64:
             return self._uart_status()
         if pa in BOOTROM_HEADER:
             return BOOTROM_HEADER[pa]
+        if pa == BOOTROM_BASE + 0x40:
+            return self.mem_size
+        if pa == DDR_STATUS:
+            return DDR_STATUS_VALUE
+        if pa == DDR_SIZE:
+            return self.mem_size
+        if pa == DDR_RAM_BASE:
+            return RAM_BASE
         if pa == MTIME:
             return self.mtime
         if pa == MTIME_FREQ:
@@ -3972,8 +4058,33 @@ def self_test():
           "soc: bootrom wired/shaped harts")
     expect_access(cpu, lambda: cpu.write_mem(BOOTROM_BASE, 8, 1),
                   CAUSE["STORE_ACCESS"], "soc: bootrom store faults")
-    expect_access(cpu, lambda: cpu.read_mem(BOOTROM_BASE + 0x40, 8),
+    check(cpu.read_mem(BOOTROM_BASE + 0x40, 8) == 1 << 20,
+          "soc: bootrom ram size = configured mem_size")
+    expect_access(cpu, lambda: cpu.read_mem(BOOTROM_BASE + 0x48, 8),
                   CAUSE["LOAD_ACCESS"], "soc: bootrom undefined offset faults")
+    # DDR stub (#24): discovery reflects the configured size.
+    check(cpu.read_mem(DDR_STATUS, 8) == DDR_STATUS_VALUE
+          and cpu.read_mem(DDR_SIZE, 8) == 1 << 20
+          and cpu.read_mem(DDR_RAM_BASE, 8) == 0,
+          "ddr: status/size/base discovery")
+    expect_access(cpu, lambda: cpu.write_mem(DDR_STATUS, 8, 0),
+                  CAUSE["STORE_ACCESS"], "ddr: status store faults (RO)")
+    expect_access(cpu, lambda: cpu.read_mem(DDR_BASE + 0x18, 8),
+                  CAUSE["LOAD_ACCESS"], "ddr: undefined offset faults")
+    # Default config is the full 256 MiB, sparse: heap/stack/top.
+    big = F64()
+    check(big.mem_size == RAM_SIZE_DEFAULT
+          and big.read_mem(DDR_SIZE, 8) == RAM_SIZE_DEFAULT,
+          "ddr: default RAM 256 MiB")
+    for addr, val in ((0x200000, 0x1122334455667788),
+                      (0x3F0000 - 8, 0xDEADBEEFBEEF005A),
+                      (RAM_SIZE_DEFAULT - 8, 0xA5A5A5A55A5A5A5A)):
+        big.write_mem(addr, 8, val)
+        check(big.read_mem(addr, 8) == val,
+              f"ddr: RAM write/read at {addr:#x}")
+    check(big.read_mem(0x8000000, 8) == 0, "ddr: unwritten RAM is 0")
+    expect_access(big, lambda: big.read_mem(0x30000000, 8),
+                  CAUSE["LOAD_ACCESS"], "ddr: past RAM+MMIO faults")
     expect_access(cpu, lambda: cpu._check(BOOTROM_BASE, 4, "fetch",
                                           BOOTROM_BASE),
                   CAUSE["FETCH_ACCESS"], "soc: bootrom fetch faults (stub)")

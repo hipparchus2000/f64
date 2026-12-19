@@ -872,3 +872,80 @@ project it is in."*
 - **Correctness.** The Python golden model remains the reference
   until the Rust port is trace-diffed against it; no semantic
   divergence by construction.
+
+## #24 DDR model / RAM sizing, Stage 6d (19 Dec 2026, flagged for Jeff)
+
+Stage 6 remainder slice 1 (DDR → HDMI → Ethernet/audio/boot ROM).
+
+- **RAM: 256 MiB at base 0** (`[0, 0x10000000)`, top just under
+  the UART page). Justification: LenaOS is a desktop + browser +
+  local inference engine — its images are ~3.8 MB xz but the
+  writer alone was OOM-killed at a 1 GiB QEMU heap before the
+  19 Dec fix, and a resident model + framebuffer (720p = 3.7 MB)
+  + browser working set does not fit a 32 MiB ULX3S-class board
+  (masterplan already calls 32 MB "the squeeze") or comfortably
+  in 64 MiB; 256 MiB matches the Arty A7 256 MB DDR3 candidate
+  and the ISA doc's 32–256 MB board range, at no simulation cost
+  (sparse storage, below). *Flagged: if the chosen board ends up
+  ULX3S-class, that is a smaller configured size discovered via
+  the stub, not a different map; LenaOS would need a low-RAM
+  profile. Base 0 and the low heap/stack layout are unchanged,
+  so the BSP gate image/layout is untouched; LenaOS carves the
+  rest of RAM itself.*
+- **DDR controller stub** at `0x10007000` (next free SoC page):
+  `+0x00 STATUS` RO (bit0 init_done=1, bit1 DDR-class,
+  bits[15:8] version=1, value `0x103`), `+0x08 SIZE` RO64
+  (configured RAM bytes), `+0x10 RAM_BASE` RO64 (=0). Stores and
+  undefined offsets fault precisely; no vector MMIO; atomics
+  RAM-only as #21. Init is done at reset in simulation — real
+  DDR training/calibration is boot-ROM + board work, and no
+  timing/latency model is claimed (zero-latency RAM as before).
+  Boot-ROM header gains `+0x40` = RAM size, same value, so the
+  future boot ROM and LenaOS discover size two ways.
+- **Golden model**: `mem_size` configurable, default
+  `RAM_SIZE_DEFAULT` = 256 MiB; storage is sparse 4 KiB pages
+  (`SparseMem`, unwritten = 0) so a default instance no longer
+  zeroes a 256 MiB bytearray (~0.29 s / 265 MB RSS measured).
+  DDR `SIZE`/boot-ROM `+0x40` report the configured size, so
+  small configs stay honest.
+- **RTL**: `RAM_SIZE_BYTES` generic on core, SoC and testbench,
+  defaulting to the legacy 256 KiB simulation config (directed
+  fault tests keep their outside-RAM addresses); harness/BSP
+  elaborations pass 268435456. Testbench RAM is sparse 4 KiB
+  pages (access-type page table), so the 256 MiB config costs
+  only touched pages. Address slices widened 18→28 bits; the
+  imem top-word condition fixed (`a+4 <= RAM_SIZE`).
+- **BSP**: `memmap::RAM_SIZE` 16 MiB → 256 MiB, `DDR_BASE`, and a
+  `ddr` discovery module (status/init_done/size/ram_base).
+  Heap 0x200000+256 KiB, tp/trap-stack/stack tops unchanged.
+- **Boot-ROM window moves** `0x0F000000` → `0x20000000`
+  (supersedes #17's address): the old window lies inside the
+  256 MiB RAM, which made header reads shadow RAM in the model
+  and take the D-cache path in RTL (caught by soc-randomised
+  seed 3: boot-ROM `+0x40` returned a stale GPIO value). Above
+  the SoC pages there is no overlap; still a header stub, fetch
+  faults, real ROM/reset vector remains the boot-ROM slice.
+  BSP `BOOTROM_BASE` updated; the pre-#24 hello-bsp gate image
+  embeds the old constant and needs a rebuild before reuse.
+- **Verification (19 Dec 2026).** Full `tests/run-tests.sh`
+  pass (2m18s): golden model 641 checks (was 631; DDR discovery,
+  default-256 MiB heap/stack/top write-read, past-RAM fault),
+  assembler 112, instruction suite 301, 4 program cases, 82
+  directed GHDL programs (2 new: `soc_ddr_ram` — status/size/
+  base + boot-ROM `+0x40`, write/read at 0x200000, 0x3F0000-8
+  and top-8, unwritten=0, LR/SC above 256 KiB, trace-exact at
+  the 256 MiB config; `soc_ddr_faults` — RO store, undefined
+  offset, past-RAM load, trace-exact dispatch), 24 randomised /
+  7,131 commits, 8 paging-randomised / 4,396, 8 SoC-randomised /
+  4,092 (alternating legacy 256 KiB and 256 MiB configs, DDR/
+  boot-ROM discovery and high-RAM scratch in the mix), 4 GHDL
+  program cases. BSP crate `cargo check` clean (host). The
+  742,520-byte hello-bsp gate image now loads and boots under
+  GHDL at 256 MiB (UART through `gpio in=0x5a5a1234` by 300k
+  cycles / 95 s) but a full run did not finish in 573 s: GHDL
+  runs ~3.2k cycles/s on this core and the BSP's SD polling at
+  clk_div=4 costs ~42k cycles per block transfer, so the gate
+  is a ~10-minute-plus run, not a per-slice check; directed
+  programs above cover the RAM/DDR contract instead. Harness
+  gained `--ram-size/--gpio-in/--ps2-*-hex/--timeout` for
+  BSP-sized images when that run is wanted.

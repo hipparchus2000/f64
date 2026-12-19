@@ -31,7 +31,11 @@
 --                      PLIC sources 4/5 = irq_enable & RX-ready
 --                      (DECISIONS #20; wire protocol FPGA-stage,
 --                      simulation injects bytes on rx_valid/data)
---   0x0F000000 boot ROM header stub (read-only, fetch faults in core)
+--   0x10007000 DDR stub (DECISIONS #24): STATUS/SIZE/RAM_BASE,
+--              read-only discovery, init done at reset in sim;
+--              SIZE = RAM_SIZE_BYTES generic (configured RAM)
+--   0x20000000 boot ROM header stub (moved #24) (read-only, fetch faults in core;
+--              +0x40 = RAM size, same generic)
 --
 -- Registers are 8-byte slots; the core only drives this bus for a
 -- committed MMIO access (serialised at commit, never speculative),
@@ -53,9 +57,11 @@ use ieee.numeric_std.all;
 
 entity f64_soc is
   generic (
-    SD_BLOCKS : natural := 1024  -- modelled card capacity (512B blocks);
+    SD_BLOCKS : natural := 1024;  -- modelled card capacity (512B blocks);
                                 -- CAPACITY reads this after INIT, in
                                 -- place of a CSD parse (DECISIONS #19)
+    RAM_SIZE_BYTES : natural := 262144  -- configured RAM (#24);
+                                -- DDR SIZE / boot-ROM +0x40 report it
   );
   port (
     clk : in std_logic;
@@ -110,7 +116,8 @@ architecture rtl of f64_soc is
   constant PLIC_BASE    : u64 := x"0000000010003000";
   constant SD_BASE      : u64 := x"0000000010005000";
   constant PS2_BASE     : u64 := x"0000000010006000";
-  constant BOOTROM_BASE : u64 := x"000000000F000000";
+  constant DDR_BASE     : u64 := x"0000000010007000";
+  constant BOOTROM_BASE : u64 := x"0000000020000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
   signal mtime_r    : u64 := (others => '0');
@@ -337,7 +344,7 @@ begin
 
     rdata_v := (others => '0');
     hit_v := true;
-    if reg_slot(addr, BOOTROM_BASE, 16#00#, 16#38#) then
+    if reg_slot(addr, BOOTROM_BASE, 16#00#, 16#40#) then
       case to_integer(addr - BOOTROM_BASE) is
         when 16#00# => rdata_v := x"31544F4F42343646";  -- "F64BOOT1" LE
         when 16#08# => rdata_v := to_unsigned(1, 64);   -- header version
@@ -346,7 +353,14 @@ begin
         when 16#20# => rdata_v := (others => '0');     -- RAM base
         when 16#28# => rdata_v := x"0000000010000000";  -- SoC base
         when 16#30# => rdata_v := to_unsigned(1, 64);   -- harts wired
-        when others => rdata_v := to_unsigned(4, 64);   -- harts shaped
+        when 16#38# => rdata_v := to_unsigned(4, 64);   -- harts shaped
+        when others => rdata_v := to_unsigned(RAM_SIZE_BYTES, 64);
+      end case;
+    elsif reg_slot(addr, DDR_BASE, 16#00#, 16#10#) then
+      case to_integer(addr - DDR_BASE) is
+        when 16#00# => rdata_v := to_unsigned(16#103#, 64);  -- status
+        when 16#08# => rdata_v := to_unsigned(RAM_SIZE_BYTES, 64);
+        when others => rdata_v := (others => '0');      -- RAM base
       end case;
     elsif addr = TIMER_BASE then
       rdata_v := mtime_r;

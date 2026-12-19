@@ -36,9 +36,12 @@ PLIC-like external interrupt controller (priorities,
 per-context enable/threshold, claim/complete; four contexts
 shaped, context 0 wired; sources UART RX + GPIO + SD ready + PS/2 kbd/mouse),
 the existing UART and a read-only boot-ROM header stub — MMIO
-map in DECISIONS #17/#19/#20, flagged for Jeff, simulation only
-(no DDR/HDMI/Ethernet, Cranelift or LenaOS port in this
-slice). Sv39-style paging: `ptbr` mode/ASID/root,
+map in DECISIONS #17/#19/#20, flagged for Jeff, simulation only.
+Stage 6d (DECISIONS #24): RAM sized 256 MiB DDR-class at 0 with a
+read-only DDR discovery stub at `0x10007000` (status/size/base),
+sparse simulation storage in model and testbench, `RAM_SIZE_BYTES`
+RTL generic (legacy 256 KiB default for directed fault tests);
+no HDMI/Ethernet/audio/boot-ROM contents yet. Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting

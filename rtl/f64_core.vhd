@@ -62,10 +62,15 @@
 -- aq/rl bits, 32-byte reservation granule, RAM-only (MMIO
 -- access-faults), serialised at commit as above.
 -- Honest scope: crypto traps illegal (later stage).
--- SoC map decoded in-core (DECISIONS #10/#17/#19): RAM [0, 256 KiB),
--- UART 0x10000000, timer 0x10001000, GPIO 0x10002000, PLIC
--- 0x10003000, SD-over-SPI 0x10005000 (512-byte buffer window at
--- +0x200), boot-ROM header stub 0x0F000000; everything else
+-- SoC map decoded in-core (DECISIONS #10/#17/#19/#24): RAM
+-- [0, RAM_SIZE_BYTES) at 0 (architectural default 256 MiB DDR,
+-- #24; the generic defaults to the legacy 256 KiB simulation
+-- config so directed fault tests keep their addresses, and the
+-- harness/BSP elaborations pass 268435456), UART 0x10000000,
+-- timer 0x10001000, GPIO 0x10002000, PLIC 0x10003000, SD-over-SPI
+-- 0x10005000 (512-byte buffer window at +0x200), PS/2 0x10006000,
+-- DDR stub 0x10007000 (RO status/size/base), boot-ROM header stub
+-- 0x20000000 (moved #24, was inside 256 MiB RAM); else
 -- faults.  The peripherals themselves live in rtl/f64_soc.vhd
 -- (UART queue in the testbench); the core only decodes which
 -- addresses are loadable/storable MMIO so traps are precise and
@@ -77,6 +82,9 @@ use ieee.numeric_std.all;
 use std.textio.all;
 
 entity f64_core is
+  generic (
+    RAM_SIZE_BYTES : natural := 262144  -- see header (#24)
+  );
   port (
     clk : in std_logic;
     rst : in std_logic;                      -- synchronous, active high
@@ -119,7 +127,7 @@ architecture rtl of f64_core is
   type vregfile_t is array (0 to 31) of u128;
   type pmpaddr_t is array (0 to 7) of u64;
 
-  constant RAM_SIZE   : natural := 262144;             -- 256 KiB
+  constant RAM_SIZE   : natural := RAM_SIZE_BYTES;
   constant UART_DATA  : u64 := x"0000000010000000";
   constant UART_STAT  : u64 := x"0000000010000008";
   -- Stage 6a/6b SoC bases (DECISIONS #17/#19; model soc_register).
@@ -128,7 +136,8 @@ architecture rtl of f64_core is
   constant PLIC_BASE  : u64 := x"0000000010003000";
   constant SD_BASE    : u64 := x"0000000010005000";
   constant PS2_BASE   : u64 := x"0000000010006000";
-  constant BOOTROM_BASE : u64 := x"000000000F000000";
+  constant DDR_BASE   : u64 := x"0000000010007000";
+  constant BOOTROM_BASE : u64 := x"0000000020000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
   -- off in [lo, hi] stepping by 8 (exact register base only).
@@ -146,7 +155,8 @@ architecture rtl of f64_core is
   function mmio_load_ok(addr : u64) return boolean is
   begin
     return addr = UART_DATA or addr = UART_STAT
-      or reg_slot(addr, BOOTROM_BASE, 16#00#, 16#38#)      -- header
+      or reg_slot(addr, BOOTROM_BASE, 16#00#, 16#40#)      -- header
+      or reg_slot(addr, DDR_BASE, 16#00#, 16#10#)          -- DDR RO
       or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
       or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)        -- msip[0..3]
       or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)        -- mtimecmp

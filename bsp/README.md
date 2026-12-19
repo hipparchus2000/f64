@@ -18,9 +18,11 @@ placed by the flat linker. Everything else is Rust.
 
 ## Contents
 
-- `memmap` — simulation RAM layout: image < 0x200000, heap
-  0x200000..0x240000 (256 KiB), tp page 0x3d0000, trap stack top
-  0x3e0000, stack top 0x3f0000; MMIO bases per #17/#19/#20.
+- `memmap` — RAM 256 MiB DDR-class at 0 (#24); low layout: image
+  < 0x200000, heap 0x200000..0x240000 (256 KiB), tp page 0x3d0000,
+  trap stack top 0x3e0000, stack top 0x3f0000; MMIO bases per
+  #17/#19/#20/#24.
+- `ddr` — DDR discovery stub: status/init-done/size/ram-base.
   Flagged simulation choices, not a frozen board ABI.
 - `uart` — TX/RX + `core::fmt::Write` (`uprintln!` macro).
 - `timer` — mtime/mtimecmp/msip (hart 0 wired).

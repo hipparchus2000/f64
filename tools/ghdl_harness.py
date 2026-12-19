@@ -51,6 +51,7 @@ from f64_model import (  # noqa: E402
     GPIO_OUT_CLEAR, GPIO_OUT_SET, MASK64, MSIP, MTIME, MTIME_FREQ,
     MTIME_FREQ_HZ, MTIMECMP, NOP, PLIC_BASE, PLIC_CLAIM, PLIC_ENABLE,
     PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, PS2_BASE, PS2_PORTS,
+    DDR_BASE, DDR_RAM_BASE, DDR_SIZE, DDR_STATUS, RAM_SIZE_DEFAULT,
     SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
     UART_DATA,
@@ -96,7 +97,7 @@ class Ghdl:
                                    f"{r.stdout}{r.stderr}")
 
     def run(self, words, input_bytes=b"", max_cycles=100000,
-            generics=None, ps2_kbd=b"", ps2_mouse=b""):
+            generics=None, ps2_kbd=b"", ps2_mouse=b"", timeout=300):
         prog = self.build / "prog.hex"
         inp = self.build / "input.hex"
         out = self.build / "output.txt"
@@ -116,7 +117,8 @@ class Ghdl:
         trace = self.build / "f64_commit_trace.txt"
         if trace.exists():
             trace.unlink()
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout,
                            cwd=self.build)
         if r.returncode != 0 or not out.exists():
             raise RuntimeError(f"GHDL run failed: {' '.join(cmd)}\n"
@@ -2876,6 +2878,61 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {13: 1, 14: 1, 15: 5, 20: 3, 21: 3}}))
 
+
+    # 81. DDR/RAM sizing (6d, #24): 256 MiB config via generic +
+    #     golden mem_size; discovery regs, heap/stack/top access,
+    #     unwritten=0, atomic above 256 KiB.  Trace-exact.
+    p = Prog()
+    lui_base(p, 10, DDR_BASE)
+    lui_base(p, 11, BOOTROM_BASE)
+    p.emit(enc_i("LD", 1, 10, DDR_STATUS - DDR_BASE))    # 0x103
+    p.emit(enc_i("LD", 2, 10, DDR_SIZE - DDR_BASE))      # 256 MiB
+    p.emit(enc_i("LD", 3, 10, DDR_RAM_BASE - DDR_BASE))  # 0
+    p.emit(enc_i("LD", 4, 11, 0x40))                     # bootrom size
+    emit_poke64(p, 0x200000, 0x1122334455667788)
+    emit_li(p, 12, 0x200000).emit(enc_i("LD", 5, 12, 0))
+    emit_poke64(p, 0x3F0000 - 8, 0xDEADBEEFBEEF005A)
+    emit_li(p, 12, 0x3F0000 - 8).emit(enc_i("LD", 6, 12, 0))
+    emit_poke64(p, RAM_SIZE_DEFAULT - 8, 0xA5A5A5A55A5A5A5A)
+    emit_li(p, 12, RAM_SIZE_DEFAULT - 8).emit(enc_i("LD", 7, 12, 0))
+    emit_li(p, 12, 0x8000000).emit(enc_i("LD", 8, 12, 0))  # unwritten
+    emit_li(p, 12, 0x200000)
+    p.emit(enc_atomic("LR", 9, 12))
+    p.li20(13, 7).emit(enc_atomic("SC", 14, 12, 13))
+    p.emit(enc_i("LD", 15, 12, 0))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_ddr_ram", words=p.build(), input=b"",
+        generics={"RAM_SIZE_BYTES": RAM_SIZE_DEFAULT},
+        mem_size=RAM_SIZE_DEFAULT, trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 0x103, 2: RAM_SIZE_DEFAULT, 3: 0,
+                           4: RAM_SIZE_DEFAULT,
+                           5: 0x1122334455667788,
+                           6: 0xDEADBEEFBEEF005A,
+                           7: 0xA5A5A5A55A5A5A5A, 8: 0,
+                           9: 0x1122334455667788, 14: 0, 15: 7}}))
+
+    # 82. DDR faults precise: RO store, undefined offset, load past
+    #     RAM+MMIO.  Trace-exact dispatch, 256 MiB config.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, DDR_BASE)
+    p.emit(enc_s("SD", 5, 10, 0))                        # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_i("LD", 3, 10, 0x18))                     # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    emit_li(p, 12, 0x30000000).emit(enc_i("LD", 4, 12, 0))  # past: 5
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_ddr_faults", words=p.build(), input=b"",
+        generics={"RAM_SIZE_BYTES": RAM_SIZE_DEFAULT},
+        mem_size=RAM_SIZE_DEFAULT, trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 4, 21: 3, 22: 7}}))
+
     return progs
 
 
@@ -3278,7 +3335,7 @@ def random_paging_program(rng, n_instr=120):
     return p.build()
 
 
-def random_soc_program(rng, n_instr=120):
+def random_soc_program(rng, n_instr=120, ram_size=262144):
     """Randomised Stage 6a/6b SoC program (DECISIONS #17/#19):
     GPIO, PLIC priority/enable/threshold/claim/complete (sources
     1-3), timer compare/msip registers, boot-ROM header, SD
@@ -3293,9 +3350,9 @@ def random_soc_program(rng, n_instr=120):
     p = Prog()
     # Bases: r26 SD, r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM,
     # r27 scratch.
-    for rd, base in ((25, PS2_BASE), (26, SD_BASE), (28, GPIO_BASE),
-                     (29, PLIC_BASE), (30, TIMER_BASE),
-                     (31, BOOTROM_BASE)):
+    for rd, base in ((24, DDR_BASE), (25, PS2_BASE), (26, SD_BASE),
+                     (28, GPIO_BASE), (29, PLIC_BASE),
+                     (30, TIMER_BASE), (31, BOOTROM_BASE)):
         p.emit(enc_u("LUI", rd, base >> 12))
     p.li20(27, 0x10000)
     for r in range(1, 16):
@@ -3361,15 +3418,29 @@ def random_soc_program(rng, n_instr=120):
                 p.emit(csrrs(rd, "sip"))
             else:
                 p.emit(enc_i("LD", rd, 30, MTIME_FREQ - TIMER_BASE))
-        elif kind < 0.62:                     # boot-ROM header
-            p.emit(enc_i("LD", rd, 31, rng.choice(
-                [0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38])))
+        elif kind < 0.62:                     # boot-ROM / DDR discovery
+            if rng.random() < 0.5:
+                p.emit(enc_i("LD", rd, 31, rng.choice(
+                    [0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40])))
+            else:
+                p.emit(enc_i("LD", rd, 24, rng.choice(
+                    [DDR_STATUS, DDR_SIZE, DDR_RAM_BASE]) - DDR_BASE))
         elif kind < 0.72:                     # ALU / RAM scratch
             if rng.random() < 0.5:
                 name = rng.choice(list(FUNCT_ALU))
                 p.emit(enc_alu_r(name, rd, rng.randint(1, 15),
                                  0 if name in UNARY_ALU
                                  else rng.randint(1, 15)))
+            elif ram_size > 262144 and rng.random() < 0.5:
+                # High-RAM scratch (#24): heap/stack/top regions.
+                addr = rng.choice([0x200000, 0x3F0000 - 64,
+                                   ram_size - 64,
+                                   rng.randrange(0x100000,
+                                                 ram_size - 64, 8)])
+                emit_li(p, 17, addr)
+                off = rng.randrange(0, 64 // 8) * 8
+                p.emit(enc_s("SD", rng.randint(1, 15), 17, off))
+                p.emit(enc_i("LD", rd, 17, off))
             else:
                 off = rng.randrange(0, 512 // 8) * 8
                 p.emit(enc_s("SD", rng.randint(1, 15), 27, off))
@@ -3457,13 +3528,13 @@ def random_soc_program(rng, n_instr=120):
 
 def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=1024,
-                 ps2_kbd=b"", ps2_mouse=b""):
+                 ps2_kbd=b"", ps2_mouse=b"", mem_size=262144):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
     in the same convention the RTL trace file uses.  With dispatch,
     traps vector to the handler (paging programs); a dispatched
     trap is not a commit, so it adds no trace entry."""
-    cpu = F64(mem_size=262144, dispatch_traps=dispatch,
+    cpu = F64(mem_size=mem_size, dispatch_traps=dispatch,
               uart_in=uart_in, gpio_in=gpio_in,
               sd_present=sd_present, sd_blocks=sd_blocks,
               ps2_kbd_in=ps2_kbd, ps2_mouse_in=ps2_mouse)
@@ -3530,7 +3601,8 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 sd_blocks=(prog.get("generics") or {})
                 .get("SD_BLOCKS", 1024),
                 ps2_kbd=prog.get("ps2_kbd", b""),
-                ps2_mouse=prog.get("ps2_mouse", b""))
+                ps2_mouse=prog.get("ps2_mouse", b""),
+                mem_size=prog.get("mem_size", 262144))
             errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
@@ -3594,14 +3666,18 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
     soc_commits = 0
     for seed in range(1, n_soc + 1):
         rng = random.Random(0xF64_6000 + seed)
-        words = random_soc_program(rng)
+        # Alternate legacy 256 KiB and 256 MiB DDR configs (#24);
+        # both storages are sparse, so cost is the same.
+        ram_size = RAM_SIZE_DEFAULT if seed % 2 else 262144
+        words = random_soc_program(rng, ram_size=ram_size)
         cpu, gold = golden_trace(
             words, uart_in=b"Q", gpio_in=0xA5,
             ps2_kbd=bytes([0x1C, 0xF0, 0x1C, 0x32, 0xF0, 0x32, 0x5A, 0xF0]),
-            ps2_mouse=bytes([0x08, 0x05, 0xFB, 0x09, 0xFF, 0x02]))
+            ps2_mouse=bytes([0x08, 0x05, 0xFB, 0x09, 0xFF, 0x02]),
+            mem_size=ram_size)
         result = ghdl.run(
             words, b"Q", max_cycles=600000,
-            generics={"GPIO_IN": 0xA5},
+            generics={"GPIO_IN": 0xA5, "RAM_SIZE_BYTES": ram_size},
             ps2_kbd=bytes([0x1C, 0xF0, 0x1C, 0x32, 0xF0, 0x32, 0x5A, 0xF0]),
             ps2_mouse=bytes([0x08, 0x05, 0xFB, 0x09, 0xFF, 0x02]))
         errors = trace_errors(result["trace"], gold)
@@ -3660,6 +3736,13 @@ def main(argv=None):
                     help="UART RX input file (2 hex digits/line)")
     ap.add_argument("--expected", help="expected-state JSON file")
     ap.add_argument("--max-cycles", type=int, default=100000)
+    ap.add_argument("--timeout", type=int, default=300,
+                    help="GHDL wall-clock timeout s (BSP image ~5 min)")
+    ap.add_argument("--ram-size", type=int, default=262144,
+                    help="RAM_SIZE_BYTES generic (268435456 = 256 MiB DDR, #24)")
+    ap.add_argument("--gpio-in", type=lambda x: int(x, 0), default=0)
+    ap.add_argument("--ps2-kbd-hex", default="")
+    ap.add_argument("--ps2-mouse-hex", default="")
     ap.add_argument("--ext-irq-cycle", type=int, default=-1,
                     help="assert irq_external from this cycle (TB hook)")
     args = ap.parse_args(argv)
@@ -3681,10 +3764,15 @@ def main(argv=None):
             if line.strip())
     else:
         input_bytes = bytes.fromhex(args.input_hex)
-    generics = ({"EXT_IRQ_CYCLE": args.ext_irq_cycle}
-                if args.ext_irq_cycle >= 0 else None)
+    generics = {"RAM_SIZE_BYTES": args.ram_size,
+                "GPIO_IN": args.gpio_in}
+    if args.ext_irq_cycle >= 0:
+        generics["EXT_IRQ_CYCLE"] = args.ext_irq_cycle
     result = Ghdl().run(words, input_bytes, max_cycles=args.max_cycles,
-                        generics=generics)
+                        generics=generics,
+                        ps2_kbd=bytes.fromhex(args.ps2_kbd_hex),
+                        ps2_mouse=bytes.fromhex(args.ps2_mouse_hex),
+                        timeout=args.timeout)
     print(f"halted={result['halted']} pc={result['pc']:#x} "
           f"cause={result['cause']:#x} uart={result['uart']!r} "
           f"cycles={result['cycles']} "

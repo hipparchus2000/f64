@@ -1,7 +1,8 @@
 //! f64 board support package — simulation SoC (19 Dec 2026).
 //!
 //! Hardware contract: DECISIONS #17 (UART/timer/GPIO/PLIC/boot-ROM
-//! stub), #19 (SD-over-SPI), #20 (PS/2), #21 (atomics). Every
+//! stub), #19 (SD-over-SPI), #20 (PS/2), #21 (atomics), #24
+//! (256 MiB DDR RAM + discovery stub). Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
 //!
@@ -23,10 +24,13 @@ use core::fmt;
 use core::ptr::{read_volatile, write_volatile};
 
 pub mod memmap {
-    //! Simulation memory map. RAM at 0 (16 MiB in the golden-model
-    //! gate; board DDR size is a Stage 6 remainder decision).
+    //! Simulation memory map. RAM at 0, 256 MiB DDR-class
+    //! (DECISIONS #24; smaller boards report their real size via
+    //! `ddr::size()` / boot-ROM +0x40 — heap/stack below stay in
+    //! low RAM so the BSP gate layout is unchanged, LenaOS carves
+    //! the rest).  Top of RAM is 0x1000_0000, just under the UART.
     pub const RAM_BASE: usize = 0;
-    pub const RAM_SIZE: usize = 16 * 1024 * 1024;
+    pub const RAM_SIZE: usize = 256 * 1024 * 1024;
     /// Flat image (shim + text/rodata/data/bss) must end below here.
     pub const IMAGE_LIMIT: usize = 0x20_0000;
     pub const HEAP_BASE: usize = 0x20_0000;
@@ -41,7 +45,8 @@ pub mod memmap {
     pub const PLIC_BASE: usize = 0x1000_3000;
     pub const SD_BASE: usize = 0x1000_5000;
     pub const PS2_BASE: usize = 0x1000_6000;
-    pub const BOOTROM_BASE: usize = 0x0f00_0000;
+    pub const DDR_BASE: usize = 0x1000_7000;
+    pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24: was inside 256 MiB RAM
 }
 
 // ---------------------------------------------------------------- MMIO
@@ -368,6 +373,23 @@ pub mod ps2 {
     }
     pub fn reset_fifo(p: Port) {
         unsafe { mmio_write32(base(p) + 0x20, 1 | 2) }
+    }
+}
+
+// ------------------------------------------------------------------ DDR
+pub mod ddr {
+    //! DDR controller discovery stub (#24): init done at reset in
+    //! simulation; real training is boot-ROM/board work.
+    use super::memmap::DDR_BASE;
+    use super::mmio_read64;
+
+    /// bit0 init_done, bit1 DDR-class, bits[15:8] version.
+    pub fn status() -> u64 { unsafe { mmio_read64(DDR_BASE) } }
+    pub fn init_done() -> bool { status() & 1 != 0 }
+    /// Configured RAM bytes (256 MiB default; honest on small sims).
+    pub fn size() -> usize { unsafe { mmio_read64(DDR_BASE + 0x08) as usize } }
+    pub fn ram_base() -> usize {
+        unsafe { mmio_read64(DDR_BASE + 0x10) as usize }
     }
 }
 

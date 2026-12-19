@@ -1,4 +1,7 @@
--- f64 testbench / minimal SoC.  Unified RAM 256 KiB at 0
+-- f64 testbench / minimal SoC.  Unified RAM at 0, size generic
+-- RAM_SIZE_BYTES (default legacy 256 KiB; 268435456 = the 256 MiB
+-- DDR config, DECISIONS #24; storage is sparse 4 KiB pages so the
+-- large config costs only touched pages)
 -- (combinational read, synchronous write, byte enables by dmem_size),
 -- UART MMIO: 0x10000000 TX write byte / RX read byte, 0x10000008
 -- status (bit0 RX-ready, bit1 TX-ready, always ready).  Stage 6a
@@ -44,37 +47,49 @@ entity tb_f64 is
     SD_PRESENT    : natural := 1;  -- 0 = empty SD slot
     SD_BLOCKS     : natural := 1024; -- modelled card blocks (512 B)
     PS2_KBD_FILE   : string := "ps2_kbd.hex";
-    PS2_MOUSE_FILE : string := "ps2_mouse.hex"
+    PS2_MOUSE_FILE : string := "ps2_mouse.hex";
+    RAM_SIZE_BYTES : natural := 262144
   );
 end entity tb_f64;
 
 architecture sim of tb_f64 is
 
-  constant RAM_SIZE : natural := 262144;
+  constant RAM_SIZE : natural := RAM_SIZE_BYTES;
   constant UART_DATA : unsigned(63 downto 0) := x"0000000010000000";
   constant UART_STAT : unsigned(63 downto 0) := x"0000000010000008";
   constant MAX_IO    : natural := 8192;
 
-  -- Byte storage as protected shared variables, not signals: 256 KiB of
+  -- Byte storage as protected shared variables, not signals: RAM as
   -- std_logic signals makes GHDL elaboration take ~10 s per run.
-  -- ram_version_r toggles on every RAM write so the combinational read
-  -- processes re-evaluate (they cannot be sensitive to a variable).
+  -- Sparse 4 KiB pages allocated on write (#24): the 256 MiB config
+  -- elaborates as a page-pointer table only.  ram_version_r toggles
+  -- on every RAM write so the combinational read processes
+  -- re-evaluate (they cannot be sensitive to a variable).
   type ram_pt is protected
     procedure write_byte(addr : natural; v : std_logic_vector(7 downto 0));
     impure function read_byte(addr : natural)
       return std_logic_vector;
   end protected ram_pt;
   type ram_pt is protected body
-    type ram_t is array (0 to RAM_SIZE - 1) of std_logic_vector(7 downto 0);
-    variable mem : ram_t := (others => (others => '0'));
+    type page_t is array (0 to 4095) of std_logic_vector(7 downto 0);
+    type page_ptr is access page_t;
+    type table_t is array (0 to (RAM_SIZE + 4095) / 4096 - 1)
+      of page_ptr;
+    variable pages : table_t := (others => null);
     procedure write_byte(addr : natural; v : std_logic_vector(7 downto 0)) is
     begin
-      if addr < RAM_SIZE then mem(addr) := v; end if;
+      if addr < RAM_SIZE then
+        if pages(addr / 4096) = null then
+          pages(addr / 4096) := new page_t'(others => (others => '0'));
+        end if;
+        pages(addr / 4096)(addr mod 4096) := v;
+      end if;
     end procedure;
     impure function read_byte(addr : natural)
       return std_logic_vector is
     begin
-      if addr < RAM_SIZE then return mem(addr);
+      if addr < RAM_SIZE and pages(addr / 4096) /= null then
+        return pages(addr / 4096)(addr mod 4096);
       else return x"00"; end if;
     end function;
   end protected body ram_pt;
@@ -286,6 +301,7 @@ architecture sim of tb_f64 is
 begin
 
   dut : entity work.f64_core
+    generic map (RAM_SIZE_BYTES => RAM_SIZE_BYTES)
     port map (
       clk => clk, rst => rst,
       imem_addr => imem_addr, imem_data => imem_data,
@@ -303,7 +319,8 @@ begin
   uart_rx_ready <= '1' when rx_idx_r < rx_count_r else '0';
 
   soc : entity work.f64_soc
-    generic map (SD_BLOCKS => SD_BLOCKS)
+    generic map (SD_BLOCKS => SD_BLOCKS,
+                 RAM_SIZE_BYTES => RAM_SIZE_BYTES)
     port map (
       clk => clk, rst => rst,
       bus_addr => dmem_addr, bus_wdata => dmem_wdata,
@@ -535,11 +552,11 @@ begin
     variable a : unsigned(63 downto 0);
   begin
     a := unsigned(imem_addr);
-    if a + 3 < RAM_SIZE then
-      imem_data <= ram_mem.read_byte(to_integer(a(17 downto 0)) + 3)
-                 & ram_mem.read_byte(to_integer(a(17 downto 0)) + 2)
-                 & ram_mem.read_byte(to_integer(a(17 downto 0)) + 1)
-                 & ram_mem.read_byte(to_integer(a(17 downto 0)));
+    if a + 4 <= RAM_SIZE then
+      imem_data <= ram_mem.read_byte(to_integer(a(27 downto 0)) + 3)
+                 & ram_mem.read_byte(to_integer(a(27 downto 0)) + 2)
+                 & ram_mem.read_byte(to_integer(a(27 downto 0)) + 1)
+                 & ram_mem.read_byte(to_integer(a(27 downto 0)));
     else
       imem_data <= (others => '0');
     end if;
@@ -565,7 +582,7 @@ begin
       v(1) := '1';                                   -- TX always ready
       if rx_idx_r < rx_count_r then v(0) := '1'; end if;
     elsif a < RAM_SIZE then
-      base := to_integer(a(17 downto 0));
+      base := to_integer(a(27 downto 0));
       for i in 0 to 7 loop
         if base + i < RAM_SIZE then
           v(i * 8 + 7 downto i * 8) := ram_mem.read_byte(base + i);
@@ -661,8 +678,8 @@ begin
             null;                                    -- status is read-only
           elsif a < RAM_SIZE then
             for i in 0 to 7 loop
-              if i < sz and to_integer(a(17 downto 0)) + i < RAM_SIZE then
-                ram_mem.write_byte(to_integer(a(17 downto 0)) + i,
+              if i < sz and to_integer(a(27 downto 0)) + i < RAM_SIZE then
+                ram_mem.write_byte(to_integer(a(27 downto 0)) + i,
                   dmem_wdata(i * 8 + 7 downto i * 8));
               end if;
             end loop;

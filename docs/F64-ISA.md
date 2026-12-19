@@ -461,7 +461,7 @@ for Jeff, simulation slice) adds the SoC map: timer/RTC
 (priorities, pending, four contexts shaped with claim/complete,
 hart/context 0 wired; source 1 = UART RX, 2 = GPIO, 3 = SD
 ready) at `0x10003000`, and a read-only boot-ROM header stub at
-`0x0F000000` (fetch faults; no ROM image yet). Stage 6b
+`0x20000000` (fetch faults; no ROM image yet; moved from `0x0F000000` in #24, inside the 256 MiB RAM). Stage 6b
 (DECISIONS #19, flagged for Jeff) adds an SD-over-SPI controller
 at `0x10005000`: write-only control (INIT/READ/WRITE commands),
 status (BUSY/DONE/ERROR, write-1-to-clear), LBA, IRQ enable,
@@ -472,8 +472,13 @@ source 3, or WFI). Registers are
 except the SD buffer window (aligned accesses anywhere inside);
 loads return low bytes, stores merge low bytes; read-only
 registers fault on store, write-only on load, undefined offsets
-access-fault. Aligned accesses only. The board/DDR map remains
-deferred. There is no machine
+access-fault. Aligned accesses only. Stage 6d (DECISIONS #24,
+flagged for Jeff) sizes RAM at **256 MiB DDR-class at 0**
+(`[0, 0x10000000)`) and adds a read-only DDR discovery stub at
+`0x10007000` (status init-done/version, size, RAM base; boot-ROM
+header `+0x40` repeats the size) — smaller boards/sims report
+their configured size there. Real DDR training is boot-ROM/board
+work; no latency model yet. There is no machine
 mode: firmware is S-mode code, and the boot ROM is just the first
 S-mode code. This is the f00 supervisor/user split kept deliberately
 simple — LenaOS has exactly two trust levels, so the hardware has

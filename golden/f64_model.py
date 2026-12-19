@@ -280,6 +280,7 @@ PLIC_SRC_SD = 3
 PLIC_SRC_PS2_KBD = 4
 PLIC_SRC_PS2_MOUSE = 5
 PLIC_SRC_DISPLAY = 6
+PLIC_SRC_ETH = 7
 # Stage 6b SD-over-SPI controller (DECISIONS #19, flagged for Jeff):
 # one 4 KiB page after the PLIC's two.  CONTROL is write-only (store
 # a command: 0 nop, 1 INIT, 2 READ/CMD17, 3 WRITE/CMD24, anything
@@ -384,6 +385,71 @@ DISP_MIN_W, DISP_MIN_H = 16, 16
 DISP_DEFAULT_FB = 0x1000000         # 16 MiB: clear of image/heap/stack
 DISP_CAPS_VALUE = (1 | (DISP_MAX_W << 16) | (DISP_MAX_H << 32)
                    | (0b11 << 48))
+# Stage 6g Ethernet MAC (DECISIONS #27, flagged for Jeff): PIO
+# packet windows, not descriptor-ring DMA (the SD buffer-window
+# precedent; no DMA coherency contract, no descriptor ABI to
+# freeze, one frame each way -- a ring is a v2 if throughput ever
+# demands it).  Span 0x1800: registers, TX window +0x800, RX
+# window +0x1000 (read-only), 2048 bytes each; next free page
+# 0x1000B000.  Buffers hold the frame without FCS (dst..payload,
+# 14..1514 bytes; TX pads to 60, hardware appends FCS, RX verifies
+# and strips it).  Wire frames are 64..1518 bytes incl. FCS.
+# CTRL reset = enable (link is up at reset in simulation, as PS/2
+# is enabled at reset, so peer frames injected at construction
+# land deterministically).  PLIC source 7 level =
+# (IRQ_ENABLE.rx & STATUS.rx_ready) | (.tx & .tx_done W1C) |
+# (.error & .error W1C).  TX_GO/RX_ACK are write-only command
+# registers (store 1; 0 = nop), SD_CONTROL precedent.  The model
+# completes TX functionally at the TX_GO store (eth_out captures
+# the wire frame incl. FCS); RTL streams 1 byte/clock, so TX_BUSY
+# duration is timing-dependent and never compared until software
+# waits (WFI/IRQ) for TX_DONE -- the SD BUSY contract (#19).
+ETH_BASE = 0x10009000
+ETH_CTRL = ETH_BASE + 0x00        # RW bit0 enable, bit1 promiscuous
+ETH_STATUS = ETH_BASE + 0x08      # link/tx_busy/rx_ready RO, tx_done/error W1C
+ETH_IRQ_ENABLE = ETH_BASE + 0x10  # RW bit0 rx, bit1 tx, bit2 error
+ETH_MAC_LO = ETH_BASE + 0x18      # RW32 MAC bytes 0..3 (byte0 = LSB)
+ETH_MAC_HI = ETH_BASE + 0x20      # RW16 MAC bytes 4..5
+ETH_TX_LEN = ETH_BASE + 0x28      # RW32 frame bytes in TX window
+ETH_TX_GO = ETH_BASE + 0x30       # WO32 store 1 = transmit
+ETH_RX_LEN = ETH_BASE + 0x38      # RO32 frame bytes in RX window
+ETH_RX_ACK = ETH_BASE + 0x40      # WO32 store 1 = release RX frame
+ETH_LINK = ETH_BASE + 0x48        # RO up|full_duplex<<1|Mbps<<16
+ETH_CAPS = ETH_BASE + 0x50        # RO64 ver|max_frame<<16|buf<<32|pio<<48
+ETH_TX_FRAMES = ETH_BASE + 0x58   # RO32 counters
+ETH_RX_FRAMES = ETH_BASE + 0x60
+ETH_TX_ERRORS = ETH_BASE + 0x68
+ETH_RX_ERRORS = ETH_BASE + 0x70   # bad FCS / runt / oversize
+ETH_RX_FILTERED = ETH_BASE + 0x78 # other-unicast, not promiscuous
+ETH_RX_OVERFLOW = ETH_BASE + 0x80 # occupied / disabled / link down
+ETH_TX_BUF = ETH_BASE + 0x800     # RW 2048-byte TX packet window
+ETH_RX_BUF = ETH_BASE + 0x1000    # RO 2048-byte RX packet window
+ETH_BUF_SIZE = 2048
+ETH_MIN_FRAME, ETH_MAX_FRAME = 60, 1514    # without FCS
+ETH_MIN_WIRE, ETH_MAX_WIRE = 64, 1518      # with FCS
+ETH_CTRL_ENABLE, ETH_CTRL_PROMISC = 1, 2
+ETH_ST_LINK, ETH_ST_TX_BUSY, ETH_ST_RX_READY = 1, 2, 4
+ETH_ST_TX_DONE, ETH_ST_ERROR = 8, 16
+ETH_IRQ_RX, ETH_IRQ_TX, ETH_IRQ_ERROR = 1, 2, 4
+ETH_DEFAULT_MAC = bytes([0x02, 0x66, 0x34, 0x00, 0x00, 0x01])
+ETH_LINK_VALUE = 1 | 2 | (100 << 16)       # up, full duplex, 100 Mb/s
+ETH_CAPS_VALUE = 1 | (ETH_MAX_FRAME << 16) | (ETH_BUF_SIZE << 32) | (1 << 48)
+
+
+def eth_fcs(frame):
+    """Ethernet FCS (CRC-32/ISO-HDLC) of a frame without FCS,
+    as transmitted: little-endian byte order on the wire."""
+    import binascii
+    return (binascii.crc32(bytes(frame)) & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def eth_wire(frame):
+    """Wire bytes for a buffer frame: zero-pad to 60, append FCS."""
+    frame = bytes(frame)
+    if len(frame) < ETH_MIN_FRAME:
+        frame += bytes(ETH_MIN_FRAME - len(frame))
+    return frame + eth_fcs(frame)
+
 FNV1A32_OFFSET, FNV1A32_PRIME = 2166136261, 16777619
 
 
@@ -476,6 +542,19 @@ def soc_register(pa):
         return ("disp_rw", True, True)
     if pa in (DISP_FRAME_COUNT, DISP_FRAME_HASH, DISP_CAPS):
         return ("disp_ro", True, False)
+    if pa in (ETH_CTRL, ETH_STATUS, ETH_IRQ_ENABLE, ETH_MAC_LO,
+              ETH_MAC_HI, ETH_TX_LEN):
+        return ("eth_rw", True, True)
+    if pa in (ETH_TX_GO, ETH_RX_ACK):
+        return ("eth_wo", False, True)
+    if pa in (ETH_RX_LEN, ETH_LINK, ETH_CAPS, ETH_TX_FRAMES,
+              ETH_RX_FRAMES, ETH_TX_ERRORS, ETH_RX_ERRORS,
+              ETH_RX_FILTERED, ETH_RX_OVERFLOW):
+        return ("eth_ro", True, False)
+    if ETH_TX_BUF <= pa < ETH_TX_BUF + ETH_BUF_SIZE:
+        return ("eth_tx_buf", True, True)
+    if ETH_RX_BUF <= pa < ETH_RX_BUF + ETH_BUF_SIZE:
+        return ("eth_rx_buf", True, False)
     if pa == MTIME:
         return ("mtime", True, True)
     if pa == MTIME_FREQ:
@@ -1189,7 +1268,8 @@ class F64:
     def __init__(self, mem_size=RAM_SIZE_DEFAULT, pc=BOOTROM_BASE,
                  dispatch_traps=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=SD_DEFAULT_BLOCKS,
-                 sd_card=None, ps2_kbd_in=b"", ps2_mouse_in=b""):
+                 sd_card=None, ps2_kbd_in=b"", ps2_mouse_in=b"",
+                 eth_rx_frames=(), eth_link_up=True):
         self.mem = SparseMem(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
@@ -1310,6 +1390,30 @@ class F64:
         self._disp_tick_in_frame = 0
         self._disp_scan_idx = 0         # visible byte index
         self._disp_hash_work = FNV1A32_OFFSET
+        # Stage 6g Ethernet MAC (DECISIONS #27): peer wire frames
+        # (incl. FCS) injected at construction land in the RX
+        # window / counters exactly as RTL byte-stream injection
+        # does; transmitted wire frames are captured in eth_out.
+        self.eth_ctrl = ETH_CTRL_ENABLE
+        self.eth_irq_enable = 0
+        self.eth_mac = bytearray(ETH_DEFAULT_MAC)
+        self.eth_tx_buf = bytearray(ETH_BUF_SIZE)
+        self.eth_rx_buf = bytearray(ETH_BUF_SIZE)
+        self.eth_tx_len = 0
+        self.eth_rx_len = 0
+        self.eth_rx_ready = False
+        self.eth_tx_done = False
+        self.eth_error = False
+        self.eth_link_up = bool(eth_link_up)
+        self.eth_tx_frames = 0
+        self.eth_rx_frames = 0
+        self.eth_tx_errors = 0
+        self.eth_rx_errors = 0
+        self.eth_rx_filtered = 0
+        self.eth_rx_overflow = 0
+        self.eth_out = []
+        for frame in eth_rx_frames:
+            self.eth_inject(frame)
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -1453,6 +1557,67 @@ class F64:
             out += bytes(self.mem[start:start + lat["row"]])
         return bytes(out)
 
+    # -- Stage 6g Ethernet MAC (DECISIONS #27) -------------------------
+    def _eth_status(self):
+        st = 0
+        if self.eth_link_up:
+            st |= ETH_ST_LINK
+        # TX_BUSY never set here: TX completes at the TX_GO store
+        # (RTL streams; busy duration is timing-dependent, #19/#27).
+        if self.eth_rx_ready:
+            st |= ETH_ST_RX_READY
+        if self.eth_tx_done:
+            st |= ETH_ST_TX_DONE
+        if self.eth_error:
+            st |= ETH_ST_ERROR
+        return st
+
+    def eth_inject(self, wire):
+        """Peer -> MAC: one wire frame incl. FCS.  Deterministic
+        drop rules, in order: disabled/link-down/RX-occupied ->
+        overflow (buffer untouched); runt/oversize/bad-FCS ->
+        rx_errors + error sticky (buffer holds the received bytes
+        up to the window size, as RTL streaming does); other-
+        unicast while not promiscuous -> filtered (no error);
+        else delivered: RX_LEN = wire-4, rx_ready set.  Broadcast
+        and multicast are always accepted."""
+        wire = bytes(wire)
+        if not self.eth_ctrl & ETH_CTRL_ENABLE or not self.eth_link_up \
+                or self.eth_rx_ready:
+            self.eth_rx_overflow = (self.eth_rx_overflow + 1) & 0xFFFFFFFF
+            self.eth_error = True
+            return
+        n = min(len(wire), ETH_BUF_SIZE)
+        self.eth_rx_buf[:n] = wire[:n]
+        if not ETH_MIN_WIRE <= len(wire) <= ETH_MAX_WIRE \
+                or eth_fcs(wire[:-4]) != wire[-4:]:
+            self.eth_rx_errors = (self.eth_rx_errors + 1) & 0xFFFFFFFF
+            self.eth_error = True
+            return
+        dst = wire[:6]
+        if dst != bytes(self.eth_mac) and not dst[0] & 1 \
+                and not self.eth_ctrl & ETH_CTRL_PROMISC:
+            self.eth_rx_filtered = (self.eth_rx_filtered + 1) & 0xFFFFFFFF
+            return
+        self.eth_rx_len = len(wire) - 4
+        self.eth_rx_ready = True
+        self.eth_rx_frames = (self.eth_rx_frames + 1) & 0xFFFFFFFF
+
+    def _eth_tx_go(self):
+        """TX_GO store of 1: validate and transmit functionally.
+        Any failure (disabled, link down, TX_LEN outside
+        14..1514) completes with tx_done + error sticky +
+        tx_errors and no wire frame, so the driver always wakes."""
+        self.eth_tx_done = True
+        if not self.eth_ctrl & ETH_CTRL_ENABLE or not self.eth_link_up \
+                or not 14 <= self.eth_tx_len <= ETH_MAX_FRAME:
+            self.eth_tx_errors = (self.eth_tx_errors + 1) & 0xFFFFFFFF
+            self.eth_error = True
+            return
+        self.eth_out.append(
+            eth_wire(self.eth_tx_buf[:self.eth_tx_len]))
+        self.eth_tx_frames = (self.eth_tx_frames + 1) & 0xFFFFFFFF
+
     def _plic_source_level(self, src):
         if src == PLIC_SRC_UART:
             return self._uart_rx_ready()
@@ -1466,6 +1631,13 @@ class F64:
             return bool(self.ps2_irq_enable[1] and self.ps2_fifo[1])
         if src == PLIC_SRC_DISPLAY:
             return bool(self.disp_ctrl & DISP_CTRL_IRQ and self.disp_vsync)
+        if src == PLIC_SRC_ETH:
+            return bool((self.eth_irq_enable & ETH_IRQ_RX
+                         and self.eth_rx_ready)
+                        or (self.eth_irq_enable & ETH_IRQ_TX
+                            and self.eth_tx_done)
+                        or (self.eth_irq_enable & ETH_IRQ_ERROR
+                            and self.eth_error))
         return False
 
     def _plic_pending_bits(self):
@@ -1603,6 +1775,46 @@ class F64:
             return self.disp_frame_hash
         if pa == DISP_CAPS:
             return DISP_CAPS_VALUE
+        if pa == ETH_CTRL:
+            return self.eth_ctrl
+        if pa == ETH_STATUS:
+            return self._eth_status()
+        if pa == ETH_IRQ_ENABLE:
+            return self.eth_irq_enable
+        if pa == ETH_MAC_LO:
+            return int.from_bytes(self.eth_mac[:4], "little")
+        if pa == ETH_MAC_HI:
+            return int.from_bytes(self.eth_mac[4:], "little")
+        if pa == ETH_TX_LEN:
+            return self.eth_tx_len
+        if pa == ETH_RX_LEN:
+            return self.eth_rx_len
+        if pa == ETH_LINK:
+            return ETH_LINK_VALUE if self.eth_link_up else 0
+        if pa == ETH_CAPS:
+            return ETH_CAPS_VALUE
+        if pa == ETH_TX_FRAMES:
+            return self.eth_tx_frames
+        if pa == ETH_RX_FRAMES:
+            return self.eth_rx_frames
+        if pa == ETH_TX_ERRORS:
+            return self.eth_tx_errors
+        if pa == ETH_RX_ERRORS:
+            return self.eth_rx_errors
+        if pa == ETH_RX_FILTERED:
+            return self.eth_rx_filtered
+        if pa == ETH_RX_OVERFLOW:
+            return self.eth_rx_overflow
+        if ETH_TX_BUF <= pa < ETH_TX_BUF + ETH_BUF_SIZE:
+            off = pa - ETH_TX_BUF
+            return int.from_bytes(
+                bytes(self.eth_tx_buf[off:off + 8]).ljust(8, b"\0"),
+                "little")
+        if ETH_RX_BUF <= pa < ETH_RX_BUF + ETH_BUF_SIZE:
+            off = pa - ETH_RX_BUF
+            return int.from_bytes(
+                bytes(self.eth_rx_buf[off:off + 8]).ljust(8, b"\0"),
+                "little")
         if pa == MTIME:
             return self.mtime
         if pa == MTIME_FREQ:
@@ -1736,6 +1948,36 @@ class F64:
                     if (value & 2) or not self.ps2_enable[i]:
                         self.ps2_fifo[i] = []
                         self.ps2_overflow[i] = False
+        elif pa == ETH_CTRL:
+            self.eth_ctrl = merge(self.eth_ctrl) & 0x3
+            if not self.eth_ctrl & ETH_CTRL_ENABLE:
+                self.eth_rx_ready = False
+                self.eth_rx_len = 0
+        elif pa == ETH_STATUS:
+            if value & ETH_ST_TX_DONE:
+                self.eth_tx_done = False
+            if value & ETH_ST_ERROR:
+                self.eth_error = False
+        elif pa == ETH_IRQ_ENABLE:
+            self.eth_irq_enable = merge(self.eth_irq_enable) & 0x7
+        elif pa == ETH_MAC_LO:
+            v = merge(int.from_bytes(self.eth_mac[:4], "little"))
+            self.eth_mac[:4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
+        elif pa == ETH_MAC_HI:
+            v = merge(int.from_bytes(self.eth_mac[4:], "little"))
+            self.eth_mac[4:] = (v & 0xFFFF).to_bytes(2, "little")
+        elif pa == ETH_TX_LEN:
+            self.eth_tx_len = merge(self.eth_tx_len) & 0xFFFFFFFF
+        elif pa == ETH_TX_GO:
+            if value & 1:
+                self._eth_tx_go()
+        elif pa == ETH_RX_ACK:
+            if value & 1:
+                self.eth_rx_ready = False
+                self.eth_rx_len = 0
+        elif ETH_TX_BUF <= pa < ETH_TX_BUF + ETH_BUF_SIZE:
+            off = pa - ETH_TX_BUF
+            self.eth_tx_buf[off:off + size] = value.to_bytes(size, "little")
         elif pa == DISP_CTRL:
             old = self.disp_ctrl
             self.disp_ctrl = merge(old) & 0x3
@@ -4686,6 +4928,125 @@ def self_test():
           and cpu.read_mem(DISP_STATUS, 8) & DISP_ST_ERROR,
           "disp: short period underruns, hash stale, error sticky")
     cpu.write_mem(DISP_CTRL, 8, 0)
+
+    # ---- Stage 6g Ethernet MAC (DECISIONS #27) ----
+    _peer = bytes([0x02, 0x66, 0x34, 0, 0, 2])
+    _rxf = ETH_DEFAULT_MAC + _peer + b"\x08\x00" + bytes(range(46))
+    cpu = F64(mem_size=1 << 20, eth_rx_frames=[eth_wire(_rxf)])
+    check(cpu.read_mem(ETH_CTRL, 8) == ETH_CTRL_ENABLE
+          and cpu.read_mem(ETH_LINK, 8) == ETH_LINK_VALUE
+          and cpu.read_mem(ETH_CAPS, 8) == ETH_CAPS_VALUE
+          and cpu.read_mem(ETH_MAC_LO, 8) == 0x00346602
+          and cpu.read_mem(ETH_MAC_HI, 8) == 0x0100,
+          "eth: reset enable/link/caps/default MAC")
+    check(cpu.read_mem(ETH_STATUS, 8) == ETH_ST_LINK | ETH_ST_RX_READY
+          and cpu.read_mem(ETH_RX_LEN, 8) == 60
+          and cpu.read_mem(ETH_RX_FRAMES, 8) == 1
+          and bytes(cpu.eth_rx_buf[:60]) == _rxf,
+          "eth: injected frame delivered, FCS stripped")
+    check(cpu.read_mem(ETH_RX_BUF, 8)
+          == int.from_bytes(_rxf[:8], "little"),
+          "eth: RX window readback")
+    expect_access(cpu, lambda: cpu.write_mem(ETH_RX_BUF, 8, 0),
+                  CAUSE["STORE_ACCESS"], "eth: RX window read-only")
+    expect_access(cpu, lambda: cpu.read_mem(ETH_TX_GO, 8),
+                  CAUSE["LOAD_ACCESS"], "eth: TX_GO write-only")
+    expect_access(cpu, lambda: cpu.write_mem(ETH_RX_LEN, 8, 0),
+                  CAUSE["STORE_ACCESS"], "eth: RX_LEN read-only")
+    expect_access(cpu, lambda: cpu.read_mem(ETH_BASE + 0x88, 8),
+                  CAUSE["LOAD_ACCESS"], "eth: undefined offset faults")
+    expect_access(cpu, lambda: cpu.read_mem(ETH_RX_BUF + ETH_BUF_SIZE, 8),
+                  CAUSE["LOAD_ACCESS"], "eth: past RX window faults")
+    # Occupied RX: second frame overflows, buffer untouched.
+    cpu.eth_inject(eth_wire(_peer + _peer + b"\x08\x06" + bytes(46)))
+    check(cpu.read_mem(ETH_RX_OVERFLOW, 8) == 1
+          and cpu.read_mem(ETH_STATUS, 8) & ETH_ST_ERROR
+          and bytes(cpu.eth_rx_buf[:60]) == _rxf,
+          "eth: occupied RX overflows, frame kept")
+    cpu.write_mem(ETH_STATUS, 8, ETH_ST_ERROR)          # W1C
+    cpu.write_mem(ETH_RX_ACK, 8, 1)
+    check(cpu.read_mem(ETH_RX_LEN, 8) == 0
+          and not cpu.read_mem(ETH_STATUS, 8)
+          & (ETH_ST_RX_READY | ETH_ST_ERROR),
+          "eth: RX_ACK + W1C clear ready/error")
+    # Filter: other-unicast dropped, promiscuous accepts, broadcast ok.
+    _other = bytes([0x02, 0, 0, 0, 0, 9]) + _peer + b"\x08\x00" + bytes(46)
+    cpu.eth_inject(eth_wire(_other))
+    check(cpu.read_mem(ETH_RX_FILTERED, 8) == 1
+          and not cpu.read_mem(ETH_STATUS, 8) & ETH_ST_RX_READY,
+          "eth: other-unicast filtered")
+    cpu.write_mem(ETH_CTRL, 8, ETH_CTRL_ENABLE | ETH_CTRL_PROMISC)
+    cpu.eth_inject(eth_wire(_other))
+    check(cpu.read_mem(ETH_RX_LEN, 8) == 60, "eth: promiscuous accepts")
+    cpu.write_mem(ETH_RX_ACK, 8, 1)
+    cpu.write_mem(ETH_CTRL, 8, ETH_CTRL_ENABLE)
+    cpu.eth_inject(eth_wire(b"\xff" * 6 + _peer + b"\x08\x06" + bytes(46)))
+    check(cpu.read_mem(ETH_RX_LEN, 8) == 60, "eth: broadcast accepted")
+    cpu.write_mem(ETH_RX_ACK, 8, 1)
+    # Bad FCS / runt / oversize: rx_errors + error sticky, no delivery.
+    _bad = bytearray(eth_wire(_rxf)); _bad[-1] ^= 0xFF
+    cpu.eth_inject(bytes(_bad))
+    cpu.eth_inject(eth_wire(_rxf)[:40])                 # runt wire
+    cpu.eth_inject(eth_wire(_rxf + bytes(ETH_MAX_FRAME)))  # oversize
+    check(cpu.read_mem(ETH_RX_ERRORS, 8) == 3
+          and cpu.read_mem(ETH_STATUS, 8) & ETH_ST_ERROR
+          and not cpu.read_mem(ETH_STATUS, 8) & ETH_ST_RX_READY,
+          "eth: bad FCS/runt/oversize counted, not delivered")
+    # PLIC source 7: error IRQ enable pends; claim/complete.
+    cpu.write_mem(ETH_IRQ_ENABLE, 8, ETH_IRQ_ERROR)
+    cpu.write_mem(PLIC_PRIORITY[PLIC_SRC_ETH], 8, 5)
+    cpu.write_mem(PLIC_ENABLE[0], 8, 1 << PLIC_SRC_ETH)
+    check(cpu.read_mem(PLIC_PENDING, 8) == 1 << PLIC_SRC_ETH
+          and cpu.read_mem(PLIC_CLAIM[0], 8) == PLIC_SRC_ETH,
+          "eth: error pends PLIC source 7, claim=7")
+    cpu.write_mem(PLIC_CLAIM[0], 8, PLIC_SRC_ETH)
+    cpu.write_mem(ETH_STATUS, 8, ETH_ST_ERROR)
+    check(cpu.read_mem(PLIC_PENDING, 8) == 0, "eth: W1C drops PLIC level")
+    # TX: short frame padded to 60 + FCS on the wire, exact bytes.
+    _txf = _peer + ETH_DEFAULT_MAC + b"\x88\xb5" + b"hello f64"
+    for i, b in enumerate(_txf):
+        cpu.write_mem(ETH_TX_BUF + i, 1, b)
+    cpu.write_mem(ETH_TX_LEN, 8, len(_txf))
+    cpu.write_mem(ETH_TX_GO, 8, 1)
+    check(cpu.eth_out == [eth_wire(_txf)] and len(cpu.eth_out[0]) == 64
+          and cpu.read_mem(ETH_TX_FRAMES, 8) == 1
+          and cpu.read_mem(ETH_STATUS, 8) & ETH_ST_TX_DONE,
+          "eth: TX padded+FCS wire frame captured exact")
+    cpu.write_mem(ETH_STATUS, 8, ETH_ST_TX_DONE)
+    # TX bad lengths / disabled / link-down complete with error.
+    for _len in (13, ETH_MAX_FRAME + 1):
+        cpu.write_mem(ETH_TX_LEN, 8, _len)
+        cpu.write_mem(ETH_TX_GO, 8, 1)
+    check(cpu.read_mem(ETH_TX_ERRORS, 8) == 2 and len(cpu.eth_out) == 1
+          and cpu.read_mem(ETH_STATUS, 8)
+          & (ETH_ST_TX_DONE | ETH_ST_ERROR),
+          "eth: bad TX lengths error-complete, no frame")
+    cpu.write_mem(ETH_CTRL, 8, 0)
+    cpu.write_mem(ETH_TX_LEN, 8, 60)
+    cpu.write_mem(ETH_TX_GO, 8, 1)
+    cpu.eth_inject(eth_wire(_rxf))
+    check(cpu.read_mem(ETH_TX_ERRORS, 8) == 3
+          and cpu.read_mem(ETH_RX_OVERFLOW, 8) == 2,
+          "eth: disabled TX errors, RX overflows")
+    cpu = F64(mem_size=1 << 20, eth_link_up=False,
+              eth_rx_frames=[eth_wire(_rxf)])
+    check(cpu.read_mem(ETH_LINK, 8) == 0
+          and not cpu.read_mem(ETH_STATUS, 8) & ETH_ST_LINK
+          and cpu.read_mem(ETH_RX_OVERFLOW, 8) == 1,
+          "eth: link down reported, RX dropped")
+    cpu.write_mem(ETH_TX_LEN, 8, 60)
+    cpu.write_mem(ETH_TX_GO, 8, 1)
+    check(cpu.read_mem(ETH_TX_ERRORS, 8) == 1 and not cpu.eth_out,
+          "eth: link-down TX error-completes")
+    # MAC reprogram: filter follows the new address.
+    cpu = F64(mem_size=1 << 20)
+    cpu.write_mem(ETH_MAC_LO, 8, 0x44332211)
+    cpu.write_mem(ETH_MAC_HI, 8, 0x6655)
+    cpu.eth_inject(eth_wire(bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66])
+                            + _peer + b"\x08\x00" + bytes(46)))
+    check(cpu.read_mem(ETH_RX_LEN, 8) == 60
+          and cpu.read_mem(ETH_MAC_LO, 8) == 0x44332211,
+          "eth: MAC reprogram + filter follows")
 
     # ---- Stage 6b SD-over-SPI (DECISIONS #19) ----
     cpu = F64(mem_size=1 << 20)

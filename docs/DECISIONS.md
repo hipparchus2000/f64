@@ -1134,3 +1134,110 @@ reset-PC-0 contract (#10).
   model choice (RMII/MII pins are FPGA-stage), descriptor ring
   vs PIO buffer window (SD's 512-byte window is the precedent),
   and a TB packet peer.
+
+## #27 Ethernet MAC, Stage 6g (19 Dec 2026, flagged for Jeff)
+
+Stage 6 remainder slice 4 (DDR #24 → HDMI #25 → boot ROM #26 →
+Ethernet → audio). MMIO `0x10009000`, PLIC source 7.
+
+- **PIO packet windows, not descriptor-ring DMA.** *Flagged: this
+  is the slice's main design choice.* The SD buffer window (#19)
+  is the precedent and it is much simpler in every dimension that
+  matters here: no DMA engine or RAM arbitration in the SoC, no
+  descriptor format ABI to freeze before LenaOS has a network
+  stack, no cache clean/invalidate contract around packet buffers
+  (the copy through the window *is* the transfer), and a fully
+  deterministic simulation contract. Cost: one frame in flight
+  each way and a CPU copy of up to 1514 bytes per frame — at the
+  simulated/FPGA RMII-class 100 Mb/s that is ~12k frames/s worst
+  case, a copy the OOO core absorbs easily; it would not suit
+  gigabit. CAPS advertises the PIO shape (bit48) so a v2
+  descriptor ring can be added behind a version bump if
+  throughput ever demands it. Span is `0x1800`: registers, TX
+  window `+0x800` (RW), RX window `+0x1000` (RO, stores fault),
+  2048 bytes each; next free SoC page `0x1000B000`.
+- **Register map** (8-byte slots): `+0x00` CTRL RW (bit0 enable,
+  reset 1 — link is up at reset in simulation, as PS/2 is enabled
+  at reset, so peer frames injected at construction land
+  deterministically; bit1 promiscuous; disabling drops a waiting
+  RX frame), `+0x08` STATUS (link/tx_busy/rx_ready live RO,
+  tx_done + error sticky W1C), `+0x10` IRQ_ENABLE RW (rx/tx/error
+  bits; PLIC source 7 level is the OR of the enabled conditions),
+  `+0x18`/`+0x20` MAC_LO/HI RW (byte 0 = LSB; default locally
+  administered `02:66:34:00:00:01`), `+0x28` TX_LEN RW, `+0x30`
+  TX_GO WO (store 1 transmits, 0 nop; SD_CONTROL precedent),
+  `+0x38` RX_LEN RO, `+0x40` RX_ACK WO (store 1 releases the RX
+  frame), `+0x48` LINK RO (up | full-duplex<<1 | Mb/s<<16;
+  100FD in simulation, 0 when link down), `+0x50` CAPS RO64
+  (version 1 | max_frame 1514<<16 | buf 2048<<32 | PIO<<48),
+  `+0x58..+0x80` RO32 counters tx_frames, rx_frames, tx_errors,
+  rx_errors (bad FCS/runt/oversize), rx_filtered, rx_overflow.
+  RO/WO/undefined accesses fault precisely, as elsewhere.
+- **Frame contract.** Buffers hold the frame without FCS
+  (dst..payload). TX_LEN 14..1514: hardware zero-pads to 60 and
+  appends FCS (CRC-32/ISO-HDLC, low byte first). Any TX failure
+  (disabled, link down, bad length) completes with tx_done +
+  error sticky + tx_errors and no wire frame, so the driver
+  always wakes. RX wire frames are 64..1518 bytes incl. FCS;
+  FCS is verified and stripped, RX_LEN = wire−4. Deterministic
+  drop order: disabled/link-down/RX-occupied → rx_overflow +
+  error sticky, buffer untouched; runt/oversize/bad-FCS →
+  rx_errors + error sticky (buffer holds received bytes up to
+  the window, as RTL streaming leaves them); other-unicast while
+  not promiscuous → rx_filtered, no error; broadcast/multicast
+  always accepted. TX window/TX_LEN writes while TX_BUSY are
+  ignored in RTL (model is never busy).
+- **Timing contract.** The golden model completes TX functionally
+  at the TX_GO store and captures the wire frame in `eth_out`;
+  peer frames are injected via the constructor/`eth_inject`
+  (wire bytes incl. FCS). RTL streams 1 byte/clock on
+  `eth_rx_*`/`eth_tx_*` valid+last ports (RMII/MII pins and PHY
+  management are FPGA-stage; no MDIO/autonegotiation model, link
+  is a TB generic / model flag). TX_BUSY duration is
+  timing-dependent like SD BUSY (#19) and never compared until
+  software waits (WFI on PLIC source 7) for tx_done.
+- **BSP.** `eth` module (mac/set_mac, link, caps, counters,
+  enable/promiscuous, irq enable, `send_start`/`send_poll`,
+  `recv`/`rx_ack`), `memmap::ETH_BASE`, PLIC `SRC_ETH`; trap
+  dispatcher counts source 7, clears the stickies and masks
+  IRQ_RX while a frame waits for the driver (level source;
+  `rx_ack` re-enables). `cargo check` clean (host); no BSP gate
+  re-run this slice (directed programs cover the contract, as
+  #24–#26).
+- **Verification (19 Dec 2026).** Full `tests/run-tests.sh` pass
+  (3m05s): golden model **687 checks** (was 665; reset/MAC/link/
+  caps, deliver/FCS-strip, occupied overflow, filter/promiscuous/
+  broadcast, bad-FCS/runt/oversize, PLIC source 7 claim/W1C, TX
+  pad+FCS exact wire bytes, bad-length/disabled/link-down
+  error-completion, MAC reprogram, RO/WO/undefined faults),
+  assembler 112, instruction suite 301, 4 program cases, **90
+  directed GHDL programs** (3 new, all trace-exact:
+  `soc_eth_frame` — injected RX claimed as PLIC 7, RX_LEN/bytes/
+  status exact, TX wire frame captured byte-exact incl. padding
+  and FCS, claim=7 on tx_done, 79 commits/225 cycles;
+  `soc_eth_errors` — bad FCS + runt + oversize + filtered then
+  valid broadcast delivered, counters 3/1/1, bad TX lengths
+  error-complete with no wire frame, 36 commits/1,811 cycles;
+  `soc_eth_faults` — RO/WO/RX-window/undefined/past-window
+  precise faults, trace-exact dispatch), 24 randomised / 7,131
+  commits, 8 paging-randomised / 4,396, 8 SoC-randomised /
+  **4,640** commits (Ethernet config/status/counters/windows +
+  PLIC source 7 in the mix, no TX_GO or peer traffic — TX
+  streaming timing is not trace-exact), 4 GHDL program cases.
+  Limits: one frame each way, no MDIO/PHY/autonegotiation, no
+  VLAN/jumbo, no DMA, 100 Mb/s link model only.
+- **Next slice (audio) + LenaOS compiling readiness.** Audio is
+  the last Stage 6 remainder item: next free page `0x1000B000`,
+  PLIC source 8 free; nothing in Ethernet blocks it (the PIO
+  window + WFI-on-done pattern transfers directly to a sample
+  FIFO/buffer, and HDMI audio would ride the #25 display slice's
+  FPGA-stage TMDS work — a standalone PCM/I2S-shaped controller
+  is the simulation-honest choice, Jeff's call). For LenaOS
+  compiling: the SoC surface LenaOS needs is now complete in
+  simulation (UART/timer/GPIO/PLIC/SD/PS2/DDR/display/boot ROM/
+  Ethernet, BSP drivers for each, boot ROM loads a kernel image
+  from SD with boot args), so compiling LenaOS for f64 is gated
+  by the toolchain (cg_clif `f64-unknown-none`, core+alloc+BSP
+  gate already proven) and LenaOS's own porting work, not by
+  missing devices; audio is not on that path unless LenaOS
+  requires it to boot.

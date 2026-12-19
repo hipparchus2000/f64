@@ -34,6 +34,11 @@
 -- (one 2-hex-digit byte per line, initial SD card contents from
 -- LBA 0, overlaying the pattern; empty = pattern card).  Fetch
 -- from the ROM window is muxed from the SoC rom_fetch port.
+-- Stage 6g (DECISIONS #27): ETH_RX_FILE packet peer -- one
+-- 3-hex-digit line per wire byte (bit8 = last byte of frame),
+-- injected 1 byte/cycle after reset; TX wire frames captured
+-- and reported as ETH_TX hex + ETH_TX_LENS.  ETH_LINK_UP 0 =
+-- link down.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -55,7 +60,9 @@ entity tb_f64 is
     PS2_MOUSE_FILE : string := "ps2_mouse.hex";
     RAM_SIZE_BYTES : natural := 262144;
     RESET_PC       : natural := 0;  -- 536870912 = boot ROM (#26)
-    SD_FILE        : string := "sd.hex"
+    SD_FILE        : string := "sd.hex";
+    ETH_RX_FILE    : string := "eth_rx.hex";
+    ETH_LINK_UP    : natural := 1
   );
 end entity tb_f64;
 
@@ -126,6 +133,13 @@ architecture sim of tb_f64 is
   shared variable tx_mem  : io_pt;
   shared variable ps2_kbd_mem, ps2_mouse_mem : io_pt;
   shared variable ps2_kbd_tx_mem, ps2_mouse_tx_mem : io_pt;
+  shared variable eth_rx_mem, eth_rx_last_mem, eth_tx_mem : io_pt;
+  signal eth_rx_count_r, eth_rx_idx_r : natural := 0;
+  signal eth_tx_count_r, eth_tx_frames_r : natural := 0;
+  signal eth_rx_data_s, eth_tx_data_s
+    : std_logic_vector(7 downto 0) := (others => '0');
+  signal eth_rx_valid_s, eth_rx_last_s : std_logic := '0';
+  signal eth_tx_valid_s, eth_tx_last_s : std_logic := '0';
   signal ps2_kbd_count_r, ps2_mouse_count_r : natural := 0;
   signal ps2_kbd_idx_r, ps2_mouse_idx_r : natural := 0;
   signal ps2_kbd_tx_count_r, ps2_mouse_tx_count_r : natural := 0;
@@ -354,7 +368,12 @@ begin
       ps2_mouse_tx_data => ps2_mouse_tx_data_s,
       ps2_mouse_tx_valid => ps2_mouse_tx_valid_s,
       fb_addr => fb_addr_s, fb_data => fb_data_s,
-      rom_fetch_addr => imem_addr, rom_fetch_data => rom_fetch_data_s
+      rom_fetch_addr => imem_addr, rom_fetch_data => rom_fetch_data_s,
+      eth_link_up => std_logic(to_unsigned(ETH_LINK_UP, 1)(0)),
+      eth_rx_data => eth_rx_data_s, eth_rx_valid => eth_rx_valid_s,
+      eth_rx_last => eth_rx_last_s,
+      eth_tx_data => eth_tx_data_s, eth_tx_valid => eth_tx_valid_s,
+      eth_tx_last => eth_tx_last_s
     );
 
   -- Display scanout read port (DECISIONS #25): combinational byte
@@ -710,6 +729,23 @@ begin
           end if;
         end loop;
         file_close(in_f);
+        file_open(in_f, ETH_RX_FILE, read_mode);
+        idx := 0;
+        while not endfile(in_f) loop
+          readline(in_f, l);
+          if l'length >= 3 and idx < MAX_IO then
+            eth_rx_mem.write_byte(idx, std_logic_vector(to_unsigned(
+              hexval(l(2)) * 16 + hexval(l(3)), 8)));
+            if l(1) = '1' then
+              eth_rx_last_mem.write_byte(idx, x"01");
+            else
+              eth_rx_last_mem.write_byte(idx, x"00");
+            end if;
+            idx := idx + 1;
+          end if;
+        end loop;
+        file_close(in_f);
+        eth_rx_count_r <= idx;
         ram_version_r <= ram_version_r + 1;
       else
         a := unsigned(dmem_addr);
@@ -761,6 +797,23 @@ begin
           ps2_mouse_tx_mem.write_byte(ps2_mouse_tx_count_r,
                                       ps2_mouse_tx_data_s);
           ps2_mouse_tx_count_r <= ps2_mouse_tx_count_r + 1;
+        end if;
+        -- Ethernet peer injection: one wire byte per cycle.
+        if rst = '0' and eth_rx_idx_r < eth_rx_count_r then
+          eth_rx_data_s <= eth_rx_mem.read_byte(eth_rx_idx_r);
+          eth_rx_valid_s <= '1';
+          eth_rx_last_s <= eth_rx_last_mem.read_byte(eth_rx_idx_r)(0);
+          eth_rx_idx_r <= eth_rx_idx_r + 1;
+        else
+          eth_rx_valid_s <= '0';
+          eth_rx_last_s <= '0';
+        end if;
+        if eth_tx_valid_s = '1' and eth_tx_count_r < MAX_IO then
+          eth_tx_mem.write_byte(eth_tx_count_r, eth_tx_data_s);
+          eth_tx_count_r <= eth_tx_count_r + 1;
+          if eth_tx_last_s = '1' then
+            eth_tx_frames_r <= eth_tx_frames_r + 1;
+          end if;
         end if;
       end if;
     end if;
@@ -848,6 +901,21 @@ begin
     else
       write(l, string'("PS2_MOUSE_TX "));
     end if;
+    writeline(out_f, l);
+    for i in 0 to MAX_IO - 1 loop
+      if i < eth_tx_count_r then
+        uart_hex(2 * i + 1 to 2 * i + 2)
+          := hex8(eth_tx_mem.read_byte(i));
+      end if;
+    end loop;
+    if eth_tx_count_r > 0 then
+      write(l, string'("ETH_TX ") & uart_hex(1 to 2 * eth_tx_count_r));
+    else
+      write(l, string'("ETH_TX "));
+    end if;
+    writeline(out_f, l);
+    write(l, string'("ETH_TX_FRAMES ")
+             & integer'image(eth_tx_frames_r));
     writeline(out_f, l);
     for i in 0 to 31 loop
       dbg_reg_addr <= std_logic_vector(to_unsigned(i, 5));

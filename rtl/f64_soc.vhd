@@ -43,6 +43,18 @@
 --              1 byte/clock via fb_addr/fb_data (TB multiport; FPGA
 --              = arbitrated DDR channel, TMDS is FPGA-stage).
 --              Not D-cache coherent: software cache-cleans the FB.
+--   0x10009000 Ethernet MAC (DECISIONS #27): PIO packet windows
+--              (TX +0x800 RW, RX +0x1000 RO, 2048 B each; span
+--              0x1800), CTRL(enable reset 1/promisc)/STATUS(W1C
+--              tx_done+error)/IRQ_ENABLE(rx/tx/error)/MAC_LO/HI/
+--              TX_LEN/TX_GO(WO)/RX_LEN/RX_ACK(WO)/LINK/CAPS/
+--              counters; PLIC source 7.  Buffers hold frame
+--              without FCS (14..1514, TX pads to 60, FCS appended/
+--              verified+stripped in hardware); peer byte stream
+--              eth_rx_*/eth_tx_* (valid+last, 1 byte/clock; RMII/
+--              MII pins + PHY are FPGA-stage).  TX streams
+--              asynchronously: TX_BUSY duration timing-dependent
+--              like SD BUSY, completion state exact.
 --   0x20000000 boot ROM (moved #24; Stage 6f #26): generated image
 --              (rtl/f64_bootrom_pkg.vhd, identical bytes to the
 --              golden model), reset vector at base, header v2 at
@@ -118,7 +130,16 @@ entity f64_soc is
     -- 4 little-endian bytes at rom_fetch_addr (TB muxes it into
     -- the core imem path for addresses in the ROM window)
     rom_fetch_addr : in  std_logic_vector(63 downto 0);
-    rom_fetch_data : out std_logic_vector(31 downto 0)
+    rom_fetch_data : out std_logic_vector(31 downto 0);
+    -- Ethernet peer byte stream (DECISIONS #27): RX frame incl.
+    -- FCS in, TX frame incl. FCS out, valid+last, 1 byte/clock
+    eth_link_up  : in std_logic;
+    eth_rx_data  : in std_logic_vector(7 downto 0);
+    eth_rx_valid : in std_logic;
+    eth_rx_last  : in std_logic;
+    eth_tx_data  : out std_logic_vector(7 downto 0);
+    eth_tx_valid : out std_logic;
+    eth_tx_last  : out std_logic
   );
 end entity f64_soc;
 
@@ -140,6 +161,7 @@ architecture rtl of f64_soc is
   constant PS2_BASE     : u64 := x"0000000010006000";
   constant DDR_BASE     : u64 := x"0000000010007000";
   constant DISP_BASE    : u64 := x"0000000010008000";
+  constant ETH_BASE     : u64 := x"0000000010009000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
@@ -240,6 +262,33 @@ architecture rtl of f64_soc is
   signal disp_row_r    : u32 := (others => '0');
   signal disp_col_r    : u32 := (others => '0');
   signal disp_hash_work_r : u32 := x"811C9DC5";  -- FNV-1a offset
+  -- Stage 6g Ethernet MAC (DECISIONS #27): PIO windows + streamer.
+  type eth_buf_t is array (0 to 2047) of unsigned(7 downto 0);
+  signal eth_ctrl_r    : u32 := to_unsigned(1, 32);  -- enable
+  signal eth_irq_en_r  : u32 := (others => '0');
+  signal eth_mac_r     : unsigned(47 downto 0) := x"010000346602";
+  signal eth_tx_len_r  : u32 := (others => '0');
+  signal eth_rx_len_r  : u32 := (others => '0');
+  signal eth_rx_ready_r : std_logic := '0';
+  signal eth_tx_done_r : std_logic := '0';
+  signal eth_error_r   : std_logic := '0';
+  signal eth_tx_buf_r  : eth_buf_t := (others => (others => '0'));
+  signal eth_rx_buf_r  : eth_buf_t := (others => (others => '0'));
+  signal eth_tx_frames_r, eth_rx_frames_r : u32 := (others => '0');
+  signal eth_tx_errors_r, eth_rx_errors_r : u32 := (others => '0');
+  signal eth_rx_filtered_r, eth_rx_overflow_r : u32 := (others => '0');
+  -- TX streamer: idx over padded frame then 4 FCS bytes.
+  signal eth_tx_busy_r : std_logic := '0';
+  signal eth_tx_idx_r  : natural range 0 to 2048 := 0;
+  signal eth_tx_wire_r : natural range 0 to 1514 := 0;  -- padded len
+  signal eth_tx_crc_r  : u32 := (others => '1');
+  signal eth_tx_data_r : unsigned(7 downto 0) := (others => '0');
+  signal eth_tx_valid_r, eth_tx_last_r : std_logic := '0';
+  -- RX accumulator: drop latched at frame start (occupied/
+  -- disabled/link-down), buffer untouched for dropped frames.
+  signal eth_rx_active_r, eth_rx_drop_r : std_logic := '0';
+  signal eth_rx_count_r : natural range 0 to 4095 := 0;
+  signal eth_rx_crc_r   : u32 := (others => '1');
 
   -- SD command CRC7 (poly x^7+x^3+1) over the 5 command bytes.
   function sd_crc7(cmd : unsigned(7 downto 0); arg : u32)
@@ -270,6 +319,23 @@ architecture rtl of f64_soc is
         c := (c(14 downto 0) & '0') xor x"1021";
       else
         c := c(14 downto 0) & '0';
+      end if;
+    end loop;
+    return c;
+  end function;
+
+  -- Ethernet FCS CRC-32/ISO-HDLC, one byte (reflected poly
+  -- 0xEDB88320, init/xorout all-ones; FCS sent low byte first;
+  -- residue over frame+FCS after xorout is 0x2144DF1C).
+  function eth_crc32(crc : u32; byte_v : unsigned(7 downto 0))
+    return u32 is
+    variable c : u32 := crc xor resize(byte_v, 32);
+  begin
+    for i in 0 to 7 loop
+      if c(0) = '1' then
+        c := shift_right(c, 1) xor x"EDB88320";
+      else
+        c := shift_right(c, 1);
       end if;
     end loop;
     return c;
@@ -353,6 +419,9 @@ begin
   ps2_mouse_tx_data <= std_logic_vector(ps2_tx_data_r(1, 0));
   ps2_kbd_tx_valid <= ps2_tx_valid_r(0);
   ps2_mouse_tx_valid <= ps2_tx_valid_r(1);
+  eth_tx_data <= std_logic_vector(eth_tx_data_r);
+  eth_tx_valid <= eth_tx_valid_r;
+  eth_tx_last <= eth_tx_last_r;
   fb_addr <= std_logic_vector(disp_lat_fb_r
              + resize(disp_row_r * disp_lat_stride_r, 64)
              + resize(disp_col_r, 64));
@@ -386,6 +455,7 @@ begin
     variable hit_v   : boolean;
     variable ctx_v   : integer;
     variable disp_status_v : u32;
+    variable eth_status_v : u32;
   begin
     addr := unsigned(bus_addr);
     pins_v := (gpio_out_r and gpio_oe_r)
@@ -416,6 +486,12 @@ begin
     if disp_ctrl_r(1) = '1' and disp_vsync_r = '1'
        and claimed_r(6) = -1 then
       pending_v(6) := '1';
+    end if;
+    if ((eth_irq_en_r(0) = '1' and eth_rx_ready_r = '1')
+        or (eth_irq_en_r(1) = '1' and eth_tx_done_r = '1')
+        or (eth_irq_en_r(2) = '1' and eth_error_r = '1'))
+       and claimed_r(7) = -1 then
+      pending_v(7) := '1';
     end if;
 
     -- Claim candidate per context: highest priority above threshold
@@ -554,6 +630,48 @@ begin
         when 16#48# => rdata_v := resize(disp_hash_r, 64);
         when others => rdata_v := x"000304B007800001";  -- CAPS
       end case;
+    elsif reg_slot(addr, ETH_BASE, 16#00#, 16#80#) then
+      eth_status_v := (others => '0');
+      eth_status_v(0) := eth_link_up;
+      eth_status_v(1) := eth_tx_busy_r;
+      eth_status_v(2) := eth_rx_ready_r;
+      eth_status_v(3) := eth_tx_done_r;
+      eth_status_v(4) := eth_error_r;
+      case to_integer(addr - ETH_BASE) is
+        when 16#00# => rdata_v := resize(eth_ctrl_r, 64);
+        when 16#08# => rdata_v := resize(eth_status_v, 64);
+        when 16#10# => rdata_v := resize(eth_irq_en_r, 64);
+        when 16#18# => rdata_v := resize(eth_mac_r(31 downto 0), 64);
+        when 16#20# => rdata_v := resize(eth_mac_r(47 downto 32), 64);
+        when 16#28# => rdata_v := resize(eth_tx_len_r, 64);
+        when 16#38# => rdata_v := resize(eth_rx_len_r, 64);
+        when 16#48# =>                       -- LINK
+          if eth_link_up = '1' then
+            rdata_v := to_unsigned(16#640003#, 64);
+          end if;
+        when 16#50# => rdata_v := x"0001080005EA0001";  -- CAPS
+        when 16#58# => rdata_v := resize(eth_tx_frames_r, 64);
+        when 16#60# => rdata_v := resize(eth_rx_frames_r, 64);
+        when 16#68# => rdata_v := resize(eth_tx_errors_r, 64);
+        when 16#70# => rdata_v := resize(eth_rx_errors_r, 64);
+        when 16#78# => rdata_v := resize(eth_rx_filtered_r, 64);
+        when 16#80# => rdata_v := resize(eth_rx_overflow_r, 64);
+        when others => rdata_v := (others => '0');  -- TX_GO/RX_ACK WO
+      end case;
+    elsif addr >= ETH_BASE + 16#800# and addr < ETH_BASE + 16#1000# then
+      ctx_v := to_integer(addr - ETH_BASE - 16#800#);
+      for i in 0 to 7 loop
+        if ctx_v + i < 2048 then
+          rdata_v(i * 8 + 7 downto i * 8) := eth_tx_buf_r(ctx_v + i);
+        end if;
+      end loop;
+    elsif addr >= ETH_BASE + 16#1000# and addr < ETH_BASE + 16#1800# then
+      ctx_v := to_integer(addr - ETH_BASE - 16#1000#);
+      for i in 0 to 7 loop
+        if ctx_v + i < 2048 then
+          rdata_v(i * 8 + 7 downto i * 8) := eth_rx_buf_r(ctx_v + i);
+        end if;
+      end loop;
     else
       hit_v := false;
     end if;
@@ -581,6 +699,11 @@ begin
     variable disp_scanned_v : u32;
     variable disp_new_ctrl_v : u32;
     variable disp_bpp_v   : natural;
+    variable eth_byte_v   : unsigned(7 downto 0);
+    variable eth_crc_v    : u32;
+    variable eth_len_v    : natural;
+    variable eth_drop_v   : boolean;
+    variable eth_dst_ok_v : boolean;
     variable disp_row_v   : natural;
   begin
     if rising_edge(clk) then
@@ -630,6 +753,21 @@ begin
         disp_row_r <= (others => '0');
         disp_col_r <= (others => '0');
         disp_hash_work_r <= x"811C9DC5";
+        eth_ctrl_r <= to_unsigned(1, 32);
+        eth_irq_en_r <= (others => '0');
+        eth_mac_r <= x"010000346602";
+        eth_tx_len_r <= (others => '0');
+        eth_rx_len_r <= (others => '0');
+        eth_rx_ready_r <= '0'; eth_tx_done_r <= '0';
+        eth_error_r <= '0';
+        eth_tx_frames_r <= (others => '0');
+        eth_rx_frames_r <= (others => '0');
+        eth_tx_errors_r <= (others => '0');
+        eth_rx_errors_r <= (others => '0');
+        eth_rx_filtered_r <= (others => '0');
+        eth_rx_overflow_r <= (others => '0');
+        eth_tx_busy_r <= '0'; eth_tx_valid_r <= '0';
+        eth_tx_last_r <= '0'; eth_rx_active_r <= '0';
       else
         mtime_r <= mtime_r + 1;          -- write below overrides
         addr := unsigned(bus_addr);
@@ -931,6 +1069,68 @@ begin
             disp_format_r <= merge32(disp_format_r, wdata, size);
           elsif addr = DISP_BASE + 16#38# then
             disp_period_r <= merge32(disp_period_r, wdata, size);
+          elsif addr = ETH_BASE then
+            eth_ctrl_r <= merge32(eth_ctrl_r, wdata, size)
+                          and x"00000003";
+            if merge32(eth_ctrl_r, wdata, size)(0) = '0' then
+              eth_rx_ready_r <= '0';
+              eth_rx_len_r <= (others => '0');
+            end if;
+          elsif addr = ETH_BASE + 16#08# then
+            if masked64(wdata, size)(3) = '1' then
+              eth_tx_done_r <= '0';
+            end if;
+            if masked64(wdata, size)(4) = '1' then
+              eth_error_r <= '0';
+            end if;
+          elsif addr = ETH_BASE + 16#10# then
+            eth_irq_en_r <= merge32(eth_irq_en_r, wdata, size)
+                            and x"00000007";
+          elsif addr = ETH_BASE + 16#18# then
+            eth_mac_r(31 downto 0)
+              <= merge32(eth_mac_r(31 downto 0), wdata, size);
+          elsif addr = ETH_BASE + 16#20# then
+            eth_mac_r(47 downto 32) <= merge32(
+              resize(eth_mac_r(47 downto 32), 32), wdata, size)
+              (15 downto 0);
+          elsif addr = ETH_BASE + 16#28# then
+            if eth_tx_busy_r = '0' then
+              eth_tx_len_r <= merge32(eth_tx_len_r, wdata, size);
+            end if;
+          elsif addr = ETH_BASE + 16#30# then      -- TX_GO
+            if wdata(0) = '1' and eth_tx_busy_r = '0' then
+              if eth_ctrl_r(0) = '0' or eth_link_up = '0'
+                 or eth_tx_len_r < 14 or eth_tx_len_r > 1514 then
+                eth_tx_done_r <= '1';
+                eth_error_r <= '1';
+                eth_tx_errors_r <= eth_tx_errors_r + 1;
+              else
+                eth_tx_busy_r <= '1';
+                eth_tx_idx_r <= 0;
+                if eth_tx_len_r < 60 then
+                  eth_tx_wire_r <= 60;
+                else
+                  eth_tx_wire_r <= to_integer(eth_tx_len_r);
+                end if;
+                eth_tx_crc_r <= (others => '1');
+              end if;
+            end if;
+          elsif addr = ETH_BASE + 16#40# then      -- RX_ACK
+            if wdata(0) = '1' then
+              eth_rx_ready_r <= '0';
+              eth_rx_len_r <= (others => '0');
+            end if;
+          elsif addr >= ETH_BASE + 16#800#
+                and addr < ETH_BASE + 16#1000# then
+            if eth_tx_busy_r = '0' then   -- ignored while busy
+              ctx_v := to_integer(addr - ETH_BASE - 16#800#);
+              for i in 0 to 7 loop
+                if i < size and ctx_v + i < 2048 then
+                  eth_tx_buf_r(ctx_v + i)
+                    <= wdata(i * 8 + 7 downto i * 8);
+                end if;
+              end loop;
+            end if;
           elsif addr >= SD_BASE + 16#200#
                 and addr < SD_BASE + 16#400# then
             if sd_state_r = SD_IDLE then     -- ignored while BUSY
@@ -942,6 +1142,96 @@ begin
                 end if;
               end loop;
             end if;
+          end if;
+        end if;
+
+        ------------------------------------------------------------
+        -- Ethernet TX streamer + RX accumulator (DECISIONS #27).
+        -- After the bus-write section so a completing frame wins
+        -- over a same-cycle W1C/RX_ACK; a TX_GO started this cycle
+        -- streams from the next (busy still reads 0 here).
+        ------------------------------------------------------------
+        eth_tx_valid_r <= '0';
+        eth_tx_last_r <= '0';
+        if eth_tx_busy_r = '1' then
+          eth_tx_valid_r <= '1';
+          if eth_tx_idx_r < eth_tx_wire_r then
+            if eth_tx_idx_r < to_integer(eth_tx_len_r) then
+              eth_byte_v := eth_tx_buf_r(eth_tx_idx_r);
+            else
+              eth_byte_v := (others => '0');        -- pad to 60
+            end if;
+            eth_tx_data_r <= eth_byte_v;
+            eth_tx_crc_r <= eth_crc32(eth_tx_crc_r, eth_byte_v);
+          else
+            -- FCS bytes, low first, from final CRC xorout.
+            eth_crc_v := eth_tx_crc_r xor x"FFFFFFFF";
+            case eth_tx_idx_r - eth_tx_wire_r is
+              when 0 => eth_tx_data_r <= eth_crc_v(7 downto 0);
+              when 1 => eth_tx_data_r <= eth_crc_v(15 downto 8);
+              when 2 => eth_tx_data_r <= eth_crc_v(23 downto 16);
+              when others => eth_tx_data_r <= eth_crc_v(31 downto 24);
+            end case;
+            if eth_tx_idx_r = eth_tx_wire_r + 3 then
+              eth_tx_last_r <= '1';
+              eth_tx_busy_r <= '0';
+              eth_tx_done_r <= '1';
+              eth_tx_frames_r <= eth_tx_frames_r + 1;
+            end if;
+          end if;
+          eth_tx_idx_r <= eth_tx_idx_r + 1;
+        end if;
+        if eth_rx_valid = '1' then
+          eth_byte_v := unsigned(eth_rx_data);
+          if eth_rx_active_r = '0' then
+            eth_drop_v := eth_ctrl_r(0) = '0' or eth_link_up = '0'
+                          or eth_rx_ready_r = '1';
+            eth_len_v := 1;
+            eth_crc_v := eth_crc32(x"FFFFFFFF", eth_byte_v);
+            if eth_drop_v then eth_rx_drop_r <= '1';
+            else eth_rx_drop_r <= '0'; end if;
+          else
+            eth_drop_v := eth_rx_drop_r = '1';
+            if eth_rx_count_r < 4095 then
+              eth_len_v := eth_rx_count_r + 1;
+            else
+              eth_len_v := 4095;
+            end if;
+            eth_crc_v := eth_crc32(eth_rx_crc_r, eth_byte_v);
+          end if;
+          eth_rx_crc_r <= eth_crc_v;
+          eth_rx_count_r <= eth_len_v;
+          if not eth_drop_v and eth_len_v <= 2048 then
+            eth_rx_buf_r(eth_len_v - 1) <= eth_byte_v;
+          end if;
+          if eth_rx_last = '1' then
+            eth_rx_active_r <= '0';
+            if eth_drop_v then
+              eth_rx_overflow_r <= eth_rx_overflow_r + 1;
+              eth_error_r <= '1';
+            elsif eth_len_v < 64 or eth_len_v > 1518
+                  or (eth_crc_v xor x"FFFFFFFF") /= x"2144DF1C" then
+              eth_rx_errors_r <= eth_rx_errors_r + 1;
+              eth_error_r <= '1';
+            else
+              eth_dst_ok_v := eth_ctrl_r(1) = '1'
+                or eth_rx_buf_r(0)(0) = '1'      -- bcast/mcast
+                or (eth_rx_buf_r(0) = eth_mac_r(7 downto 0)
+                    and eth_rx_buf_r(1) = eth_mac_r(15 downto 8)
+                    and eth_rx_buf_r(2) = eth_mac_r(23 downto 16)
+                    and eth_rx_buf_r(3) = eth_mac_r(31 downto 24)
+                    and eth_rx_buf_r(4) = eth_mac_r(39 downto 32)
+                    and eth_rx_buf_r(5) = eth_mac_r(47 downto 40));
+              if eth_dst_ok_v then
+                eth_rx_len_r <= to_unsigned(eth_len_v - 4, 32);
+                eth_rx_ready_r <= '1';
+                eth_rx_frames_r <= eth_rx_frames_r + 1;
+              else
+                eth_rx_filtered_r <= eth_rx_filtered_r + 1;
+              end if;
+            end if;
+          else
+            eth_rx_active_r <= '1';
           end if;
         end if;
 

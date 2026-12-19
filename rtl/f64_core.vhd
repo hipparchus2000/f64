@@ -141,6 +141,7 @@ architecture rtl of f64_core is
   constant PS2_BASE   : u64 := x"0000000010006000";
   constant DDR_BASE   : u64 := x"0000000010007000";
   constant DISP_BASE  : u64 := x"0000000010008000";
+  constant ETH_BASE   : u64 := x"0000000010009000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
@@ -163,6 +164,13 @@ architecture rtl of f64_core is
           and addr < BOOTROM_BASE + 16#10000#)
       or reg_slot(addr, DDR_BASE, 16#00#, 16#10#)          -- DDR RO
       or reg_slot(addr, DISP_BASE, 16#00#, 16#50#)         -- display (#25)
+      or (reg_slot(addr, ETH_BASE, 16#00#, 16#80#)         -- eth regs (#27)
+          and addr /= ETH_BASE + 16#30#                    -- TX_GO WO
+          and addr /= ETH_BASE + 16#40#)                   -- RX_ACK WO
+      or (addr >= ETH_BASE + 16#800#                       -- eth TX buf
+          and addr < ETH_BASE + 16#1000#)
+      or (addr >= ETH_BASE + 16#1000#                      -- eth RX buf RO
+          and addr < ETH_BASE + 16#1800#)
       or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
       or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)        -- msip[0..3]
       or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)        -- mtimecmp
@@ -198,6 +206,12 @@ architecture rtl of f64_core is
                or addr(5 downto 0) = "001000"
                or addr(5 downto 0) = "010000"))            -- complete
       or reg_slot(addr, DISP_BASE, 16#00#, 16#38#)         -- disp RW/W1C
+      or addr = ETH_BASE or addr = ETH_BASE + 8            -- eth ctrl/status
+      or addr = ETH_BASE + 16#10# or addr = ETH_BASE + 16#18#
+      or addr = ETH_BASE + 16#20# or addr = ETH_BASE + 16#28#
+      or addr = ETH_BASE + 16#30# or addr = ETH_BASE + 16#40#
+      or (addr >= ETH_BASE + 16#800#                       -- eth TX buf
+          and addr < ETH_BASE + 16#1000#)
       or addr = SD_BASE                                    -- SD control
       or addr = SD_BASE + 16#08#                           -- SD status W1C
       or addr = SD_BASE + 16#10#                           -- SD lba

@@ -1,7 +1,7 @@
 # f64 BSP — board support package (simulation SoC)
 
 Rust `no_std` crate for the f64 SoC simulation map
-(DECISIONS #17/#19/#20/#21/#24/#25/#26), plus `boot.s`, the hand-assembled
+(DECISIONS #17/#19/#20/#21/#24/#25/#26/#27), plus `boot.s`, the hand-assembled
 boot/trap/CSR shim. Gate-verified 19 Dec 2026 on the golden model
 (toolchain `hello-bsp/`, exact UART, instret 319863).
 
@@ -28,11 +28,16 @@ placed by the flat linker. Everything else is Rust.
   (LBA 64, FNV-1a/32) and the entry contract (#26).
 - `display` — HDMI framebuffer controller (#25): mode config,
   cache-clean present, vsync wait, frame hash.
+- `eth` — Ethernet MAC (#27): PIO packet windows (no DMA, no
+  cache maintenance), MAC/link/counters, `send_poll`/`recv`;
+  trap dispatcher counts source 7 and masks RX IRQ until
+  `eth::rx_ack`.
 - `uart` — TX/RX + `core::fmt::Write` (`uprintln!` macro).
 - `timer` — mtime/mtimecmp/msip (hart 0 wired).
 - `gpio` — out/oe/in/irq-mask/status/set/clear.
 - `plic` — priority/enable/threshold/claim/complete, sources
-  1 UART, 2 GPIO, 3 SD, 4 PS/2 kbd, 5 PS/2 mouse.
+  1 UART, 2 GPIO, 3 SD, 4 PS/2 kbd, 5 PS/2 mouse, 6 display,
+  7 Ethernet.
 - `sd` — INIT/READ/WRITE polling driver, 512-byte blocks,
   buffer-window PIO, async `start_read` for IRQ completion.
 - `ps2` — keyboard/mouse byte FIFOs, overflow W1C, IRQ enable.

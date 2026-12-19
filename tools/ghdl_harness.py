@@ -55,6 +55,12 @@ from f64_model import (  # noqa: E402
     DISP_BASE, DISP_CAPS, DISP_CAPS_VALUE, DISP_CTRL, DISP_FB_BASE,
     DISP_FORMAT, DISP_FRAME_COUNT, DISP_FRAME_HASH, DISP_HEIGHT,
     DISP_PERIOD, DISP_STATUS, DISP_STRIDE, DISP_WIDTH, fnv1a32,
+    ETH_BASE, ETH_CAPS, ETH_CAPS_VALUE, ETH_CTRL, ETH_DEFAULT_MAC,
+    ETH_IRQ_ENABLE, ETH_LINK, ETH_LINK_VALUE, ETH_MAC_HI, ETH_MAC_LO,
+    ETH_RX_ACK, ETH_RX_BUF, ETH_RX_ERRORS, ETH_RX_FILTERED,
+    ETH_RX_FRAMES, ETH_RX_LEN, ETH_RX_OVERFLOW, ETH_STATUS,
+    ETH_TX_BUF, ETH_TX_ERRORS, ETH_TX_FRAMES, ETH_TX_GO, ETH_TX_LEN,
+    eth_wire,
     SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
     BOOTROM_VERSION, BOOT_IMAGE_LBA, make_sd_image,
@@ -103,7 +109,7 @@ class Ghdl:
 
     def run(self, words, input_bytes=b"", max_cycles=100000,
             generics=None, ps2_kbd=b"", ps2_mouse=b"", timeout=300,
-            sd_card=b""):
+            sd_card=b"", eth_rx_frames=()):
         prog = self.build / "prog.hex"
         inp = self.build / "input.hex"
         out = self.build / "output.txt"
@@ -115,11 +121,15 @@ class Ghdl:
         mouse.write_text("".join(f"{b:02x}\n" for b in ps2_mouse))
         sd = self.build / "sd.hex"
         sd.write_text("".join(f"{b:02x}\n" for b in sd_card))
+        eth = self.build / "eth_rx.hex"
+        eth.write_text("".join(
+            f"{1 if i == len(frame) - 1 else 0}{b:02x}\n"
+            for frame in eth_rx_frames for i, b in enumerate(frame)))
         cmd = [ghdl_path(), "-r", "--std=08", f"--workdir={self.build}",
                "tb_f64", f"-gPROG_FILE={prog}", f"-gINPUT_FILE={inp}",
                f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}",
                f"-gPS2_KBD_FILE={kbd}", f"-gPS2_MOUSE_FILE={mouse}",
-               f"-gSD_FILE={sd}"]
+               f"-gSD_FILE={sd}", f"-gETH_RX_FILE={eth}"]
         for key, value in (generics or {}).items():
             cmd.append(f"-g{key}={value}")
         cmd.append("--ieee-asserts=disable")
@@ -158,7 +168,8 @@ def parse_output(text):
               "halted": 0, "cycles": 0, "icache_hits": 0,
               "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0,
               "gpio_out": 0, "gpio_oe": 0, "sd_reads": 0,
-              "sd_writes": 0, "ps2_kbd_tx": b"", "ps2_mouse_tx": b""}
+              "sd_writes": 0, "ps2_kbd_tx": b"", "ps2_mouse_tx": b"",
+              "eth_tx": b"", "eth_tx_frames": 0}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -178,6 +189,11 @@ def parse_output(text):
         elif parts[0] in ("PS2_KBD_TX", "PS2_MOUSE_TX"):
             result[parts[0].lower()] = (bytes.fromhex(parts[1])
                                         if len(parts) > 1 else b"")
+        elif parts[0] == "ETH_TX":
+            result["eth_tx"] = (bytes.fromhex(parts[1])
+                                if len(parts) > 1 else b"")
+        elif parts[0] == "ETH_TX_FRAMES":
+            result["eth_tx_frames"] = int(parts[1])
         elif parts[0] in ("SD_READS", "SD_WRITES"):
             result[parts[0].lower()] = int(parts[1])
         elif parts[0] in ("IC_HIT", "IC_MISS", "DC_HIT", "DC_MISS"):
@@ -202,7 +218,7 @@ def check_expected(result, expected):
         want_b = expected["uart"].encode("latin-1")
         if result["uart"] != want_b:
             errors.append(f"uart: got {result['uart']!r}, want {want_b!r}")
-    for key in ("ps2_kbd_tx_hex", "ps2_mouse_tx_hex"):
+    for key in ("ps2_kbd_tx_hex", "ps2_mouse_tx_hex", "eth_tx_hex"):
         if key in expected:
             got = result[key[:-4]].hex()
             if got != expected[key]:
@@ -226,7 +242,8 @@ def check_expected(result, expected):
                       f"want <= {expected['mispredicts_max']}")
     for key in ("halted", "cause", "pc", "cycles", "icache_hits",
                 "icache_misses", "dcache_hits", "dcache_misses",
-                "gpio_out", "gpio_oe", "sd_reads", "sd_writes"):
+                "gpio_out", "gpio_oe", "sd_reads", "sd_writes",
+                "eth_tx_frames"):
         if key in expected:
             want_v = expected[key]
             want_v = int(want_v, 0) if isinstance(want_v, str) else want_v
@@ -3087,6 +3104,132 @@ def directed_programs():
                   "uart": "f64 boot\nno valid image (4)\n",
                   "regs": {10: 4}}))
 
+    # ---- Stage 6g Ethernet MAC (DECISIONS #27) ----
+    peer = bytes([0x02, 0x66, 0x34, 0, 0, 2])
+    rx_frame = ETH_DEFAULT_MAC + peer + b"\x08\x00" + bytes(range(46))
+    tx_frame = peer + ETH_DEFAULT_MAC + b"\x88\xb5" + b"hello f64"
+    # 88. RX delivered + TX captured exact, PLIC claim=7 both ways,
+    #     WFI waits (model pre-delivered/instant, RTL streams).
+    p = Prog()
+    lui_base(p, 20, ETH_BASE)
+    lui_base(p, 21, PLIC_BASE)
+    emit_li(p, 22, ETH_RX_BUF)
+    emit_li(p, 23, ETH_TX_BUF)
+    p.emit(enc_i("LD", 1, 20, ETH_LINK - ETH_BASE))
+    p.emit(enc_i("LD", 2, 20, ETH_CAPS - ETH_BASE))
+    p.emit(enc_i("LD", 3, 20, ETH_MAC_LO - ETH_BASE))
+    p.li20(5, 5).emit(enc_s("SD", 5, 21, PLIC_PRIORITY[7] - PLIC_BASE))
+    p.li20(5, 1 << 7).emit(enc_s("SD", 5, 21, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(5, 7).emit(enc_s("SD", 5, 20, ETH_IRQ_ENABLE - ETH_BASE))
+    p.li20(5, 1 << 9).emit(csrrw(0, "sie", 5))          # SE, SIE=0
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 4, 21, PLIC_CLAIM[0] - PLIC_BASE))   # 7
+    p.emit(enc_i("LD", 16, 20, ETH_RX_LEN - ETH_BASE))      # 60
+    p.emit(enc_i("LD", 6, 22, 0))
+    p.emit(enc_i("LD", 7, 22, 48))
+    p.emit(enc_i("LD", 8, 20, ETH_STATUS - ETH_BASE))       # link|rx
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, ETH_RX_ACK - ETH_BASE))
+    p.emit(enc_s("SD", 4, 21, PLIC_CLAIM[0] - PLIC_BASE))   # complete
+    p.emit(enc_i("LD", 9, 21, PLIC_PENDING - PLIC_BASE))    # 0
+    for off in range(0, len(tx_frame), 8):
+        emit_li(p, 5, int.from_bytes(
+            tx_frame[off:off + 8].ljust(8, b"\0"), "little"))
+        p.emit(enc_s("SD", 5, 23, off))
+    p.li20(5, len(tx_frame)).emit(
+        enc_s("SD", 5, 20, ETH_TX_LEN - ETH_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, ETH_TX_GO - ETH_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 10, 21, PLIC_CLAIM[0] - PLIC_BASE))  # 7
+    p.emit(enc_i("LD", 11, 20, ETH_STATUS - ETH_BASE))      # link|done
+    p.li20(5, 8).emit(enc_s("SD", 5, 20, ETH_STATUS - ETH_BASE))
+    p.emit(enc_s("SD", 10, 21, PLIC_CLAIM[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 12, 20, ETH_TX_FRAMES - ETH_BASE))
+    p.emit(enc_i("LD", 13, 20, ETH_RX_FRAMES - ETH_BASE))
+    p.emit(enc_i("LD", 14, 20, ETH_STATUS - ETH_BASE))      # link
+    p.emit(enc_i("LD", 15, 23, 0))                          # TX buf back
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_eth_frame", words=p.build(), input=b"",
+        eth_rx_frames=[eth_wire(rx_frame)], trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "eth_tx_hex": eth_wire(tx_frame).hex(),
+                  "eth_tx_frames": 1,
+                  "regs": {1: ETH_LINK_VALUE, 2: ETH_CAPS_VALUE,
+                           3: 0x00346602, 4: 7, 16: 60,
+                           6: int.from_bytes(rx_frame[:8], "little"),
+                           7: int.from_bytes(rx_frame[48:56], "little"),
+                           8: 0b101, 9: 0, 10: 7, 11: 0b1001,
+                           12: 1, 13: 1, 14: 1,
+                           15: int.from_bytes(tx_frame[:8], "little")}}))
+    # 89. Bad FCS + runt + oversize + filtered, then valid
+    #     broadcast; RX-only IRQ so WFI waits for the valid frame
+    #     and counters are final.  Bad TX lengths error-complete.
+    bad = bytearray(eth_wire(rx_frame)); bad[-1] ^= 0xFF
+    other = bytes([2, 0, 0, 0, 0, 9]) + peer + b"\x08\x00" + bytes(46)
+    bcast = b"\xff" * 6 + peer + b"\x08\x06" + bytes(46)
+    p = Prog()
+    lui_base(p, 20, ETH_BASE)
+    lui_base(p, 21, PLIC_BASE)
+    p.li20(5, 5).emit(enc_s("SD", 5, 21, PLIC_PRIORITY[7] - PLIC_BASE))
+    p.li20(5, 1 << 7).emit(enc_s("SD", 5, 21, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, ETH_IRQ_ENABLE - ETH_BASE))
+    p.li20(5, 1 << 9).emit(csrrw(0, "sie", 5))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 1, 21, PLIC_CLAIM[0] - PLIC_BASE))   # 7
+    p.emit(enc_i("LD", 2, 20, ETH_RX_LEN - ETH_BASE))       # 60
+    p.emit(enc_i("LD", 3, 20, ETH_RX_ERRORS - ETH_BASE))    # 3
+    p.emit(enc_i("LD", 4, 20, ETH_RX_FILTERED - ETH_BASE))  # 1
+    p.emit(enc_i("LD", 5, 20, ETH_RX_FRAMES - ETH_BASE))    # 1
+    p.emit(enc_i("LD", 6, 20, ETH_STATUS - ETH_BASE))       # link|rx|err
+    p.li20(5, 16).emit(enc_s("SD", 5, 20, ETH_STATUS - ETH_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, ETH_RX_ACK - ETH_BASE))
+    p.emit(enc_s("SD", 1, 21, PLIC_CLAIM[0] - PLIC_BASE))
+    p.li20(5, 13).emit(enc_s("SD", 5, 20, ETH_TX_LEN - ETH_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, ETH_TX_GO - ETH_BASE))
+    p.emit(enc_i("LD", 7, 20, ETH_STATUS - ETH_BASE))       # link|done|err
+    p.emit(enc_i("LD", 8, 20, ETH_TX_ERRORS - ETH_BASE))    # 1
+    p.li20(5, 24).emit(enc_s("SD", 5, 20, ETH_STATUS - ETH_BASE))
+    p.li20(5, 1515).emit(enc_s("SD", 5, 20, ETH_TX_LEN - ETH_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, ETH_TX_GO - ETH_BASE))
+    p.emit(enc_i("LD", 9, 20, ETH_TX_ERRORS - ETH_BASE))    # 2
+    p.emit(enc_i("LD", 10, 20, ETH_TX_FRAMES - ETH_BASE))   # 0
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_eth_errors", words=p.build(), input=b"",
+        eth_rx_frames=[bytes(bad), eth_wire(rx_frame)[:40],
+                       eth_wire(rx_frame + bytes(1455)),
+                       eth_wire(other), eth_wire(bcast)],
+        trace_golden=True, max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "eth_tx_hex": "",
+                  "eth_tx_frames": 0,
+                  "regs": {1: 7, 2: 60, 3: 3, 4: 1, 5: 1,
+                           6: 0b10101, 7: 0b11001, 8: 1, 9: 2,
+                           10: 0}}))
+    # 90. Ethernet MMIO faults precise: RO store, WO load, RX
+    #     window store, undefined offset, past RX window.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 18, ETH_BASE)
+    emit_li(p, 19, ETH_RX_BUF)
+    p.emit(enc_s("SD", 5, 18, ETH_RX_LEN - ETH_BASE))       # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_i("LD", 3, 18, ETH_TX_GO - ETH_BASE))        # WO: 5
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.emit(enc_s("SD", 5, 19, 0))                           # RX buf: 7
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    p.emit(enc_i("LD", 3, 18, 0x88))                        # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 8))
+    p.emit(enc_i("LD", 3, 19, 2048))                        # past: 5
+    p.emit(enc_i("ADDI", 22, 22, 16))
+    p.emit(enc_i("LD", 4, 18, ETH_CTRL - ETH_BASE))         # enable=1
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_eth_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "eth_tx_frames": 0,
+                  "regs": {4: 1, 20: 6, 21: 3, 22: 31}}))
+
     return progs
 
 
@@ -3504,12 +3647,15 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
     p = Prog()
     # Bases: r26 SD, r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM,
     # r27 scratch.
-    for rd, base in ((23, DISP_BASE), (24, DDR_BASE), (25, PS2_BASE),
+    for rd, base in ((22, ETH_BASE), (23, DISP_BASE),
+                     (24, DDR_BASE), (25, PS2_BASE),
                      (26, SD_BASE),
                      (28, GPIO_BASE), (29, PLIC_BASE),
                      (30, TIMER_BASE), (31, BOOTROM_BASE)):
         p.emit(enc_u("LUI", rd, base >> 12))
     p.li20(27, 0x10000)
+    emit_li(p, 18, ETH_TX_BUF)
+    emit_li(p, 19, ETH_RX_BUF)
     for r in range(1, 16):
         p.li20(r, rng.randint(-1000, 1000))
     for _ in range(80):      # PS/2 injection (1 byte/cycle) settles
@@ -3529,13 +3675,13 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
         elif kind < 0.32:                     # PLIC config
             sub = rng.random()
             if sub < 0.4:
-                src = rng.randint(1, 6)
+                src = rng.randint(1, 7)
                 p.li20(16, rng.randint(0, 7))
                 p.emit(enc_s("SD", 16, 29,
                              PLIC_PRIORITY[src] - PLIC_BASE))
             elif sub < 0.7:
                 ctx = rng.randint(0, 1)
-                p.li20(16, rng.randint(0, 0b1111110))
+                p.li20(16, rng.randint(0, 0b11111110))
                 p.emit(enc_s("SD", 16, 29, PLIC_ENABLE[ctx] - PLIC_BASE))
             else:
                 ctx = rng.randint(0, 1)
@@ -3609,7 +3755,45 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
                  DISP_STRIDE, DISP_FORMAT, DISP_PERIOD,
                  DISP_FRAME_COUNT, DISP_FRAME_HASH, DISP_CAPS])
                 - DISP_BASE))
-        elif kind < 0.72:                     # ALU / RAM scratch
+        elif kind < 0.72:                     # Ethernet regs (#27)
+            # No TX_GO / peer traffic: TX streaming timing is not
+            # trace-exact (SD BUSY contract); config/status/counters
+            # and both packet windows are exact with no frame in
+            # flight.  CTRL toggles are safe (nothing to drop).
+            sub = rng.random()
+            if sub < 0.25:
+                reg, vals = rng.choice([
+                    (ETH_CTRL, [0, 1, 2, 3]),
+                    (ETH_IRQ_ENABLE, [0, 1, 2, 4, 7]),
+                    (ETH_TX_LEN, [0, 13, 14, 60, 1514, 1515]),
+                    (ETH_MAC_LO, [0x00346602, 0x44332211, 0]),
+                    (ETH_MAC_HI, [0x0100, 0x6655, 0])])
+                emit_li(p, 16, rng.choice(vals))
+                p.emit(enc_s(rng.choice(["SB", "SH", "SW", "SD"]),
+                             16, 22, reg - ETH_BASE))
+            elif sub < 0.4:
+                p.li20(16, rng.choice([0, 8, 16, 24]))
+                p.emit(enc_s("SD", 16, 22, ETH_STATUS - ETH_BASE))
+            elif sub < 0.5:
+                p.li20(16, rng.randint(0, 1))
+                p.emit(enc_s("SD", 16, 22, ETH_RX_ACK - ETH_BASE))
+            elif sub < 0.75:                  # TX window write/read
+                off = rng.randrange(0, 2048 // 8) * 8
+                emit_li(p, 16, rng.getrandbits(64))
+                p.emit(enc_s("SD", 16, 18, off))
+                p.emit(enc_i("LD", rd, 18,
+                             rng.randrange(0, 2048 // 8) * 8))
+            elif sub < 0.85:                  # RX window read (zeros)
+                p.emit(enc_i("LD", rd, 19,
+                             rng.randrange(0, 2048 // 8) * 8))
+            if sub >= 0.75 or rng.random() < 0.7:
+                p.emit(enc_i("LD", rd, 22, rng.choice(
+                    [ETH_CTRL, ETH_STATUS, ETH_IRQ_ENABLE, ETH_MAC_LO,
+                     ETH_MAC_HI, ETH_TX_LEN, ETH_RX_LEN, ETH_LINK,
+                     ETH_CAPS, ETH_TX_FRAMES, ETH_RX_FRAMES,
+                     ETH_TX_ERRORS, ETH_RX_ERRORS, ETH_RX_FILTERED,
+                     ETH_RX_OVERFLOW]) - ETH_BASE))
+        elif kind < 0.75:                     # ALU / RAM scratch
             if rng.random() < 0.5:
                 name = rng.choice(list(FUNCT_ALU))
                 p.emit(enc_alu_r(name, rd, rng.randint(1, 15),
@@ -3713,7 +3897,8 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
 def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=1024,
                  ps2_kbd=b"", ps2_mouse=b"", mem_size=262144,
-                 boot=False, sd_card=None, step_limit=1000000):
+                 boot=False, sd_card=None, step_limit=1000000,
+                 eth_rx_frames=(), eth_link_up=True):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
     in the same convention the RTL trace file uses.  With dispatch,
@@ -3723,7 +3908,8 @@ def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
               uart_in=uart_in, gpio_in=gpio_in,
               sd_present=sd_present, sd_blocks=sd_blocks,
               sd_card=sd_card,
-              ps2_kbd_in=ps2_kbd, ps2_mouse_in=ps2_mouse)
+              ps2_kbd_in=ps2_kbd, ps2_mouse_in=ps2_mouse,
+              eth_rx_frames=eth_rx_frames, eth_link_up=eth_link_up)
     cpu.load_program(words)
     if boot:
         cpu.pc = BOOTROM_BASE       # reset vector (#26)
@@ -3781,10 +3967,11 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                           generics=generics,
                           ps2_kbd=prog.get("ps2_kbd", b""),
                           ps2_mouse=prog.get("ps2_mouse", b""),
-                          sd_card=prog.get("sd_card", b""))
+                          sd_card=prog.get("sd_card", b""),
+                          eth_rx_frames=prog.get("eth_rx_frames", ()))
         errors = check_expected(result, prog["expected"])
         if prog.get("trace_golden") or prog.get("trace_dispatch"):
-            _, gold = golden_trace(
+            cpu, gold = golden_trace(
                 prog["words"], dispatch=bool(prog.get("trace_dispatch")),
                 uart_in=prog["input"],
                 gpio_in=(prog.get("generics") or {}).get("GPIO_IN", 0),
@@ -3798,8 +3985,15 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 boot=bool(prog.get("boot")),
                 sd_card=prog.get("sd_card"),
                 step_limit=(len(result["trace"])
-                            if prog.get("trace_prefix") else 1000000))
+                            if prog.get("trace_prefix") else 1000000),
+                eth_rx_frames=prog.get("eth_rx_frames", ()),
+                eth_link_up=bool((prog.get("generics") or {})
+                                 .get("ETH_LINK_UP", 1)))
             errors += trace_errors(result["trace"], gold)
+            if result["eth_tx"] != b"".join(cpu.eth_out):
+                errors.append(
+                    f"eth tx rtl {result['eth_tx'].hex()} golden "
+                    f"{b''.join(cpu.eth_out).hex()}")
         if errors:
             failures += 1
             print(f"FAIL directed {prog['name']}: " + "; ".join(errors))
@@ -3892,6 +4086,8 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 f"mouse={result['ps2_mouse_tx'].hex()}, golden "
                 f"kbd={bytes(cpu.ps2_out[0]).hex()} "
                 f"mouse={bytes(cpu.ps2_out[1]).hex()}")
+        if result["eth_tx"] != b"".join(cpu.eth_out):
+            errors.append("eth tx in soc-random (no traffic expected)")
         if result["gpio_out"] != cpu.gpio_out \
                 or result["gpio_oe"] != cpu.gpio_oe:
             errors.append(f"gpio rtl out={result['gpio_out']:#x} "

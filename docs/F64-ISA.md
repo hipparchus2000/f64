@@ -762,6 +762,7 @@ Implementation-stage corners are recorded the same way:
 #15 SIMD, #16 paging/TLB, #17 Stage 6a SoC MMIO map, #18
 inference-before-blitter spine order (Jeff), #19 Stage 6b
 SD-over-SPI, #20 Stage 6c PS/2, #21 atomics, #24 DDR/RAM
-sizing, #25 HDMI display, #26 boot ROM — all in
+sizing, #25 HDMI display, #26 boot ROM, #27 Ethernet
+MAC — all in
 `docs/DECISIONS.md`, flagged for Jeff except #18, which is
 Jeff's own call.

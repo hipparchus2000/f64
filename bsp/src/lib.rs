@@ -3,7 +3,8 @@
 //! Hardware contract: DECISIONS #17 (UART/timer/GPIO/PLIC), #19
 //! (SD-over-SPI), #20 (PS/2), #21 (atomics), #24 (256 MiB DDR RAM
 //! + discovery stub), #25 (HDMI framebuffer display), #26 (boot
-//! ROM: reset vector, SD kernel image). Every
+//! ROM: reset vector, SD kernel image), #27 (Ethernet MAC, PIO
+//! packet windows). Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
 //!
@@ -48,6 +49,7 @@ pub mod memmap {
     pub const PS2_BASE: usize = 0x1000_6000;
     pub const DDR_BASE: usize = 0x1000_7000;
     pub const DISP_BASE: usize = 0x1000_8000;
+    pub const ETH_BASE: usize = 0x1000_9000; // span 0x1800 (#27)
     pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24, image #26
     pub const BOOTROM_SIZE: usize = 0x1_0000;
 }
@@ -246,6 +248,7 @@ pub mod plic {
     pub const SRC_PS2_KBD: u32 = 4;
     pub const SRC_PS2_MOUSE: u32 = 5;
     pub const SRC_DISPLAY: u32 = 6;
+    pub const SRC_ETH: u32 = 7;
 
     const CTX0: usize = PLIC_BASE + 0x1000;
 
@@ -598,9 +601,160 @@ pub mod display {
     }
 }
 
+
+// -------------------------------------------------------------- Ethernet
+pub mod eth {
+    //! Ethernet MAC (DECISIONS #27): PIO packet windows, one frame
+    //! each way, no DMA (so no cache clean/invalidate around packet
+    //! buffers -- the copy through the windows is the contract a
+    //! LenaOS driver uses; a descriptor ring is a possible v2).
+    //! Buffers hold the frame without FCS: 14..1514 bytes, TX pads
+    //! to 60 and hardware appends FCS, RX verifies and strips it.
+    //! CTRL resets enabled with link up in simulation.
+    use super::memmap::ETH_BASE;
+    use super::{mmio_read32, mmio_read64, mmio_write32};
+
+    const CTRL: usize = ETH_BASE;
+    const STATUS: usize = ETH_BASE + 0x08;
+    const IRQ_ENABLE: usize = ETH_BASE + 0x10;
+    const MAC_LO: usize = ETH_BASE + 0x18;
+    const MAC_HI: usize = ETH_BASE + 0x20;
+    const TX_LEN: usize = ETH_BASE + 0x28;
+    const TX_GO: usize = ETH_BASE + 0x30;   // write-only
+    const RX_LEN: usize = ETH_BASE + 0x38;
+    const RX_ACK: usize = ETH_BASE + 0x40;  // write-only
+    const LINK: usize = ETH_BASE + 0x48;
+    const CAPS: usize = ETH_BASE + 0x50;
+    const COUNTERS: usize = ETH_BASE + 0x58; // tx/rx frames, tx/rx
+    // errors, rx filtered, rx overflow, 8-byte slots
+    pub const TX_BUF: usize = ETH_BASE + 0x800;
+    pub const RX_BUF: usize = ETH_BASE + 0x1000; // read-only window
+    pub const BUF_SIZE: usize = 2048;
+    pub const MIN_FRAME: usize = 14;   // dst+src+ethertype
+    pub const MAX_FRAME: usize = 1514; // without FCS
+
+    pub const CTRL_ENABLE: u32 = 1;
+    pub const CTRL_PROMISC: u32 = 2;
+    pub const ST_LINK: u32 = 1;
+    pub const ST_TX_BUSY: u32 = 2;
+    pub const ST_RX_READY: u32 = 4;
+    pub const ST_TX_DONE: u32 = 8;     // sticky, W1C
+    pub const ST_ERROR: u32 = 16;      // sticky, W1C
+    pub const IRQ_RX: u32 = 1;
+    pub const IRQ_TX: u32 = 2;
+    pub const IRQ_ERROR: u32 = 4;
+
+    pub fn caps() -> u64 { unsafe { mmio_read64(CAPS) } }
+    pub fn status() -> u32 { unsafe { mmio_read32(STATUS) } }
+    pub fn ctrl() -> u32 { unsafe { mmio_read32(CTRL) } }
+    pub fn set_ctrl(v: u32) { unsafe { mmio_write32(CTRL, v) } }
+    pub fn enable(promiscuous: bool) {
+        set_ctrl(CTRL_ENABLE | if promiscuous { CTRL_PROMISC } else { 0 });
+    }
+    pub fn disable() { set_ctrl(0) } // also drops any waiting RX frame
+    pub fn set_irq_enable(v: u32) {
+        unsafe { mmio_write32(IRQ_ENABLE, v) }
+    }
+    pub fn irq_enable() -> u32 { unsafe { mmio_read32(IRQ_ENABLE) } }
+    pub fn clear_tx_done() { unsafe { mmio_write32(STATUS, ST_TX_DONE) } }
+    pub fn clear_error() { unsafe { mmio_write32(STATUS, ST_ERROR) } }
+
+    /// (up, full_duplex, speed_mbps); simulation link is 100FD.
+    pub fn link() -> (bool, bool, u32) {
+        let v = unsafe { mmio_read32(LINK) };
+        (v & 1 != 0, v & 2 != 0, v >> 16)
+    }
+    pub fn mac() -> [u8; 6] {
+        let lo = unsafe { mmio_read32(MAC_LO) }.to_le_bytes();
+        let hi = unsafe { mmio_read32(MAC_HI) }.to_le_bytes();
+        [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]]
+    }
+    pub fn set_mac(m: [u8; 6]) {
+        unsafe {
+            mmio_write32(MAC_LO,
+                u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
+            mmio_write32(MAC_HI, u32::from_le_bytes([m[4], m[5], 0, 0]));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Counters {
+        pub tx_frames: u32, pub rx_frames: u32,
+        pub tx_errors: u32, pub rx_errors: u32,
+        pub rx_filtered: u32, pub rx_overflow: u32,
+    }
+    pub fn counters() -> Counters {
+        let r = |i: usize| unsafe { mmio_read32(COUNTERS + 8 * i) };
+        Counters { tx_frames: r(0), rx_frames: r(1), tx_errors: r(2),
+                   rx_errors: r(3), rx_filtered: r(4), rx_overflow: r(5) }
+    }
+
+    pub fn tx_busy() -> bool { status() & ST_TX_BUSY != 0 }
+    pub fn rx_ready() -> bool { status() & ST_RX_READY != 0 }
+    pub fn rx_len() -> usize { unsafe { mmio_read32(RX_LEN) as usize } }
+
+    /// Copy `frame` (without FCS) into the TX window and start
+    /// transmission. False without touching hardware if the length
+    /// is outside 14..1514 or a transmission is already running;
+    /// completion is STATUS.tx_done (+ error sticky on failure),
+    /// via poll or PLIC source 7 with IRQ_TX.
+    pub fn send_start(frame: &[u8]) -> bool {
+        if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) || tx_busy() {
+            return false;
+        }
+        clear_tx_done();
+        for (i, &b) in frame.iter().enumerate() {
+            unsafe { super::mmio_write8(TX_BUF + i, b) }
+        }
+        unsafe {
+            mmio_write32(TX_LEN, frame.len() as u32);
+            mmio_write32(TX_GO, 1);
+        }
+        true
+    }
+
+    /// Bounded poll for TX completion. Ok on a clean send,
+    /// Err(()) on hardware error (disabled/link/length) or timeout.
+    pub fn send_poll(frame: &[u8], spins: u32) -> Result<(), ()> {
+        if !send_start(frame) { return Err(()); }
+        for _ in 0..spins {
+            let st = status();
+            if st & ST_TX_DONE != 0 {
+                clear_tx_done();
+                if st & ST_ERROR != 0 { clear_error(); return Err(()); }
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(())
+    }
+
+    /// If a frame is waiting, copy it (without FCS) into `buf`,
+    /// release the RX window and return its length. A too-small
+    /// `buf` copies a truncated frame and still releases it --
+    /// size buffers at MAX_FRAME.
+    pub fn recv(buf: &mut [u8]) -> Option<usize> {
+        if !rx_ready() { return None; }
+        let len = rx_len();
+        for i in 0..core::cmp::min(len, buf.len()) {
+            buf[i] = unsafe { super::mmio_read8(RX_BUF + i) };
+        }
+        rx_ack();
+        Some(len)
+    }
+
+    /// Release the RX window without copying (drop the frame).
+    /// Re-enables IRQ_RX, which the trap dispatcher masks off when
+    /// it leaves a frame for the driver (level source).
+    pub fn rx_ack() {
+        unsafe { mmio_write32(RX_ACK, 1) }
+        set_irq_enable(irq_enable() | IRQ_RX);
+    }
+}
+
 // ------------------------------------------------------------ Trap core
 pub mod trap {
-    use super::{csr, display, gpio, plic, ps2, sd, timer, uart};
+    use super::{csr, display, eth, gpio, plic, ps2, sd, timer, uart};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -652,6 +806,7 @@ pub mod trap {
     pub static SD_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
     pub static GPIO_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static VSYNC_IRQS: AtomicUsize = AtomicUsize::new(0);
+    pub static ETH_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static SOFTWARE_IRQS: AtomicUsize = AtomicUsize::new(0);
     /// PLIC claim order of the most recent external dispatch(es),
     /// for bring-up verification; wraps at 16.
@@ -703,6 +858,19 @@ pub mod trap {
                 plic::SRC_DISPLAY => {
                     VSYNC_IRQS.fetch_add(1, Ordering::Relaxed);
                     display::clear_vsync();
+                }
+                plic::SRC_ETH => {
+                    // Count + clear stickies; a waiting RX frame
+                    // stays for the driver (eth::recv), so mask
+                    // IRQ_RX until eth::rx_ack re-enables it --
+                    // otherwise the level re-claims forever.
+                    ETH_IRQS.fetch_add(1, Ordering::Relaxed);
+                    eth::clear_tx_done();
+                    eth::clear_error();
+                    if eth::rx_ready() {
+                        eth::set_irq_enable(
+                            eth::irq_enable() & !eth::IRQ_RX);
+                    }
                 }
                 _ => {}
             }

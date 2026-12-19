@@ -3,10 +3,12 @@
 ![f64 architecture](f64-architecture.svg)
 
 Single-core out-of-order processor at Stage 5 (paging/TLB),
-18 Dec 2026, plus the Stage 6a SoC simulation slice (19 Dec 2026:
-timer/RTC, GPIO, PLIC-like interrupt controller and boot-ROM
-header stub behind the committed-MMIO bus, `rtl/f64_soc.vhd`,
-DECISIONS #17; diagram still shows the Stage 5 core).
+18 Dec 2026, plus the Stage 6a/6b SoC simulation slices
+(19 Dec 2026: timer/RTC, GPIO, PLIC-like interrupt controller,
+boot-ROM header stub and SD-over-SPI controller with a
+512-byte sector buffer window behind the committed-MMIO bus,
+`rtl/f64_soc.vhd`, DECISIONS #17/#19; diagram still shows the
+Stage 5 core).
 Simulation-verified against the Python golden model; no
 synthesis, timing closure or FPGA run yet.
 

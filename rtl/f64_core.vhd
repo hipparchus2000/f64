@@ -56,9 +56,10 @@
 -- through the D-cache, SFENCE.VMA flush-all, U/SUM/MXR rules, A/D
 -- fault-to-OS, PMP on the physical address (DECISIONS #16).
 -- Honest scope: atomics/crypto trap illegal (later stages).
--- SoC map decoded in-core (DECISIONS #10/#17): RAM [0, 256 KiB),
+-- SoC map decoded in-core (DECISIONS #10/#17/#19): RAM [0, 256 KiB),
 -- UART 0x10000000, timer 0x10001000, GPIO 0x10002000, PLIC
--- 0x10003000, boot-ROM header stub 0x0F000000; everything else
+-- 0x10003000, SD-over-SPI 0x10005000 (512-byte buffer window at
+-- +0x200), boot-ROM header stub 0x0F000000; everything else
 -- faults.  The peripherals themselves live in rtl/f64_soc.vhd
 -- (UART queue in the testbench); the core only decodes which
 -- addresses are loadable/storable MMIO so traps are precise and
@@ -115,10 +116,11 @@ architecture rtl of f64_core is
   constant RAM_SIZE   : natural := 262144;             -- 256 KiB
   constant UART_DATA  : u64 := x"0000000010000000";
   constant UART_STAT  : u64 := x"0000000010000008";
-  -- Stage 6a SoC bases (DECISIONS #17; golden model soc_register).
+  -- Stage 6a/6b SoC bases (DECISIONS #17/#19; model soc_register).
   constant TIMER_BASE : u64 := x"0000000010001000";
   constant GPIO_BASE  : u64 := x"0000000010002000";
   constant PLIC_BASE  : u64 := x"0000000010003000";
+  constant SD_BASE    : u64 := x"0000000010005000";
   constant BOOTROM_BASE : u64 := x"000000000F000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
@@ -147,7 +149,10 @@ architecture rtl of f64_core is
       or (reg_slot(addr, PLIC_BASE + 16#1000#, 0, 16#F0#)  -- contexts
           and (addr(5 downto 0) = "000000"                 -- enable
                or addr(5 downto 0) = "001000"              -- threshold
-               or addr(5 downto 0) = "010000"));           -- claim
+               or addr(5 downto 0) = "010000"))            -- claim
+      or reg_slot(addr, SD_BASE, 16#08#, 16#28#)           -- SD regs
+      or (addr >= SD_BASE + 16#200#                        -- SD buffer
+          and addr < SD_BASE + 16#400#);
   end function;
 
   -- Storable MMIO registers (write-only included, read-only excluded:
@@ -166,7 +171,14 @@ architecture rtl of f64_core is
       or (reg_slot(addr, PLIC_BASE + 16#1000#, 0, 16#F0#)
           and (addr(5 downto 0) = "000000"
                or addr(5 downto 0) = "001000"
-               or addr(5 downto 0) = "010000"));           -- complete
+               or addr(5 downto 0) = "010000"))            -- complete
+      or addr = SD_BASE                                    -- SD control
+      or addr = SD_BASE + 16#08#                           -- SD status W1C
+      or addr = SD_BASE + 16#10#                           -- SD lba
+      or addr = SD_BASE + 16#18#                           -- SD irq_enable
+      or addr = SD_BASE + 16#28#                           -- SD clk_div
+      or (addr >= SD_BASE + 16#200#                        -- SD buffer
+          and addr < SD_BASE + 16#400#);
   end function;
 
   constant ROB_N : natural := 96;

@@ -18,8 +18,10 @@ Self-test (directed programs + randomised golden-model comparison):
 Directed .hex/.input.hex/.expected.json files are (re)generated under
 rtl/tests/ by the self-test, using the golden model's encoders.
 Randomised paging programs (Stage 5) likewise, with trap dispatch.
-Randomised SoC programs (Stage 6a) likewise: GPIO/PLIC/timer/boot-ROM
-MMIO, deterministic subset only (no mtime reads).
+Randomised SoC programs (Stage 6a/6b) likewise: GPIO/PLIC/timer/
+boot-ROM/SD MMIO, deterministic subset only (no mtime reads; SD
+commands are followed by a timer/WFI settle so BUSY duration, which
+is timing-dependent, is never observed).
 Randomised programs are generated on the fly from fixed seeds and diffed
 against golden/f64_model.py: all 32 registers plus the full per-commit
 trace (PC, rd, value; rd = 32+vd for v writes with the 128-bit
@@ -48,8 +50,10 @@ from f64_model import (  # noqa: E402
     GPIO_IN, GPIO_IRQ_MASK, GPIO_IRQ_STATUS, GPIO_OE, GPIO_OUT,
     GPIO_OUT_CLEAR, GPIO_OUT_SET, MASK64, MSIP, MTIME, MTIME_FREQ,
     MTIME_FREQ_HZ, MTIMECMP, NOP, PLIC_BASE, PLIC_CLAIM, PLIC_ENABLE,
-    PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, SYS_FUNCT, TIMER_BASE,
-    UNARY_ALU, Trap,
+    PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, SD_BASE, SD_BUFFER,
+    SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
+    SD_STATUS, SYS_FUNCT, TIMER_BASE, UNARY_ALU, Trap,
+    sd_pattern_byte,
     enc_alu_r, enc_b, enc_fp_mv, enc_fp_r, enc_fp_r3, enc_i, enc_j,
     enc_r, enc_s, enc_u, enc_v, enc_vbcast, enc_vi, enc_vld,
     enc_vst, enc_k,
@@ -134,7 +138,8 @@ def parse_output(text):
     result = {"regs": [0] * 32, "uart": b"", "pc": 0, "cause": 0,
               "halted": 0, "cycles": 0, "icache_hits": 0,
               "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0,
-              "gpio_out": 0, "gpio_oe": 0}
+              "gpio_out": 0, "gpio_oe": 0, "sd_reads": 0,
+              "sd_writes": 0}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -151,6 +156,8 @@ def parse_output(text):
             result["cycles"] = int(parts[1])
         elif parts[0] in ("GPIO_OUT", "GPIO_OE"):
             result[parts[0].lower()] = int(parts[1], 16)
+        elif parts[0] in ("SD_READS", "SD_WRITES"):
+            result[parts[0].lower()] = int(parts[1])
         elif parts[0] in ("IC_HIT", "IC_MISS", "DC_HIT", "DC_MISS"):
             key = {"IC_HIT": "icache_hits", "IC_MISS": "icache_misses",
                    "DC_HIT": "dcache_hits",
@@ -192,7 +199,7 @@ def check_expected(result, expected):
                       f"want <= {expected['mispredicts_max']}")
     for key in ("halted", "cause", "pc", "cycles", "icache_hits",
                 "icache_misses", "dcache_hits", "dcache_misses",
-                "gpio_out", "gpio_oe"):
+                "gpio_out", "gpio_oe", "sd_reads", "sd_writes"):
         if key in expected:
             want_v = expected[key]
             want_v = int(want_v, 0) if isinstance(want_v, str) else want_v
@@ -318,6 +325,28 @@ def emit_pt_setup(p, l0_entries, root_extra=None, l1_entries=None):
 def emit_enable_paging(p, asid=0, reg=28):
     emit_li(p, reg, (1 << 63) | (asid << 44) | (PT_ROOT >> 12))
     p.emit(csrrw(0, "ptbr", reg)).emit(SFENCE_VMA)
+    return p
+
+
+def emit_sd_settle(p, tbase=30, scratch=16):
+    """Wait out an SD transfer deterministically (DECISIONS #19):
+    zero mtime, arm mtimecmp[0] 12000 cycles out, WFI with sie=ST
+    and sstatus.SIE=0 (RTL idles until the timer pends; the golden
+    model treats WFI as a NOP and has already completed the command
+    functionally), then disarm.  Commit traces stay identical and
+    BUSY is never observed.  tbase must hold TIMER_BASE; clobbers
+    scratch, sie and mtime/mtimecmp[0].  12000 cycles covers the
+    longest modelled transfer (~530 SPI bytes at clk_div=0,
+    ~9600 cycles)."""
+    p.emit(enc_s("SD", 0, tbase, MTIME - TIMER_BASE))
+    p.li20(scratch, 12000)
+    p.emit(enc_s("SD", scratch, tbase, MTIMECMP[0] - TIMER_BASE))
+    p.li20(scratch, 1 << 5)
+    p.emit(csrrw(0, "sie", scratch))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(csrrw(0, "sie", 0))
+    p.li20(scratch, -1)
+    p.emit(enc_s("SD", scratch, tbase, MTIMECMP[0] - TIMER_BASE))
     return p
 
 
@@ -2197,6 +2226,344 @@ def directed_programs():
         expected={"halted": 1, "cause": 3, "gpio_out": 0x3C,
                   "regs": {12: 0x3C, 20: 1, 21: 3}}))
 
+    # ---- Stage 6b SD-over-SPI (DECISIONS #19) ----
+    def sd_cmd(p, cmd, base=10, scratch=5):
+        p.li20(scratch, cmd)
+        return p.emit(enc_s("SD", scratch, base, SD_CONTROL - SD_BASE))
+
+    def pattern_word(lba, off):
+        return int.from_bytes(
+            bytes(sd_pattern_byte(lba, off + i) for i in range(8)),
+            "little")
+
+    # 61. INIT + CMD17 read of pattern block 3 into the buffer
+    #     window; WFI settle after each command, trace-exact.
+    p = Prog()
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    p.emit(enc_i("LD", 1, 10, SD_STATUS - SD_BASE))      # reset
+    p.emit(enc_i("LD", 2, 10, SD_CAPACITY - SD_BASE))    # 0 pre-init
+    sd_cmd(p, 1)                                         # INIT
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 3, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 4, 10, SD_CAPACITY - SD_BASE))    # 1024
+    p.li20(5, 3).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 2)                                         # READ
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 6, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 7, 10, SD_BUFFER - SD_BASE))
+    p.emit(enc_i("LD", 8, 10, SD_BUFFER - SD_BASE + 8))
+    p.emit(enc_i("LBU", 9, 10, SD_BUFFER - SD_BASE + 511))
+    lui_base(p, 11, PLIC_BASE)
+    p.emit(enc_i("LD", 12, 11, PLIC_PENDING - PLIC_BASE))  # irq off: 0
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_init_read", words=p.build(), input=b"",
+        trace_golden=True, max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 1,
+                  "sd_writes": 0,
+                  "regs": {1: 0x00FF0000, 2: 0, 3: 0x0100001A,
+                           4: 1024, 6: 0x0200001A,
+                           7: pattern_word(3, 0),
+                           8: pattern_word(3, 8),
+                           9: sd_pattern_byte(3, 511), 12: 0}}))
+
+    # 62. CMD24 write buffer to block 5, clear, CMD17 read back;
+    #     neighbouring block 4 keeps its pattern.
+    p = Prog()
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    sd_cmd(p, 1)
+    emit_sd_settle(p)
+    emit_li(p, 5, 0x1122334455667788)
+    p.emit(enc_s("SD", 5, 10, SD_BUFFER - SD_BASE))
+    emit_li(p, 5, 0xA5A5A5A5A5A5A5A5)
+    p.emit(enc_s("SD", 5, 10, SD_BUFFER - SD_BASE + 504))
+    p.li20(5, 5).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 3)                                         # WRITE
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 6, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_s("SD", 0, 10, SD_BUFFER - SD_BASE))
+    p.emit(enc_s("SD", 0, 10, SD_BUFFER - SD_BASE + 504))
+    sd_cmd(p, 2)                                         # READ back
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 7, 10, SD_BUFFER - SD_BASE))
+    p.emit(enc_i("LD", 8, 10, SD_BUFFER - SD_BASE + 504))
+    p.li20(5, 4).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 2)
+    emit_sd_settle(p)
+    p.emit(enc_i("LBU", 9, 10, SD_BUFFER - SD_BASE))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_write_readback", words=p.build(), input=b"",
+        trace_golden=True, max_cycles=300000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 2,
+                  "sd_writes": 1,
+                  "regs": {6: 0x0300001A, 7: 0x1122334455667788,
+                           8: 0xA5A5A5A5A5A5A5A5,
+                           9: sd_pattern_byte(4, 0)}}))
+
+    # 63. Error paths: READ before INIT, bad LBA read/write (R1
+    #     address error, buffer untouched), bad command, NOP,
+    #     STATUS write-1-to-clear.  Trace-exact.
+    p = Prog()
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    emit_li(p, 5, 0xDEADBEEF)
+    p.emit(enc_s("SD", 5, 10, SD_BUFFER - SD_BASE))
+    sd_cmd(p, 2)                                         # not init
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 1, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 2, 10, SD_BUFFER - SD_BASE))
+    sd_cmd(p, 1)                                         # INIT
+    emit_sd_settle(p)
+    p.li20(5, 1024).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 2)                                         # bad LBA
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 3, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 4, 10, SD_BUFFER - SD_BASE))
+    p.li20(5, 9999).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 3)                                         # bad write
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 6, 10, SD_STATUS - SD_BASE))
+    sd_cmd(p, 7)                                         # bad command
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 7, 10, SD_STATUS - SD_BASE))
+    sd_cmd(p, 0)                                         # NOP
+    p.emit(enc_i("LD", 8, 10, SD_STATUS - SD_BASE))
+    p.li20(5, 0b110).emit(enc_s("SD", 5, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 9, 10, SD_STATUS - SD_BASE))      # W1C done+err
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_errors", words=p.build(), input=b"",
+        trace_golden=True, max_cycles=300000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 0,
+                  "sd_writes": 0,
+                  "regs": {1: 0x02FF0206, 2: 0xDEADBEEF,
+                           3: 0x0220031E, 4: 0xDEADBEEF,
+                           6: 0x0320031E, 7: 0x07FF041E,
+                           8: 0x07FF041E, 9: 0x07FF0018}}))
+
+    # 64. Empty slot (SD_PRESENT=0): INIT times out on CMD0,
+    #     READ then reports NOT_INIT.  Trace-exact vs sd_present.
+    p = Prog()
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    sd_cmd(p, 1)
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 1, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 2, 10, SD_CAPACITY - SD_BASE))
+    sd_cmd(p, 2)
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 3, 10, SD_STATUS - SD_BASE))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_no_card", words=p.build(), input=b"",
+        generics={"SD_PRESENT": 0}, trace_golden=True,
+        max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 0,
+                  "sd_writes": 0,
+                  "regs": {1: 0x01FF0106, 2: 0, 3: 0x02FF0206}}))
+
+    # 65. PLIC source 3: SD DONE raises the external interrupt;
+    #     handler claims 3, clears DONE (W1C), completes, returns.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 11, PLIC_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    sd_cmd(p, 1)                                         # INIT
+    emit_sd_settle(p)
+    p.li20(5, 0b010).emit(enc_s("SD", 5, 10, SD_STATUS - SD_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 10, SD_IRQ_ENABLE - SD_BASE))
+    p.li20(5, 4).emit(enc_s("SD", 5, 11, PLIC_PRIORITY[3] - PLIC_BASE))
+    p.li20(5, 1 << 3).emit(enc_s("SD", 5, 11, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(2, 1 << 9).emit(csrrw(0, "sie", 2))           # SE
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))            # SIE
+    p.li20(5, 1).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 2)                                         # READ
+    p.label("loop").emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BEQ", 20, 0, "loop")
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause"))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.emit(enc_i("LD", 24, 11, PLIC_CLAIM[0] - PLIC_BASE))  # claim 3
+    p.emit(enc_i("LD", 25, 10, SD_STATUS - SD_BASE))
+    p.li20(5, 0b010).emit(enc_s("SD", 5, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_s("SD", 24, 11, PLIC_CLAIM[0] - PLIC_BASE))  # complete
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_irq_plic", words=p.build(), input=b"",
+        max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 1,
+                  "sd_writes": 0,
+                  "regs": {20: 1, 21: 3, 24: 3, 25: 0x0200001A}}))
+
+    # 66. Polling + BUSY: at clk_div=2 a READ is observably busy;
+    #     CONTROL/LBA writes while busy are ignored, the original
+    #     transfer completes.  Expected-state only (poll counts
+    #     are timing-dependent).
+    p = Prog()
+    lui_base(p, 10, SD_BASE)
+    sd_cmd(p, 1)                                         # INIT
+    p.label("poll_init")
+    p.emit(enc_i("LD", 1, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("ANDI", 2, 1, 1))
+    p.branch("BNE", 2, 0, "poll_init")
+    p.li20(5, 2).emit(enc_s("SD", 5, 10, SD_CLK_DIV - SD_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 2)                                         # READ lba 1
+    p.emit(enc_i("LD", 1, 10, SD_STATUS - SD_BASE))      # BUSY
+    sd_cmd(p, 3)                                         # ignored
+    p.li20(5, 9).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))  # ignored
+    p.label("poll_read")
+    p.emit(enc_i("LD", 2, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("ANDI", 3, 2, 1))
+    p.branch("BNE", 3, 0, "poll_read")
+    p.emit(enc_i("LD", 3, 10, SD_LBA - SD_BASE))         # still 1
+    p.emit(enc_i("LBU", 4, 10, SD_BUFFER - SD_BASE))
+    p.emit(enc_i("LD", 6, 10, SD_CLK_DIV - SD_BASE))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_poll_busy", words=p.build(), input=b"",
+        max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 1,
+                  "sd_writes": 0,
+                  "regs": {1: 0x02FF0019, 2: 0x0200001A, 3: 1,
+                           4: sd_pattern_byte(1, 0), 6: 2}}))
+
+    # 67. Wrong-path SD MMIO is invisible: trapping load with a
+    #     younger INIT command, buffer store and status load
+    #     behind it; none act, a later INIT works.  Trace-exact.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    emit_li(p, 5, 0xDEADBEEF)
+    p.emit(enc_s("SD", 5, 10, SD_BUFFER - SD_BASE))
+    p.li20(5, 1)
+    p.emit(enc_i("LD", 3, 30, 0x60))                     # traps: 5
+    p.emit(enc_s("SD", 5, 10, SD_CONTROL - SD_BASE))     # younger
+    p.emit(enc_s("SD", 0, 10, SD_BUFFER - SD_BASE))      # younger
+    p.emit(enc_i("LD", 23, 10, SD_STATUS - SD_BASE))     # younger
+    p.emit(enc_i("LD", 24, 10, SD_STATUS - SD_BASE))     # still reset
+    p.emit(enc_i("LD", 25, 10, SD_BUFFER - SD_BASE))     # untouched
+    sd_cmd(p, 1)                                         # legit INIT
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 26, 10, SD_STATUS - SD_BASE))
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 16))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_wrong_path", words=p.build(), input=b"",
+        trace_dispatch=True, max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 0,
+                  "sd_writes": 0,
+                  "regs": {20: 2, 21: 3, 23: 0, 24: 0x00FF0000,
+                           25: 0xDEADBEEF, 26: 0x0100001A}}))
+
+    # 68. SD page through paging: INIT identity, then LBA/READ/
+    #     buffer through the alias VA (PMP on the physical addr).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, SD_BASE)
+    lui_base(p, 30, TIMER_BASE)
+    sd_cmd(p, 1)                                         # INIT
+    emit_sd_settle(p)
+    emit_pt_setup(p, {
+        0: pte_word(SD_BASE, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS)
+    p.li20(5, 2).emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    sd_cmd(p, 2)                                         # READ lba 2
+    emit_sd_settle(p)
+    p.emit(enc_i("LD", 12, 10, SD_STATUS - SD_BASE))
+    p.emit(enc_i("LD", 13, 10, SD_BUFFER - SD_BASE))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_sd_paging_mmio", words=p.build(), input=b"",
+        trace_dispatch=True, max_cycles=200000,
+        expected={"halted": 1, "cause": 3, "sd_reads": 1,
+                  "regs": {12: 0x0200001A, 13: pattern_word(2, 0),
+                           20: 1, 21: 3}}))
+
+    # 69. SD MMIO faults are precise: CONTROL load (WO), CAPACITY
+    #     store (RO), undefined offset, past-buffer store, vector
+    #     buffer access, misaligned buffer load.  Trace-exact.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 160).emit(csrrw(0, "sstatus", 2))           # FS+VS
+    lui_base(p, 10, SD_BASE)
+    p.emit(enc_i("LD", 3, 10, SD_CONTROL - SD_BASE))     # WO: 5
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_s("SD", 5, 10, SD_CAPACITY - SD_BASE))    # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.emit(enc_i("LD", 3, 10, 0x30))                     # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    p.emit(enc_s("SD", 5, 10, SD_BUFFER - SD_BASE + 512))  # past: 7
+    p.emit(enc_i("ADDI", 22, 22, 8))
+    p.emit(enc_vld(1, 10, SD_BUFFER - SD_BASE))          # vector: 5
+    p.emit(enc_i("ADDI", 22, 22, 16))
+    p.emit(enc_i("LW", 3, 10, SD_BUFFER - SD_BASE + 2))  # misalign: 4
+    p.emit(enc_i("ADDI", 22, 22, 32))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_sd_mmio_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "sd_reads": 0,
+                  "sd_writes": 0,
+                  "regs": {3: 0, 20: 7, 21: 3, 22: 63}}))
+
+    # 70. Buffer window widths/sign extension and register merges,
+    #     no command issued.  Trace-exact.
+    p = Prog()
+    lui_base(p, 10, SD_BASE)
+    emit_li(p, 5, 0x1122334455667788)
+    p.emit(enc_s("SD", 5, 10, SD_BUFFER - SD_BASE))
+    p.li20(5, 0x5A)
+    p.emit(enc_s("SB", 5, 10, SD_BUFFER - SD_BASE + 8))
+    emit_li(p, 5, 0xBEEF)
+    p.emit(enc_s("SH", 5, 10, SD_BUFFER - SD_BASE + 10))
+    emit_li(p, 5, 0xDEADBEEF)
+    p.emit(enc_s("SW", 5, 10, SD_BUFFER - SD_BASE + 12))
+    p.emit(enc_i("LD", 1, 10, SD_BUFFER - SD_BASE))
+    p.emit(enc_i("LD", 2, 10, SD_BUFFER - SD_BASE + 8))
+    p.li20(5, 0xA5)
+    p.emit(enc_s("SB", 5, 10, SD_BUFFER - SD_BASE + 511))
+    p.emit(enc_i("LB", 4, 10, SD_BUFFER - SD_BASE + 511))
+    p.emit(enc_i("LH", 15, 10, SD_BUFFER - SD_BASE + 10))
+    p.emit(enc_i("LHU", 6, 10, SD_BUFFER - SD_BASE + 10))
+    emit_li(p, 5, 0x12345678)
+    p.emit(enc_s("SD", 5, 10, SD_LBA - SD_BASE))
+    p.li20(5, 5)
+    p.emit(enc_s("SB", 5, 10, SD_LBA - SD_BASE))
+    p.emit(enc_i("LD", 7, 10, SD_LBA - SD_BASE))
+    p.li20(5, 3).emit(enc_s("SD", 5, 10, SD_IRQ_ENABLE - SD_BASE))
+    p.emit(enc_i("LD", 8, 10, SD_IRQ_ENABLE - SD_BASE))
+    p.li20(5, 7).emit(enc_s("SD", 5, 10, SD_CLK_DIV - SD_BASE))
+    p.emit(enc_i("LD", 9, 10, SD_CLK_DIV - SD_BASE))
+    p.emit(enc_s("SD", 0, 10, SD_CLK_DIV - SD_BASE))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_sd_buffer_widths", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3, "sd_reads": 0,
+                  "sd_writes": 0,
+                  "regs": {1: 0x1122334455667788,
+                           2: 0xDEADBEEFBEEF005A,
+                           4: 0xFFFFFFFFFFFFFFA5,
+                           15: 0xFFFFFFFFFFFFBEEF, 6: 0xBEEF,
+                           7: 0x12345605, 8: 1, 9: 7}}))
+
     return progs
 
 
@@ -2558,16 +2925,21 @@ def random_paging_program(rng, n_instr=120):
 
 
 def random_soc_program(rng, n_instr=120):
-    """Randomised Stage 6a SoC program (DECISIONS #17): GPIO, PLIC
-    priority/enable/threshold/claim/complete, timer compare/msip
-    registers, boot-ROM header, sip -- diffed commit-trace-exact
+    """Randomised Stage 6a/6b SoC program (DECISIONS #17/#19):
+    GPIO, PLIC priority/enable/threshold/claim/complete (sources
+    1-3), timer compare/msip registers, boot-ROM header, SD
+    registers/buffer/commands, sip -- diffed commit-trace-exact
     against the golden model.  Deliberately deterministic: no mtime
     reads (timing-dependent), no UART RX consumption, interrupts
-    never enabled (pending bits are read via sip/PLIC pending), and
-    mtimecmp[0] only ever 0 or ~0 so ST pending is exact."""
+    never taken (pending bits are read via sip/PLIC pending),
+    mtimecmp[0] only ever 0 or ~0 outside SD settles so ST pending
+    is exact, and every SD command is followed by a timer/WFI
+    settle (emit_sd_settle) so BUSY is never observed and the
+    next access always sees the completed DONE/ERROR state."""
     p = Prog()
-    # Bases: r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM, r27 scratch.
-    for rd, base in ((28, GPIO_BASE), (29, PLIC_BASE),
+    # Bases: r26 SD, r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM,
+    # r27 scratch.
+    for rd, base in ((26, SD_BASE), (28, GPIO_BASE), (29, PLIC_BASE),
                      (30, TIMER_BASE), (31, BOOTROM_BASE)):
         p.emit(enc_u("LUI", rd, base >> 12))
     p.li20(27, 0x10000)
@@ -2578,14 +2950,14 @@ def random_soc_program(rng, n_instr=120):
     for _ in range(n_instr):
         kind = rng.random()
         rd = rng.randint(1, 15)
-        if kind < 0.18:                       # GPIO write + readback
+        if kind < 0.15:                       # GPIO write + readback
             reg = rng.choice(gpio_rw + [GPIO_OUT_SET, GPIO_OUT_CLEAR])
             p.li20(16, rng.randint(0, 0xFF))
             op = rng.choice(["SB", "SH", "SW", "SD"])
             p.emit(enc_s(op, 16, 28, reg - GPIO_BASE))
             p.emit(enc_i("LD", rd, 28,
                          rng.choice(gpio_rw + gpio_ro) - GPIO_BASE))
-        elif kind < 0.38:                     # PLIC config
+        elif kind < 0.32:                     # PLIC config
             sub = rng.random()
             if sub < 0.4:
                 src = rng.randint(1, 3)
@@ -2602,7 +2974,7 @@ def random_soc_program(rng, n_instr=120):
                 p.emit(enc_s("SD", 16, 29,
                              PLIC_THRESHOLD[ctx] - PLIC_BASE))
             p.emit(enc_i("LD", rd, 29, PLIC_PENDING - PLIC_BASE))
-        elif kind < 0.52:                     # PLIC claim/complete
+        elif kind < 0.44:                     # PLIC claim/complete
             ctx = rng.randint(0, 1)
             p.emit(enc_i("LD", rd, 29, PLIC_CLAIM[ctx] - PLIC_BASE))
             if rng.random() < 0.7:
@@ -2613,7 +2985,7 @@ def random_soc_program(rng, n_instr=120):
                     p.li20(16, rng.randint(0, 3))
                 p.emit(enc_s("SD", src_reg, 29,
                              PLIC_CLAIM[ctx] - PLIC_BASE))
-        elif kind < 0.66:                     # timer registers
+        elif kind < 0.56:                     # timer registers
             sub = rng.random()
             if sub < 0.35:
                 hart = rng.randint(0, 3)
@@ -2632,10 +3004,10 @@ def random_soc_program(rng, n_instr=120):
                 p.emit(csrrs(rd, "sip"))
             else:
                 p.emit(enc_i("LD", rd, 30, MTIME_FREQ - TIMER_BASE))
-        elif kind < 0.74:                     # boot-ROM header
+        elif kind < 0.62:                     # boot-ROM header
             p.emit(enc_i("LD", rd, 31, rng.choice(
                 [0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38])))
-        elif kind < 0.86:                     # ALU / RAM scratch
+        elif kind < 0.72:                     # ALU / RAM scratch
             if rng.random() < 0.5:
                 name = rng.choice(list(FUNCT_ALU))
                 p.emit(enc_alu_r(name, rd, rng.randint(1, 15),
@@ -2645,28 +3017,77 @@ def random_soc_program(rng, n_instr=120):
                 off = rng.randrange(0, 512 // 8) * 8
                 p.emit(enc_s("SD", rng.randint(1, 15), 27, off))
                 p.emit(enc_i("LD", rd, 27, off))
-        elif kind < 0.93:                     # sip / pending snapshot
+        elif kind < 0.78:                     # sip / pending snapshot
             p.emit(csrrs(rd, "sip"))
+        elif kind < 0.90:                     # SD regs / buffer window
+            sub = rng.random()
+            if sub < 0.35:                    # buffer word write/read
+                off = rng.randrange(0, 512 // 8) * 8
+                emit_li(p, 16, rng.getrandbits(64))
+                p.emit(enc_s("SD", 16, 26, SD_BUFFER - SD_BASE + off))
+                p.emit(enc_i("LD", rd, 26,
+                             SD_BUFFER - SD_BASE
+                             + rng.randrange(0, 512 // 8) * 8))
+            elif sub < 0.55:                  # buffer byte write/read
+                off = rng.randrange(0, 512)
+                p.li20(16, rng.randint(0, 0xFF))
+                p.emit(enc_s("SB", 16, 26, SD_BUFFER - SD_BASE + off))
+                p.emit(enc_i("LBU", rd, 26,
+                             SD_BUFFER - SD_BASE
+                             + rng.randrange(0, 512)))
+            elif sub < 0.70:                  # LBA write/readback
+                p.li20(16, rng.choice([rng.randint(0, 7), 1024,
+                                       2000, 0x12345678]))
+                p.emit(enc_s(rng.choice(["SB", "SH", "SW", "SD"]),
+                             16, 26, SD_LBA - SD_BASE))
+                p.emit(enc_i("LD", rd, 26, SD_LBA - SD_BASE))
+            elif sub < 0.85:                  # irq_enable + status
+                p.li20(16, rng.randint(0, 1))
+                p.emit(enc_s("SD", 16, 26, SD_IRQ_ENABLE - SD_BASE))
+                p.emit(enc_i("LD", rd, 26, SD_STATUS - SD_BASE))
+            else:                             # W1C / capacity / clk_div
+                p.li20(16, rng.choice([0, 2, 4, 6]))
+                p.emit(enc_s("SD", 16, 26, SD_STATUS - SD_BASE))
+                p.emit(enc_i("LD", rd, 26,
+                             rng.choice([SD_STATUS, SD_CAPACITY,
+                                         SD_CLK_DIV]) - SD_BASE))
+        elif kind < 0.96:                     # SD command + settle
+            cmd = rng.choice([1, 2, 2, 3, 3, 0, 7])
+            if cmd in (2, 3):
+                p.li20(16, rng.choice([rng.randint(0, 7),
+                                       rng.randint(0, 7), 1024, 2000]))
+                p.emit(enc_s("SD", 16, 26, SD_LBA - SD_BASE))
+            p.li20(16, cmd)
+            p.emit(enc_s("SD", 16, 26, SD_CONTROL - SD_BASE))
+            emit_sd_settle(p)
+            p.emit(enc_i("LD", rd, 26, SD_STATUS - SD_BASE))
+            if rng.random() < 0.5:
+                p.emit(enc_i("LD", rng.randint(1, 15), 26,
+                             SD_BUFFER - SD_BASE
+                             + rng.randrange(0, 512 // 8) * 8))
         else:                                 # forward branch skip
             p.emit(enc_b(rng.choice(["BEQ", "BNE", "BLT", "BGE"]),
                          rng.randint(1, 15), rng.randint(1, 15),
                          rng.choice([8, 12])))
             p.emit(enc_i("ADDI", rd, rd, 1))
             p.emit(NOP)
+    p.emit(enc_i("LD", 13, 26, SD_STATUS - SD_BASE))
     p.emit(enc_i("LD", 14, 29, PLIC_PENDING - PLIC_BASE))
     p.emit(enc_i("LD", 15, 28, GPIO_OUT - GPIO_BASE))
     p.emit(EBREAK)
     return p.build()
 
 
-def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0):
+def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
+                 sd_present=True, sd_blocks=1024):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
     in the same convention the RTL trace file uses.  With dispatch,
     traps vector to the handler (paging programs); a dispatched
     trap is not a commit, so it adds no trace entry."""
     cpu = F64(mem_size=262144, dispatch_traps=dispatch,
-              uart_in=uart_in, gpio_in=gpio_in)
+              uart_in=uart_in, gpio_in=gpio_in,
+              sd_present=sd_present, sd_blocks=sd_blocks)
     cpu.load_program(words)
     trace = []
     for _ in range(1000000):
@@ -2715,13 +3136,18 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
         (tests_dir / f"{prog['name']}.expected.json").write_text(
             json.dumps(prog["expected"], indent=2) + "\n")
         result = ghdl.run(prog["words"], prog["input"],
+                          max_cycles=prog.get("max_cycles", 100000),
                           generics=prog.get("generics"))
         errors = check_expected(result, prog["expected"])
         if prog.get("trace_golden") or prog.get("trace_dispatch"):
             _, gold = golden_trace(
                 prog["words"], dispatch=bool(prog.get("trace_dispatch")),
                 uart_in=prog["input"],
-                gpio_in=(prog.get("generics") or {}).get("GPIO_IN", 0))
+                gpio_in=(prog.get("generics") or {}).get("GPIO_IN", 0),
+                sd_present=bool((prog.get("generics") or {})
+                                .get("SD_PRESENT", 1)),
+                sd_blocks=(prog.get("generics") or {})
+                .get("SD_BLOCKS", 1024))
             errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
@@ -2779,14 +3205,15 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                   + "; ".join(errors[:8]))
     print(f"paging randomised: {n_paging} programs, commit trace "
           f"compared on {paging_commits} commits")
-    # Randomised SoC programs (Stage 6a), commit-trace-exact with a
-    # UART byte queued (PLIC source 1 level) and GPIO inputs driven.
+    # Randomised SoC programs (Stage 6a/6b), commit-trace-exact
+    # with a UART byte queued (PLIC source 1 level), GPIO inputs
+    # driven and the modelled SD card present.
     soc_commits = 0
     for seed in range(1, n_soc + 1):
         rng = random.Random(0xF64_6000 + seed)
         words = random_soc_program(rng)
         cpu, gold = golden_trace(words, uart_in=b"Q", gpio_in=0xA5)
-        result = ghdl.run(words, b"Q", max_cycles=50000,
+        result = ghdl.run(words, b"Q", max_cycles=600000,
                           generics={"GPIO_IN": 0xA5})
         errors = trace_errors(result["trace"], gold)
         soc_commits += len(gold)

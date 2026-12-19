@@ -19,7 +19,10 @@ the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
                 PLIC-like external interrupt controller (priorities,
                 per-context enables/thresholds, claim/complete; four
                 contexts shaped, hart 0 wired) and a boot-ROM header
-                stub (DECISIONS #17), precise traps for illegal
+                stub (DECISIONS #17) and (Stage 6b, 19 Dec 2026) an
+                SD-over-SPI controller (INIT/CMD17/CMD24 against a
+                modelled card, 512-byte sector buffer window, PLIC
+                source 3; DECISIONS #19), precise traps for illegal
                 instruction /
                 misaligned access / access fault / PMP fault, and
                 (Stage 4a, 18 Dec 2026) scalar IEEE 754 binary32/
@@ -246,10 +249,56 @@ PLIC_CTX = [PLIC_BASE + 0x1000 + 0x40 * c for c in range(4)]
 PLIC_ENABLE = [base + 0x00 for base in PLIC_CTX]     # RW32, bit0 reads 0
 PLIC_THRESHOLD = [base + 0x08 for base in PLIC_CTX]  # RW 3-bit
 PLIC_CLAIM = [base + 0x10 for base in PLIC_CTX]      # load claim/store complete
-# PLIC source IDs (level-sensitive): 1 UART RX-ready, 2 GPIO IRQ.
-# 3..31 are reserved: priority storage exists, they never pend.
+# PLIC source IDs (level-sensitive): 1 UART RX-ready, 2 GPIO IRQ,
+# 3 SD ready (Stage 6b, DECISIONS #19).  4..31 are reserved:
+# priority storage exists, they never pend.
 PLIC_SRC_UART = 1
 PLIC_SRC_GPIO = 2
+PLIC_SRC_SD = 3
+# Stage 6b SD-over-SPI controller (DECISIONS #19, flagged for Jeff):
+# one 4 KiB page after the PLIC's two.  CONTROL is write-only (store
+# a command: 0 nop, 1 INIT, 2 READ/CMD17, 3 WRITE/CMD24, anything
+# else completes with BAD_CMD); STATUS is read + write-1-to-clear
+# DONE/ERROR; the 512-byte sector buffer is a window at +0x200
+# (aligned accesses of size 1/2/4/8 anywhere inside it, the one
+# exception to the exact-register-base rule).  Commands run
+# asynchronously on the SPI pins in RTL; the model completes them
+# functionally at the CONTROL store, so BUSY duration is
+# timing-dependent like mtime and is never compared across the two
+# until software has waited (poll, WFI or IRQ) for DONE.
+SD_BASE = 0x10005000
+SD_CONTROL = SD_BASE + 0x00      # WO32 command (see SD_CMD_*)
+SD_STATUS = SD_BASE + 0x08       # RW32, W1C DONE/ERROR (SD_ST_*)
+SD_LBA = SD_BASE + 0x10          # RW32 block address (512-byte blocks)
+SD_IRQ_ENABLE = SD_BASE + 0x18   # RW bit0: PLIC source 3 = DONE level
+SD_CAPACITY = SD_BASE + 0x20     # RO32 blocks, 0 until INIT succeeds
+SD_CLK_DIV = SD_BASE + 0x28      # RW32 sck period = 2*(div+1) cycles
+SD_BUFFER = SD_BASE + 0x200      # RW 512-byte sector buffer window
+SD_BLOCK_SIZE = 512
+SD_DEFAULT_BLOCKS = 1024         # modelled card size (TB generic too)
+SD_CMD_NOP, SD_CMD_INIT, SD_CMD_READ, SD_CMD_WRITE = 0, 1, 2, 3
+# STATUS bits: BUSY/DONE/ERROR/READY/CCS, error code [15:8],
+# last R1 [23:16] (0xFF = no response / no command sent),
+# last command echo [31:24].
+SD_ST_BUSY, SD_ST_DONE, SD_ST_ERROR = 1 << 0, 1 << 1, 1 << 2
+SD_ST_READY, SD_ST_CCS = 1 << 3, 1 << 4
+SD_ERR_NONE, SD_ERR_TIMEOUT, SD_ERR_NOT_INIT = 0, 1, 2
+SD_ERR_BAD_LBA, SD_ERR_BAD_CMD = 3, 4
+SD_ERR_DATA_TOKEN, SD_ERR_CRC, SD_ERR_WRITE_REJECT = 5, 6, 7
+SD_ERR_BUSY_TIMEOUT, SD_ERR_R1 = 8, 9
+
+
+def sd_pattern_byte(lba, offset):
+    """Initial contents of the modelled SD card (golden model and
+    the VHDL testbench card model generate the same pattern)."""
+    return (0xA5 + lba * 31 + offset * 7) & 0xFF
+
+
+# The pattern block repeats every 256 LBAs; precompute once so that
+# constructing a model (the self-test builds many) stays cheap.
+_SD_PATTERN_BLOCKS = [
+    bytes(sd_pattern_byte(lba, off) for off in range(SD_BLOCK_SIZE))
+    for lba in range(256)]
 # Boot-ROM stub: 64 KiB window reserved at 0x0F000000, header registers
 # only for now (no ROM image, fetch faults, reset still PC 0 in RAM --
 # the real ROM contents/reset vector are a board decision, #17).
@@ -270,8 +319,9 @@ BOOTROM_HEADER = {
 
 def soc_register(pa):
     """Decode a physical MMIO address -> (name, readable, writable)
-    or None.  Single statement of the Stage 6a map for the model; the
-    RTL core decode and rtl/f64_soc.vhd mirror it (DECISIONS #17)."""
+    or None.  Single statement of the Stage 6a/6b map for the model;
+    the RTL core decode and rtl/f64_soc.vhd mirror it
+    (DECISIONS #17/#19)."""
     if pa == UART_DATA:
         return ("uart_data", True, True)
     if pa == UART_STATUS:
@@ -297,6 +347,14 @@ def soc_register(pa):
     if pa in PLIC_PRIORITY[1:] or pa in PLIC_ENABLE \
             or pa in PLIC_THRESHOLD or pa in PLIC_CLAIM:
         return ("plic_rw", True, True)
+    if pa == SD_CONTROL:
+        return ("sd_control", False, True)
+    if pa in (SD_STATUS, SD_LBA, SD_IRQ_ENABLE, SD_CLK_DIV):
+        return ("sd_rw", True, True)
+    if pa == SD_CAPACITY:
+        return ("sd_ro", True, False)
+    if SD_BUFFER <= pa < SD_BUFFER + SD_BLOCK_SIZE:
+        return ("sd_buffer", True, True)
     return None
 
 # sstatus bits.  NOTE Stage 1 SPP encoding: SPP=1 means the previous mode
@@ -891,11 +949,13 @@ class F64:
     """Golden model.  Flat RAM at 0 plus UART MMIO; S/U modes, PMP,
     scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), Sv39-style
     paging/TLB (Stage 5), Stage 6a SoC (timer/GPIO/PLIC/boot-ROM
-    header, DECISIONS #17), opt-in trap/interrupt dispatch.  No
-    atomics/crypto yet."""
+    header, DECISIONS #17), Stage 6b SD-over-SPI (DECISIONS #19),
+    opt-in trap/interrupt dispatch.  No atomics/crypto yet."""
 
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
-                 dispatch_traps=False, uart_in=b"", gpio_in=0):
+                 dispatch_traps=False, uart_in=b"", gpio_in=0,
+                 sd_present=True, sd_blocks=SD_DEFAULT_BLOCKS,
+                 sd_card=None):
         self.mem = bytearray(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
@@ -954,6 +1014,33 @@ class F64:
         # claimed source does not pend again until complete, even
         # though its level stays asserted (PLIC claim/complete).
         self.plic_claimed_by = [None] * 32
+        # Stage 6b SD controller + modelled card (DECISIONS #19).
+        # The card is sd_blocks x 512 bytes, pattern-filled unless
+        # sd_card bytes are supplied (padded/truncated to size);
+        # sd_present=False models an empty slot (INIT times out).
+        # Commands complete functionally at the CONTROL store; the
+        # RTL SPI transfer is asynchronous, so BUSY is never set
+        # here -- completion state (DONE/ERROR/code/R1) is exact.
+        self.sd_present = sd_present
+        self.sd_blocks = sd_blocks
+        if sd_card is None:
+            self.sd_card = bytearray(b"".join(
+                _SD_PATTERN_BLOCKS[lba & 0xFF]
+                for lba in range(sd_blocks)))
+        else:
+            self.sd_card = bytearray(sd_card[:sd_blocks * SD_BLOCK_SIZE])
+            self.sd_card += bytes(
+                sd_blocks * SD_BLOCK_SIZE - len(self.sd_card))
+        self.sd_buf = bytearray(SD_BLOCK_SIZE)
+        self.sd_lba = 0
+        self.sd_irq_enable = 0
+        self.sd_clk_div = 0
+        self.sd_ready = False       # INIT succeeded (READY/CCS bits)
+        self.sd_done = False
+        self.sd_error = False
+        self.sd_err = SD_ERR_NONE
+        self.sd_r1 = 0xFF
+        self.sd_last_cmd = 0
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -987,6 +1074,8 @@ class F64:
             return self._uart_rx_ready()
         if src == PLIC_SRC_GPIO:
             return self._gpio_irq_status() != 0
+        if src == PLIC_SRC_SD:
+            return bool(self.sd_irq_enable and self.sd_done)
         return False
 
     def _plic_pending_bits(self):
@@ -1023,6 +1112,60 @@ class F64:
         # (no fault), as in the PLIC specification.
         if 1 <= src < 32 and self.plic_claimed_by[src] == ctx:
             self.plic_claimed_by[src] = None
+
+    # -- Stage 6b SD-over-SPI (DECISIONS #19) --------------------------
+    def _sd_status(self):
+        st = 0
+        if self.sd_done:
+            st |= SD_ST_DONE
+        if self.sd_error:
+            st |= SD_ST_ERROR
+        if self.sd_ready:
+            st |= SD_ST_READY | SD_ST_CCS
+        st |= (self.sd_err & 0xFF) << 8
+        st |= (self.sd_r1 & 0xFF) << 16
+        st |= (self.sd_last_cmd & 0xFF) << 24
+        return st
+
+    def _sd_command(self, cmd):
+        """Execute a CONTROL command functionally (the RTL runs the
+        real SPI sequence asynchronously against the testbench card
+        model and lands in the same DONE/ERROR state).  A command
+        store while BUSY is ignored in RTL; the model is never busy,
+        so software must wait for DONE before the next command --
+        exactly what the randomised SoC programs do (WFI settle)."""
+        if cmd == SD_CMD_NOP:
+            return
+        self.sd_last_cmd = cmd
+        self.sd_done = False
+        self.sd_error = False
+        self.sd_err = SD_ERR_NONE
+        self.sd_r1 = 0xFF
+        if cmd == SD_CMD_INIT:
+            self.sd_ready = False
+            if not self.sd_present:
+                self.sd_error, self.sd_err = True, SD_ERR_TIMEOUT
+            else:
+                self.sd_ready = True
+                self.sd_r1 = 0
+        elif cmd in (SD_CMD_READ, SD_CMD_WRITE):
+            if not self.sd_ready:
+                self.sd_error, self.sd_err = True, SD_ERR_NOT_INIT
+            elif self.sd_lba >= self.sd_blocks:
+                # Card answers R1 with the address-error bit (0x20).
+                self.sd_error, self.sd_err = True, SD_ERR_BAD_LBA
+                self.sd_r1 = 0x20
+            elif cmd == SD_CMD_READ:
+                base = self.sd_lba * SD_BLOCK_SIZE
+                self.sd_buf[:] = self.sd_card[base:base + SD_BLOCK_SIZE]
+                self.sd_r1 = 0
+            else:
+                base = self.sd_lba * SD_BLOCK_SIZE
+                self.sd_card[base:base + SD_BLOCK_SIZE] = self.sd_buf
+                self.sd_r1 = 0
+        else:
+            self.sd_error, self.sd_err = True, SD_ERR_BAD_CMD
+        self.sd_done = True
 
     def _soc_read(self, pa):
         """Full 64-bit register value for a readable MMIO address.
@@ -1062,6 +1205,21 @@ class F64:
             return self.plic_threshold[PLIC_THRESHOLD.index(pa)]
         if pa in PLIC_CLAIM:
             return self._plic_claim(PLIC_CLAIM.index(pa))
+        if pa == SD_STATUS:
+            return self._sd_status()
+        if pa == SD_LBA:
+            return self.sd_lba
+        if pa == SD_IRQ_ENABLE:
+            return self.sd_irq_enable
+        if pa == SD_CAPACITY:
+            return self.sd_blocks if self.sd_ready else 0
+        if pa == SD_CLK_DIV:
+            return self.sd_clk_div
+        if SD_BUFFER <= pa < SD_BUFFER + SD_BLOCK_SIZE:
+            off = pa - SD_BUFFER
+            return int.from_bytes(
+                bytes(self.sd_buf[off:off + 8]).ljust(8, b"\0"),
+                "little")
         raise AssertionError(f"_soc_read undecodable {pa:#x}")
 
     def _soc_write(self, pa, size, value):
@@ -1107,6 +1265,25 @@ class F64:
             self.plic_threshold[c] = merge(self.plic_threshold[c]) & 0x7
         elif pa in PLIC_CLAIM:
             self._plic_complete(PLIC_CLAIM.index(pa), value & 0xFFFFFFFF)
+        elif pa == SD_CONTROL:
+            self._sd_command(value & 0xFF)
+        elif pa == SD_STATUS:
+            # Write-1-to-clear DONE/ERROR; other bits are read-only.
+            # Clearing ERROR also clears the error code (R1 stays).
+            if value & SD_ST_DONE:
+                self.sd_done = False
+            if value & SD_ST_ERROR:
+                self.sd_error = False
+                self.sd_err = SD_ERR_NONE
+        elif pa == SD_LBA:
+            self.sd_lba = merge(self.sd_lba) & 0xFFFFFFFF
+        elif pa == SD_IRQ_ENABLE:
+            self.sd_irq_enable = merge(self.sd_irq_enable) & 1
+        elif pa == SD_CLK_DIV:
+            self.sd_clk_div = merge(self.sd_clk_div) & 0xFFFFFFFF
+        elif SD_BUFFER <= pa < SD_BUFFER + SD_BLOCK_SIZE:
+            off = pa - SD_BUFFER
+            self.sd_buf[off:off + size] = value.to_bytes(size, "little")
         else:
             raise AssertionError(f"_soc_write undecodable {pa:#x}")
 
@@ -3717,6 +3894,128 @@ def self_test():
     cpu.load_program(prog)
     check(cpu.run(max_steps=10000) == "ebreak" and cpu.regs[20] == 1,
           "soc: mmio timer interrupt program")
+
+    # ---- Stage 6b SD-over-SPI (DECISIONS #19) ----
+    cpu = F64(mem_size=1 << 20)
+    check(cpu.read_mem(SD_STATUS, 8) == 0xFF0000,
+          "sd: reset status (r1=none)")
+    check(cpu.read_mem(SD_CAPACITY, 8) == 0,
+          "sd: capacity 0 before init")
+    expect_access(cpu, lambda: cpu.read_mem(SD_CONTROL, 8),
+                  CAUSE["LOAD_ACCESS"], "sd: control write-only")
+    expect_access(cpu, lambda: cpu.write_mem(SD_CAPACITY, 8, 1),
+                  CAUSE["STORE_ACCESS"], "sd: capacity read-only")
+    expect_access(cpu, lambda: cpu.read_mem(SD_BASE + 0x30, 8),
+                  CAUSE["LOAD_ACCESS"], "sd: undefined offset faults")
+    expect_access(
+        cpu, lambda: cpu.read_mem(SD_BUFFER + SD_BLOCK_SIZE, 8),
+        CAUSE["LOAD_ACCESS"], "sd: past buffer window faults")
+    # READ before INIT completes with NOT_INIT, buffer untouched.
+    cpu.write_mem(SD_BUFFER, 8, 0xDEADBEEF)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check(st & SD_ST_DONE and st & SD_ST_ERROR
+          and (st >> 8) & 0xFF == SD_ERR_NOT_INIT
+          and (st >> 24) & 0xFF == SD_CMD_READ,
+          "sd: read before init -> NOT_INIT")
+    check(cpu.read_mem(SD_BUFFER, 8) == 0xDEADBEEF,
+          "sd: failed read leaves buffer")
+    # W1C: clear DONE only, then ERROR (code clears with it).
+    cpu.write_mem(SD_STATUS, 8, SD_ST_DONE)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check(not st & SD_ST_DONE and st & SD_ST_ERROR,
+          "sd: status W1C done")
+    cpu.write_mem(SD_STATUS, 8, SD_ST_ERROR | SD_ST_READY)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check(not st & SD_ST_ERROR and (st >> 8) & 0xFF == 0
+          and not st & SD_ST_READY, "sd: status W1C error+code")
+    # INIT, capacity, pattern read at LBA 3.
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_INIT)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check(st & SD_ST_DONE and st & SD_ST_READY and st & SD_ST_CCS
+          and not st & SD_ST_ERROR and (st >> 16) & 0xFF == 0,
+          "sd: init done/ready/ccs")
+    check(cpu.read_mem(SD_CAPACITY, 8) == SD_DEFAULT_BLOCKS,
+          "sd: capacity after init")
+    cpu.write_mem(SD_LBA, 8, 3)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
+    check(cpu.read_mem(SD_BUFFER, 1) == sd_pattern_byte(3, 0)
+          and cpu.read_mem(SD_BUFFER + 511, 1) == sd_pattern_byte(3, 511)
+          and cpu.read_mem(SD_BUFFER + 8, 8) == int.from_bytes(
+              bytes(sd_pattern_byte(3, 8 + i) for i in range(8)),
+              "little"),
+          "sd: CMD17 pattern block into buffer")
+    # Buffer window widths + LBA partial merge.
+    cpu.write_mem(SD_BUFFER + 16, 2, 0xBEEF)
+    cpu.write_mem(SD_BUFFER + 18, 1, 0x5A)
+    check(cpu.read_mem(SD_BUFFER + 16, 4) & 0xFFFFFF == 0x5ABEEF,
+          "sd: buffer byte/halfword stores")
+    cpu.write_mem(SD_LBA, 8, 0x12345678)
+    cpu.write_mem(SD_LBA, 1, 0x05)
+    check(cpu.read_mem(SD_LBA, 8) == 0x12345605,
+          "sd: lba partial store merges")
+    # WRITE then read back; neighbouring block unchanged.
+    cpu.write_mem(SD_BUFFER, 8, 0x1122334455667788)
+    cpu.write_mem(SD_LBA, 8, 5)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_WRITE)
+    check(cpu.read_mem(SD_STATUS, 8) & SD_ST_DONE
+          and not cpu.read_mem(SD_STATUS, 8) & SD_ST_ERROR,
+          "sd: CMD24 done")
+    cpu.write_mem(SD_BUFFER, 8, 0)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
+    check(cpu.read_mem(SD_BUFFER, 8) == 0x1122334455667788,
+          "sd: write/readback round-trip")
+    cpu.write_mem(SD_LBA, 8, 4)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
+    check(cpu.read_mem(SD_BUFFER, 1) == sd_pattern_byte(4, 0),
+          "sd: neighbouring block untouched")
+    # Bad LBA: R1 address error; bad command; NOP is a no-op.
+    cpu.write_mem(SD_LBA, 8, SD_DEFAULT_BLOCKS)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check((st >> 8) & 0xFF == SD_ERR_BAD_LBA
+          and (st >> 16) & 0xFF == 0x20 and st & SD_ST_READY,
+          "sd: bad lba -> BAD_LBA r1=0x20, still ready")
+    cpu.write_mem(SD_CONTROL, 8, 7)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check((st >> 8) & 0xFF == SD_ERR_BAD_CMD
+          and (st >> 24) & 0xFF == 7, "sd: bad command")
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_NOP)
+    check(cpu.read_mem(SD_STATUS, 8) == st, "sd: nop leaves status")
+    # PLIC source 3: irq_enable & DONE level, claim/complete.
+    cpu.write_mem(SD_IRQ_ENABLE, 8, 1)
+    check(cpu.read_mem(PLIC_PENDING, 8) == (1 << PLIC_SRC_SD),
+          "sd: plic source 3 pends on done")
+    cpu.write_mem(PLIC_PRIORITY[PLIC_SRC_SD], 8, 4)
+    cpu.write_mem(PLIC_ENABLE[0], 8, 1 << PLIC_SRC_SD)
+    check(cpu.read_mem(PLIC_CLAIM[0], 8) == PLIC_SRC_SD,
+          "sd: plic claim returns 3")
+    cpu.write_mem(SD_STATUS, 8, SD_ST_DONE)
+    cpu.write_mem(PLIC_CLAIM[0], 8, PLIC_SRC_SD)
+    check(cpu.read_mem(PLIC_PENDING, 8) == 0,
+          "sd: clear done + complete silences source 3")
+    cpu.write_mem(SD_CLK_DIV, 8, 3)
+    check(cpu.read_mem(SD_CLK_DIV, 8) == 3, "sd: clk_div rw")
+    # Empty slot: INIT times out, READ then reports NOT_INIT.
+    cpu = F64(mem_size=1 << 20, sd_present=False)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_INIT)
+    st = cpu.read_mem(SD_STATUS, 8)
+    check((st >> 8) & 0xFF == SD_ERR_TIMEOUT
+          and (st >> 16) & 0xFF == 0xFF and not st & SD_ST_READY
+          and cpu.read_mem(SD_CAPACITY, 8) == 0,
+          "sd: no card init -> TIMEOUT")
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_WRITE)
+    check((cpu.read_mem(SD_STATUS, 8) >> 8) & 0xFF == SD_ERR_NOT_INIT,
+          "sd: no card write -> NOT_INIT")
+    # Supplied card image + smaller capacity.
+    cpu = F64(mem_size=1 << 20, sd_blocks=2,
+              sd_card=bytes(range(256)) * 4)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_INIT)
+    check(cpu.read_mem(SD_CAPACITY, 8) == 2, "sd: small card capacity")
+    cpu.write_mem(SD_LBA, 8, 1)
+    cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
+    check(cpu.read_mem(SD_BUFFER, 4) == 0x03020100,
+          "sd: supplied card image read")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

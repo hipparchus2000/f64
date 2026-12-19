@@ -1,16 +1,30 @@
--- f64 Stage 6a SoC slice (simulation): timer/RTC, GPIO, PLIC-like
--- external interrupt controller and boot-ROM header stub, alongside
--- the existing UART (whose RX/TX queue stays in the testbench; only
--- its RX-ready level enters here as PLIC source 1).
+-- f64 Stage 6a/6b SoC slice (simulation): timer/RTC, GPIO, PLIC-like
+-- external interrupt controller, boot-ROM header stub and (6b) an
+-- SD-over-SPI controller, alongside the existing UART (whose RX/TX
+-- queue stays in the testbench; only its RX-ready level enters here
+-- as PLIC source 1).
 --
--- Map and semantics are DECISIONS #17, mirrored by the golden model
--- (golden/f64_model.py soc_register/_soc_read/_soc_write) and decoded
--- for trap purposes in rtl/f64_core.vhd (mmio_load_ok/mmio_store_ok):
+-- Map and semantics are DECISIONS #17/#19, mirrored by the golden
+-- model (golden/f64_model.py soc_register/_soc_read/_soc_write) and
+-- decoded for trap purposes in rtl/f64_core.vhd
+-- (mmio_load_ok/mmio_store_ok):
 --
 --   0x10001000 timer   mtime/mtime_freq, msip[0..3], mtimecmp[0..3]
 --   0x10002000 GPIO    out/oe/in/irq_mask/irq_status/out_set/out_clear
 --   0x10003000 PLIC    priority[0..31], pending, 4 contexts at +0x1000
---                      (enable/threshold/claim-complete, stride 0x40)
+--                      (enable/threshold/claim-complete, stride 0x40;
+--                      sources 1 UART RX, 2 GPIO, 3 SD ready)
+--   0x10005000 SD      control(WO)/status(W1C)/lba/irq_enable/
+--                      capacity/clk_div + 512-byte buffer at +0x200;
+--                      INIT (CMD0/8/55/41/58/16), READ (CMD17),
+--                      WRITE (CMD24) on SPI pins, asynchronous:
+--                      BUSY while the transfer runs, DONE sticky
+--                      (PLIC source 3 when irq_enable), ERROR +
+--                      code + last R1 in STATUS.  Writes to
+--                      control/lba/clk_div/buffer while BUSY are
+--                      ignored.  The golden model completes
+--                      commands functionally, so BUSY duration is
+--                      timing-dependent like mtime (DECISIONS #19).
 --   0x0F000000 boot ROM header stub (read-only, fetch faults in core)
 --
 -- Registers are 8-byte slots; the core only drives this bus for a
@@ -32,6 +46,11 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity f64_soc is
+  generic (
+    SD_BLOCKS : natural := 1024  -- modelled card capacity (512B blocks);
+                                -- CAPACITY reads this after INIT, in
+                                -- place of a CSD parse (DECISIONS #19)
+  );
   port (
     clk : in std_logic;
     rst : in std_logic;                      -- synchronous, active high
@@ -51,7 +70,12 @@ entity f64_soc is
     -- GPIO pins
     gpio_in  : in std_logic_vector(31 downto 0);
     gpio_out : out std_logic_vector(31 downto 0);
-    gpio_oe  : out std_logic_vector(31 downto 0)
+    gpio_oe  : out std_logic_vector(31 downto 0);
+    -- SD SPI pins (mode 0, MSB first; card model is in the TB)
+    sd_cs_n : out std_logic;
+    sd_sck  : out std_logic;
+    sd_mosi : out std_logic;
+    sd_miso : in std_logic
   );
 end entity f64_soc;
 
@@ -69,6 +93,7 @@ architecture rtl of f64_soc is
   constant TIMER_BASE   : u64 := x"0000000010001000";
   constant GPIO_BASE    : u64 := x"0000000010002000";
   constant PLIC_BASE    : u64 := x"0000000010003000";
+  constant SD_BASE      : u64 := x"0000000010005000";
   constant BOOTROM_BASE : u64 := x"000000000F000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
@@ -85,6 +110,88 @@ architecture rtl of f64_soc is
   -- Claim candidates computed combinationally; the synchronous
   -- process uses them to close the gateway on a claim load.
   signal cand_r     : cand_arr4 := (others => 0);
+
+  -- Stage 6b SD controller state (DECISIONS #19).  SD_BYTE is the
+  -- SPI byte engine (2*(clk_div+1) cycles per bit, MOSI set while
+  -- SCK low, MISO sampled at the end of the SCK-high phase); the
+  -- other states are the command sequencer, one byte at a time via
+  -- sd_ret_r / sd_rx_valid_r.
+  type sd_state_t is (SD_IDLE, SD_BYTE, SD_INIT_CLOCKS, SD_DISPATCH,
+                      SD_CMD_SEND, SD_CMD_R1, SD_CMD_EXTRA, SD_CMD_EVAL,
+                      SD_GAP, SD_READ_TOKEN, SD_READ_DATA, SD_READ_CRC,
+                      SD_WRITE_GAP, SD_WRITE_TOKEN, SD_WRITE_DATA,
+                      SD_WRITE_CRC, SD_WRITE_RESP, SD_WRITE_BUSY,
+                      SD_END, SD_FINISH);
+  type sd_buf_t is array (0 to 511) of unsigned(7 downto 0);
+
+  signal sd_state_r    : sd_state_t := SD_IDLE;
+  signal sd_ret_r      : sd_state_t := SD_IDLE;
+  signal sd_gap_ret_r  : sd_state_t := SD_IDLE;
+  signal sd_rx_valid_r : std_logic := '0';
+  signal sd_tx_r       : unsigned(7 downto 0) := (others => '1');
+  signal sd_rx_r       : unsigned(7 downto 0) := (others => '1');
+  signal sd_bit_r      : natural range 0 to 8 := 0;
+  signal sd_phase_r    : std_logic := '0';   -- 0 SCK low, 1 SCK high
+  signal sd_divcnt_r   : natural := 0;
+  signal sd_cs_r       : std_logic := '1';
+  signal sd_sck_r      : std_logic := '0';
+  signal sd_mosi_r     : std_logic := '1';
+  signal sd_cmd_r      : unsigned(7 downto 0) := (others => '0');
+  signal sd_step_r     : natural range 0 to 7 := 0;
+  signal sd_attempt_r  : natural range 0 to 127 := 0;
+  signal sd_spi_cmd_r  : unsigned(7 downto 0) := (others => '0');
+  signal sd_spi_arg_r  : u32 := (others => '0');
+  signal sd_extra_n_r  : natural range 0 to 4 := 0;
+  signal sd_extra_val_r : u32 := (others => '0');
+  signal sd_idx_r      : natural range 0 to 8192 := 0;
+  signal sd_count_r    : natural range 0 to 8192 := 0;
+  signal sd_crc_r      : unsigned(15 downto 0) := (others => '0');
+  signal sd_crc_rx_r   : unsigned(15 downto 0) := (others => '0');
+  signal sd_lba_r      : u32 := (others => '0');
+  signal sd_lba_snap_r : u32 := (others => '0');
+  signal sd_irq_en_r   : u32 := (others => '0');
+  signal sd_clk_div_r  : u32 := (others => '0');
+  signal sd_ready_r    : std_logic := '0';
+  signal sd_done_r     : std_logic := '0';
+  signal sd_error_r    : std_logic := '0';
+  signal sd_err_r      : unsigned(7 downto 0) := (others => '0');
+  signal sd_r1_r       : unsigned(7 downto 0) := (others => '1');
+  signal sd_last_cmd_r : unsigned(7 downto 0) := (others => '0');
+  signal sd_buf_r      : sd_buf_t := (others => (others => '0'));
+
+  -- SD command CRC7 (poly x^7+x^3+1) over the 5 command bytes.
+  function sd_crc7(cmd : unsigned(7 downto 0); arg : u32)
+    return unsigned is
+    variable data : unsigned(39 downto 0);
+    variable crc  : unsigned(6 downto 0) := (others => '0');
+    variable inv  : std_logic;
+  begin
+    data := (x"40" or cmd) & arg;
+    for i in 39 downto 0 loop
+      inv := data(i) xor crc(6);
+      crc := crc(5 downto 0) & '0';
+      if inv = '1' then
+        crc := crc xor "0001001";
+      end if;
+    end loop;
+    return crc;
+  end function;
+
+  -- SD data CRC16-CCITT (poly 0x1021, init 0), one byte at a time.
+  function sd_crc16(crc : unsigned(15 downto 0);
+                    byte_v : unsigned(7 downto 0))
+    return unsigned is
+    variable c : unsigned(15 downto 0) := crc;
+  begin
+    for i in 7 downto 0 loop
+      if (c(15) xor byte_v(i)) = '1' then
+        c := (c(14 downto 0) & '0') xor x"1021";
+      else
+        c := c(14 downto 0) & '0';
+      end if;
+    end loop;
+    return c;
+  end function;
 
   function reg_slot(addr : u64; base : u64; lo : natural; hi : natural)
     return boolean is
@@ -134,6 +241,9 @@ begin
 
   gpio_out <= std_logic_vector(gpio_out_r);
   gpio_oe  <= std_logic_vector(gpio_oe_r);
+  sd_cs_n <= sd_cs_r;
+  sd_sck  <= sd_sck_r;
+  sd_mosi <= sd_mosi_r;
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
 
@@ -154,13 +264,18 @@ begin
               or (unsigned(gpio_in) and not gpio_oe_r);
     status_v := pins_v and gpio_mask_r;
 
-    -- Level sources: 1 = UART RX-ready, 2 = GPIO IRQ; 3..31 reserved.
+    -- Level sources: 1 = UART RX-ready, 2 = GPIO IRQ, 3 = SD ready
+    -- (irq_enable & DONE, DECISIONS #19); 4..31 reserved.
     pending_v := (others => '0');
     if uart_rx_ready = '1' and claimed_r(1) = -1 then
       pending_v(1) := '1';
     end if;
     if status_v /= 0 and claimed_r(2) = -1 then
       pending_v(2) := '1';
+    end if;
+    if sd_irq_en_r(0) = '1' and sd_done_r = '1'
+       and claimed_r(3) = -1 then
+      pending_v(3) := '1';
     end if;
 
     -- Claim candidate per context: highest priority above threshold
@@ -227,6 +342,35 @@ begin
         when "010000" => rdata_v := to_unsigned(cand_v(ctx_v), 64);
         when others   => hit_v := false;
       end case;
+    elsif addr = SD_BASE then
+      rdata_v := (others => '0');        -- write-only; loads fault
+    elsif addr = SD_BASE + 16#08# then   -- STATUS
+      rdata_v := (others => '0');
+      if sd_state_r /= SD_IDLE then rdata_v(0) := '1'; end if;  -- BUSY
+      rdata_v(1) := sd_done_r;
+      rdata_v(2) := sd_error_r;
+      rdata_v(3) := sd_ready_r;
+      rdata_v(4) := sd_ready_r;          -- CCS (block-addressed)
+      rdata_v(15 downto 8) := sd_err_r;
+      rdata_v(23 downto 16) := sd_r1_r;
+      rdata_v(31 downto 24) := sd_last_cmd_r;
+    elsif addr = SD_BASE + 16#10# then
+      rdata_v := resize(sd_lba_r, 64);
+    elsif addr = SD_BASE + 16#18# then
+      rdata_v := resize(sd_irq_en_r, 64);
+    elsif addr = SD_BASE + 16#20# then   -- CAPACITY (0 until INIT)
+      if sd_ready_r = '1' then
+        rdata_v := to_unsigned(SD_BLOCKS, 64);
+      end if;
+    elsif addr = SD_BASE + 16#28# then
+      rdata_v := resize(sd_clk_div_r, 64);
+    elsif addr >= SD_BASE + 16#200# and addr < SD_BASE + 16#400# then
+      ctx_v := to_integer(addr - SD_BASE - 16#200#);
+      for i in 0 to 7 loop
+        if ctx_v + i < 512 then
+          rdata_v(i * 8 + 7 downto i * 8) := sd_buf_r(ctx_v + i);
+        end if;
+      end loop;
     else
       hit_v := false;
     end if;
@@ -235,13 +379,21 @@ begin
     if hit_v then bus_hit <= '1'; else bus_hit <= '0'; end if;
   end process comb;
 
-  -- Synchronous state: mtime tick, register writes, claim gateway.
+  -- Synchronous state: mtime tick, register writes, claim gateway,
+  -- SD command sequencer + SPI byte engine.
   seq : process(clk)
     variable addr  : u64;
     variable wdata : u64;
     variable size  : natural;
     variable ctx_v : integer;
     variable id_v  : u64;
+    variable cmd_v : unsigned(7 downto 0);
+    variable issue_v      : boolean;
+    variable issue_byte_v : unsigned(7 downto 0);
+    variable issue_ret_v  : sd_state_t;
+    variable fail_v       : boolean;
+    variable fail_err_v   : natural range 0 to 15;
+    variable succ_v       : boolean;
   begin
     if rising_edge(clk) then
       if rst = '1' then
@@ -255,6 +407,21 @@ begin
         enable_r <= (others => (others => '0'));
         thr_r <= (others => (others => '0'));
         claimed_r <= (others => -1);
+        sd_state_r <= SD_IDLE;
+        sd_rx_valid_r <= '0';
+        sd_cs_r <= '1';
+        sd_sck_r <= '0';
+        sd_mosi_r <= '1';
+        sd_lba_r <= (others => '0');
+        sd_irq_en_r <= (others => '0');
+        sd_clk_div_r <= (others => '0');
+        sd_ready_r <= '0';
+        sd_done_r <= '0';
+        sd_error_r <= '0';
+        sd_err_r <= (others => '0');
+        sd_r1_r <= (others => '1');
+        sd_last_cmd_r <= (others => '0');
+        sd_buf_r <= (others => (others => '0'));
       else
         mtime_r <= mtime_r + 1;          -- write below overrides
         addr := unsigned(bus_addr);
@@ -313,7 +480,532 @@ begin
               when others =>
                 null;
             end case;
+          elsif addr = SD_BASE then
+            -- CONTROL (write-only): start a command unless BUSY.
+            -- NOT_INIT / BAD_CMD complete immediately (DONE+ERROR);
+            -- INIT/READ/WRITE run on the SPI pins asynchronously.
+            if sd_state_r = SD_IDLE then
+              cmd_v := masked64(wdata, size)(7 downto 0);
+              if cmd_v /= 0 then
+                sd_last_cmd_r <= cmd_v;
+                sd_cmd_r <= cmd_v;
+                sd_done_r <= '0';
+                sd_error_r <= '0';
+                sd_err_r <= (others => '0');
+                sd_r1_r <= (others => '1');
+                sd_lba_snap_r <= sd_lba_r;
+                sd_step_r <= 0;
+                sd_attempt_r <= 0;
+                sd_rx_valid_r <= '0';
+                if cmd_v = 1 then            -- INIT
+                  sd_ready_r <= '0';
+                  sd_cs_r <= '1';
+                  sd_count_r <= 0;
+                  sd_state_r <= SD_INIT_CLOCKS;
+                elsif cmd_v = 2 or cmd_v = 3 then
+                  if sd_ready_r = '0' then
+                    sd_error_r <= '1';
+                    sd_err_r <= to_unsigned(2, 8);   -- NOT_INIT
+                    sd_done_r <= '1';
+                  else
+                    sd_state_r <= SD_DISPATCH;
+                  end if;
+                else
+                  sd_error_r <= '1';
+                  sd_err_r <= to_unsigned(4, 8);     -- BAD_CMD
+                  sd_done_r <= '1';
+                end if;
+              end if;
+            end if;
+          elsif addr = SD_BASE + 16#08# then
+            -- STATUS write-1-to-clear DONE/ERROR (+ error code).
+            if masked64(wdata, size)(1) = '1' then
+              sd_done_r <= '0';
+            end if;
+            if masked64(wdata, size)(2) = '1' then
+              sd_error_r <= '0';
+              sd_err_r <= (others => '0');
+            end if;
+          elsif addr = SD_BASE + 16#10# then
+            if sd_state_r = SD_IDLE then     -- ignored while BUSY
+              sd_lba_r <= merge32(sd_lba_r, wdata, size);
+            end if;
+          elsif addr = SD_BASE + 16#18# then
+            sd_irq_en_r <= merge32(sd_irq_en_r, wdata, size)
+                           and x"00000001";
+          elsif addr = SD_BASE + 16#28# then
+            if sd_state_r = SD_IDLE then     -- ignored while BUSY
+              sd_clk_div_r <= merge32(sd_clk_div_r, wdata, size);
+            end if;
+          elsif addr >= SD_BASE + 16#200#
+                and addr < SD_BASE + 16#400# then
+            if sd_state_r = SD_IDLE then     -- ignored while BUSY
+              ctx_v := to_integer(addr - SD_BASE - 16#200#);
+              for i in 0 to 7 loop
+                if i < size and ctx_v + i < 512 then
+                  sd_buf_r(ctx_v + i)
+                    <= wdata(i * 8 + 7 downto i * 8);
+                end if;
+              end loop;
+            end if;
           end if;
+        end if;
+
+        ------------------------------------------------------------
+        -- SD sequencer + SPI byte engine (DECISIONS #19).  Runs
+        -- after the bus-write section so a finishing transfer's
+        -- DONE wins over a same-cycle W1C; a command started by
+        -- the bus section this cycle steps from the next cycle
+        -- (sd_state_r still reads SD_IDLE here).
+        ------------------------------------------------------------
+        issue_v := false;
+        issue_byte_v := (others => '1');
+        issue_ret_v := SD_IDLE;
+        fail_v := false;
+        fail_err_v := 0;
+        succ_v := false;
+        case sd_state_r is
+          when SD_IDLE =>
+            null;
+
+          when SD_BYTE =>
+            -- One bit per 2*(clk_div+1) cycles, SPI mode 0.
+            if sd_divcnt_r < to_integer(sd_clk_div_r) then
+              sd_divcnt_r <= sd_divcnt_r + 1;
+            else
+              sd_divcnt_r <= 0;
+              if sd_phase_r = '0' then
+                sd_sck_r <= '1';
+                sd_phase_r <= '1';
+              else
+                sd_sck_r <= '0';
+                sd_phase_r <= '0';
+                sd_rx_r <= sd_rx_r(6 downto 0) & sd_miso;
+                sd_tx_r <= sd_tx_r(6 downto 0) & '1';
+                sd_mosi_r <= sd_tx_r(6);
+                if sd_bit_r = 7 then
+                  sd_bit_r <= 0;
+                  sd_state_r <= sd_ret_r;
+                else
+                  sd_bit_r <= sd_bit_r + 1;
+                end if;
+              end if;
+            end if;
+
+          when SD_INIT_CLOCKS =>
+            -- 80 clocks with CS high, MOSI high (SD SPI entry).
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_INIT_CLOCKS;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              if sd_count_r = 9 then
+                sd_step_r <= 0;
+                sd_state_r <= SD_DISPATCH;
+              else
+                sd_count_r <= sd_count_r + 1;
+              end if;
+            end if;
+
+          when SD_DISPATCH =>
+            -- Set up the next SPI command for cmd/step, CS low.
+            sd_cs_r <= '0';
+            sd_idx_r <= 0;
+            sd_extra_n_r <= 0;
+            sd_state_r <= SD_CMD_SEND;
+            if sd_cmd_r = 2 then                 -- READ = CMD17
+              sd_spi_cmd_r <= to_unsigned(17, 8);
+              sd_spi_arg_r <= sd_lba_snap_r;
+            elsif sd_cmd_r = 3 then              -- WRITE = CMD24
+              sd_spi_cmd_r <= to_unsigned(24, 8);
+              sd_spi_arg_r <= sd_lba_snap_r;
+            else                                 -- INIT sequence
+              case sd_step_r is
+                when 0 =>
+                  sd_spi_cmd_r <= to_unsigned(0, 8);
+                  sd_spi_arg_r <= (others => '0');
+                when 1 =>
+                  sd_spi_cmd_r <= to_unsigned(8, 8);
+                  sd_spi_arg_r <= x"000001AA";
+                  sd_extra_n_r <= 4;
+                when 2 =>
+                  sd_spi_cmd_r <= to_unsigned(55, 8);
+                  sd_spi_arg_r <= (others => '0');
+                when 3 =>
+                  sd_spi_cmd_r <= to_unsigned(41, 8);
+                  sd_spi_arg_r <= x"40000000";   -- HCS
+                when 4 =>
+                  sd_spi_cmd_r <= to_unsigned(58, 8);
+                  sd_spi_arg_r <= (others => '0');
+                  sd_extra_n_r <= 4;
+                when others =>
+                  sd_spi_cmd_r <= to_unsigned(16, 8);
+                  sd_spi_arg_r <= to_unsigned(512, 32);
+              end case;
+            end if;
+
+          when SD_CMD_SEND =>
+            if sd_idx_r < 6 then
+              issue_v := true;
+              issue_ret_v := SD_CMD_SEND;
+              case sd_idx_r is
+                when 0 =>
+                  issue_byte_v := x"40" or sd_spi_cmd_r;
+                when 1 =>
+                  issue_byte_v := sd_spi_arg_r(31 downto 24);
+                when 2 =>
+                  issue_byte_v := sd_spi_arg_r(23 downto 16);
+                when 3 =>
+                  issue_byte_v := sd_spi_arg_r(15 downto 8);
+                when 4 =>
+                  issue_byte_v := sd_spi_arg_r(7 downto 0);
+                when others =>
+                  issue_byte_v := sd_crc7(sd_spi_cmd_r, sd_spi_arg_r)
+                                  & '1';
+              end case;
+              sd_idx_r <= sd_idx_r + 1;
+            else
+              sd_count_r <= 0;
+              sd_rx_valid_r <= '0';
+              sd_state_r <= SD_CMD_R1;
+            end if;
+
+          when SD_CMD_R1 =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_CMD_R1;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              if sd_rx_r(7) = '0' then
+                sd_r1_r <= sd_rx_r;
+                sd_idx_r <= 0;
+                sd_extra_val_r <= (others => '0');
+                if sd_extra_n_r > 0 then
+                  sd_state_r <= SD_CMD_EXTRA;
+                else
+                  sd_state_r <= SD_CMD_EVAL;
+                end if;
+              elsif sd_count_r = 15 then
+                sd_r1_r <= (others => '1');
+                fail_v := true;
+                fail_err_v := 1;                 -- TIMEOUT
+              else
+                sd_count_r <= sd_count_r + 1;
+              end if;
+            end if;
+
+          when SD_CMD_EXTRA =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_CMD_EXTRA;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              sd_extra_val_r <= sd_extra_val_r(23 downto 0) & sd_rx_r;
+              if sd_idx_r + 1 >= sd_extra_n_r then
+                sd_state_r <= SD_CMD_EVAL;
+              else
+                sd_idx_r <= sd_idx_r + 1;
+              end if;
+            end if;
+
+          when SD_CMD_EVAL =>
+            if sd_cmd_r = 2 or sd_cmd_r = 3 then
+              if sd_r1_r = 0 then
+                sd_count_r <= 0;
+                sd_idx_r <= 0;
+                sd_crc_r <= (others => '0');
+                sd_rx_valid_r <= '0';
+                if sd_cmd_r = 2 then
+                  sd_state_r <= SD_READ_TOKEN;
+                else
+                  sd_state_r <= SD_WRITE_GAP;
+                end if;
+              elsif (sd_r1_r and x"60") /= 0 then
+                fail_v := true;
+                fail_err_v := 3;                 -- BAD_LBA
+              else
+                fail_v := true;
+                fail_err_v := 9;                 -- R1_ERROR
+              end if;
+            else
+              -- INIT steps; each sub-command ends with CS high +
+              -- 8 clocks (SD_GAP) before the next dispatch.
+              case sd_step_r is
+                when 0 =>                        -- CMD0 -> idle
+                  if sd_r1_r = 1 then
+                    sd_step_r <= 1;
+                    sd_cs_r <= '1';
+                    sd_gap_ret_r <= SD_DISPATCH;
+                    sd_state_r <= SD_GAP;
+                  else
+                    fail_v := true; fail_err_v := 9;
+                  end if;
+                when 1 =>                        -- CMD8 echo check
+                  if sd_r1_r = 1
+                     and sd_extra_val_r(11 downto 0) = x"1AA" then
+                    sd_step_r <= 2;
+                    sd_cs_r <= '1';
+                    sd_gap_ret_r <= SD_DISPATCH;
+                    sd_state_r <= SD_GAP;
+                  else
+                    fail_v := true; fail_err_v := 9;
+                  end if;
+                when 2 =>                        -- CMD55
+                  if sd_r1_r = 0 or sd_r1_r = 1 then
+                    sd_step_r <= 3;
+                    sd_cs_r <= '1';
+                    sd_gap_ret_r <= SD_DISPATCH;
+                    sd_state_r <= SD_GAP;
+                  else
+                    fail_v := true; fail_err_v := 9;
+                  end if;
+                when 3 =>                        -- ACMD41
+                  if sd_r1_r = 0 then
+                    sd_step_r <= 4;
+                    sd_cs_r <= '1';
+                    sd_gap_ret_r <= SD_DISPATCH;
+                    sd_state_r <= SD_GAP;
+                  elsif sd_r1_r = 1
+                        and sd_attempt_r < 100 then
+                    sd_attempt_r <= sd_attempt_r + 1;
+                    sd_step_r <= 2;
+                    sd_cs_r <= '1';
+                    sd_gap_ret_r <= SD_DISPATCH;
+                    sd_state_r <= SD_GAP;
+                  elsif sd_r1_r = 1 then
+                    fail_v := true; fail_err_v := 1;   -- TIMEOUT
+                  else
+                    fail_v := true; fail_err_v := 9;
+                  end if;
+                when 4 =>                        -- CMD58 OCR/CCS
+                  if sd_r1_r = 0
+                     and sd_extra_val_r(30) = '1' then
+                    sd_step_r <= 5;
+                    sd_cs_r <= '1';
+                    sd_gap_ret_r <= SD_DISPATCH;
+                    sd_state_r <= SD_GAP;
+                  else
+                    -- SDSC (CCS=0) byte addressing is not in
+                    -- this slice (DECISIONS #19, flagged).
+                    fail_v := true; fail_err_v := 9;
+                  end if;
+                when others =>                   -- CMD16 = 512
+                  if sd_r1_r = 0 then
+                    sd_ready_r <= '1';
+                    succ_v := true;
+                  else
+                    fail_v := true; fail_err_v := 9;
+                  end if;
+              end case;
+            end if;
+
+          when SD_GAP =>
+            issue_v := true;
+            issue_ret_v := sd_gap_ret_r;
+
+          when SD_READ_TOKEN =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_READ_TOKEN;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              if sd_rx_r = x"FE" then
+                sd_idx_r <= 0;
+                sd_crc_r <= (others => '0');
+                sd_state_r <= SD_READ_DATA;
+              elsif sd_rx_r < 16 then
+                fail_v := true;
+                fail_err_v := 5;                 -- DATA_TOKEN
+              elsif sd_count_r = 63 then
+                fail_v := true;
+                fail_err_v := 5;                 -- DATA_TOKEN
+              else
+                sd_count_r <= sd_count_r + 1;
+              end if;
+            end if;
+
+          when SD_READ_DATA =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_READ_DATA;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              sd_buf_r(sd_idx_r) <= sd_rx_r;
+              sd_crc_r <= sd_crc16(sd_crc_r, sd_rx_r);
+              if sd_idx_r = 511 then
+                sd_idx_r <= 0;
+                sd_crc_rx_r <= (others => '0');
+                sd_state_r <= SD_READ_CRC;
+              else
+                sd_idx_r <= sd_idx_r + 1;
+              end if;
+            end if;
+
+          when SD_READ_CRC =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_READ_CRC;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              sd_crc_rx_r <= sd_crc_rx_r(7 downto 0) & sd_rx_r;
+              if sd_idx_r = 1 then
+                if (sd_crc_rx_r(7 downto 0) & sd_rx_r)
+                     = sd_crc_r then
+                  succ_v := true;
+                else
+                  fail_v := true;
+                  fail_err_v := 6;               -- CRC
+                end if;
+              else
+                sd_idx_r <= sd_idx_r + 1;
+              end if;
+            end if;
+
+          when SD_WRITE_GAP =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_WRITE_GAP;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              sd_state_r <= SD_WRITE_TOKEN;
+            end if;
+
+          when SD_WRITE_TOKEN =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_byte_v := x"FE";
+              issue_ret_v := SD_WRITE_TOKEN;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              sd_idx_r <= 0;
+              sd_crc_r <= (others => '0');
+              sd_state_r <= SD_WRITE_DATA;
+            end if;
+
+          when SD_WRITE_DATA =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_byte_v := sd_buf_r(sd_idx_r);
+              issue_ret_v := SD_WRITE_DATA;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              sd_crc_r <= sd_crc16(sd_crc_r, sd_buf_r(sd_idx_r));
+              if sd_idx_r = 511 then
+                sd_idx_r <= 0;
+                sd_state_r <= SD_WRITE_CRC;
+              else
+                sd_idx_r <= sd_idx_r + 1;
+              end if;
+            end if;
+
+          when SD_WRITE_CRC =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              if sd_idx_r = 0 then
+                issue_byte_v := sd_crc_r(15 downto 8);
+              else
+                issue_byte_v := sd_crc_r(7 downto 0);
+              end if;
+              issue_ret_v := SD_WRITE_CRC;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              if sd_idx_r = 1 then
+                sd_count_r <= 0;
+                sd_state_r <= SD_WRITE_RESP;
+              else
+                sd_idx_r <= sd_idx_r + 1;
+              end if;
+            end if;
+
+          when SD_WRITE_RESP =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_WRITE_RESP;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              if sd_rx_r /= x"FF" then
+                if (sd_rx_r and x"1F") = x"05" then
+                  sd_count_r <= 0;
+                  sd_state_r <= SD_WRITE_BUSY;
+                else
+                  fail_v := true;
+                  fail_err_v := 7;               -- WRITE_REJECT
+                end if;
+              elsif sd_count_r = 15 then
+                fail_v := true;
+                fail_err_v := 1;                 -- TIMEOUT
+              else
+                sd_count_r <= sd_count_r + 1;
+              end if;
+            end if;
+
+          when SD_WRITE_BUSY =>
+            if sd_rx_valid_r = '0' then
+              issue_v := true;
+              issue_ret_v := SD_WRITE_BUSY;
+              sd_rx_valid_r <= '1';
+            else
+              sd_rx_valid_r <= '0';
+              if sd_rx_r = x"FF" then
+                succ_v := true;
+              elsif sd_count_r = 8191 then
+                fail_v := true;
+                fail_err_v := 8;                 -- BUSY_TIMEOUT
+              else
+                sd_count_r <= sd_count_r + 1;
+              end if;
+            end if;
+
+          when SD_END =>
+            sd_cs_r <= '1';
+            issue_v := true;
+            issue_ret_v := SD_FINISH;
+
+          when SD_FINISH =>
+            sd_cs_r <= '1';
+            sd_sck_r <= '0';
+            sd_mosi_r <= '1';
+            sd_done_r <= '1';
+            sd_state_r <= SD_IDLE;
+        end case;
+
+        if fail_v then
+          sd_error_r <= '1';
+          sd_err_r <= to_unsigned(fail_err_v, 8);
+          if sd_cmd_r = 1 then
+            sd_ready_r <= '0';
+          end if;
+          sd_cs_r <= '1';
+          sd_gap_ret_r <= SD_END;
+          sd_state_r <= SD_GAP;
+          issue_v := false;
+        elsif succ_v then
+          sd_cs_r <= '1';
+          sd_gap_ret_r <= SD_END;
+          sd_state_r <= SD_GAP;
+          issue_v := false;
+        end if;
+
+        if issue_v then
+          sd_tx_r <= issue_byte_v;
+          sd_mosi_r <= issue_byte_v(7);
+          sd_bit_r <= 0;
+          sd_phase_r <= '0';
+          sd_divcnt_r <= 0;
+          sd_sck_r <= '0';
+          sd_ret_r <= issue_ret_v;
+          sd_state_r <= SD_BYTE;
         end if;
       end if;
     end if;

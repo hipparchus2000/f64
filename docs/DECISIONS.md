@@ -575,3 +575,88 @@ boot gate unchanged) → **P2 inference accelerator (Stage 8a)** →
 still wanted, immediately after inference; only the order
 changed. Stage 8 sections renumbered accordingly (§8.3 inference,
 §8.4 blitter) in `F64-MASTERPLAN.md`.
+
+## 19. Stage 6b SD-over-SPI simulation slice (19 Dec 2026)
+
+*Simulation only, started by the 2-hourly todo-kickoff under Jeff's
+18 Dec direction; masterplan §6.2 bring-up order (UART, boot ROM
+stub, timer/PLIC, then SD SPI-mode first). No DDR/HDMI/Ethernet,
+no Cranelift, no LenaOS port, no hardware (board still unbought).
+**Every address/width/protocol choice below is flagged for Jeff**
+— the smallest reversible controller that lets LenaOS driver work
+start, not a frozen board ABI. (DECISIONS #18 is Jeff's
+inference-before-blitter spine swap, same day.)*
+
+- **Map.** One 4 KiB page after the PLIC's two: SD `0x10005000`.
+  Registers are 8-byte slots as in #17, with one exception: the
+  512-byte sector buffer is a window at +0x200 (aligned accesses
+  of size 1/2/4/8 anywhere inside it). `control` WO32 at +0x00
+  (store a command: 0 nop, 1 INIT, 2 READ, 3 WRITE, anything else
+  completes with BAD_CMD), `status` at +0x08 (read + write-1-to-
+  clear DONE/ERROR), `lba` RW32 +0x10, `irq_enable` RW bit0
+  +0x18, `capacity` RO32 +0x20 (blocks; 0 until INIT succeeds),
+  `clk_div` RW32 +0x28 (SCK period = 2·(div+1) core cycles).
+  Read-only/write-only/undefined accesses fault as in #17, PMP
+  and paging apply to the physical address, no vector MMIO,
+  side effects only at commit. *Flagged: base address, buffer
+  window vs auto-increment data port, register layout.*
+- **Commands.** INIT runs the real SPI entry sequence on the
+  pins: 80 clocks CS-high, CMD0, CMD8 (0x1AA echo checked),
+  CMD55/ACMD41 (HCS, up to 100 attempts), CMD58 (OCR CCS must be
+  1 — SDSC byte addressing is not in this slice), CMD16 = 512.
+  READ is CMD17 and WRITE is CMD24, single 512-byte block at
+  `lba` into/out of the buffer window, CRC7 on commands and
+  CRC16-CCITT on data both ways, data token / data-response /
+  busy-wait handled. No multi-block, no DMA, no SDIO.
+  *Flagged: single-block-only, SDSC exclusion, no DMA (PIO copy
+  through the buffer window is the LenaOS driver shape for now).*
+- **Asynchronous completion.** A command store starts the SPI
+  transfer and returns; `status` BUSY while it runs, DONE sticky
+  on completion (success or error), ERROR + error code [15:8] +
+  last R1 [23:16] (0xFF = no response/no command sent) + command
+  echo [31:24], READY/CCS once INIT has succeeded. PLIC source
+  **3** is the level `irq_enable & DONE` (claim/complete as #17;
+  handler clears DONE then completes). Writes to control/lba/
+  clk_div/buffer while BUSY are ignored. The golden model
+  completes commands functionally at the control store, so BUSY
+  duration is timing-dependent like `mtime` (#17) and is never
+  compared across model/RTL: software polls, waits for the IRQ,
+  or (in the randomised programs) settles on a timer/WFI pair so
+  commit traces stay exact. *Flagged: async vs wait-stated bus,
+  DONE-sticky/W1C shape, busy-write-ignore vs fault, IRQ on
+  DONE-or-error vs separate error source.*
+- **Errors** complete with DONE+ERROR and a code: 1 TIMEOUT
+  (no R1 / ACMD41 / data-response), 2 NOT_INIT (READ/WRITE
+  before INIT; no SPI traffic), 3 BAD_LBA (card R1 address/
+  parameter error, R1 in status), 4 BAD_CMD, 5 DATA_TOKEN,
+  6 CRC, 7 WRITE_REJECT, 8 BUSY_TIMEOUT, 9 R1_ERROR (including
+  CCS=0). A failed READ before the data phase leaves the buffer
+  untouched; buffer contents after a mid-data error are
+  undefined. Timeouts are bounded byte counts sized for
+  simulation (R1 16, token 64, busy 8192), not card-spec times.
+  *Flagged: error-code assignments and timeout values — real
+  cards need the spec's millisecond-scale waits.*
+- **Clocking.** Software owns `clk_div`; the controller does not
+  auto-switch to the ≤400 kHz init clock and back. The modelled
+  card accepts any rate. *Flagged: init-clock handling is a
+  board/BSP choice when there is a board.*
+- **Modelled card.** Testbench behavioural card (SPI mode 0):
+  ACMD41 ready on the second attempt, OCR CCS=1, CRC7/CRC16
+  checked, write busy bytes, R1 address error past capacity;
+  `SD_PRESENT=0` models an empty slot (INIT times out),
+  `SD_BLOCKS` sets capacity (default 1024 blocks = 512 KiB,
+  pattern-filled initial contents shared with the golden model).
+  `capacity` reads the generic after INIT in place of a CSD
+  parse. *Flagged: capacity source (CMD9/CSD parse later),
+  card size/pattern are simulation fixtures.*
+- **Assembler.** Predefined symbols `sd_base`, `sd_control`,
+  `sd_status`, `sd_lba`, `sd_irq_enable`, `sd_capacity`,
+  `sd_clk_div`, `sd_buffer`.
+- **Verification (19 Dec 2026).** Golden model self-test 562
+  checks, assembler 97; 10 directed GHDL SD programs (INIT/CMD17
+  pattern read, CMD24 write/readback, error paths, empty slot,
+  PLIC source-3 interrupt, poll/BUSY with busy writes ignored,
+  wrong-path MMIO, paging-mapped MMIO, MMIO faults, buffer
+  widths) and the 8 randomised SoC programs extended with SD
+  registers/buffer/commands, commit-trace-exact against the
+  model (3,730 commits). Full-suite counts in `README.md`.

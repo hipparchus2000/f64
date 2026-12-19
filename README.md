@@ -10,17 +10,24 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**Stage 6a SoC simulation slice on the Stage 5 paging/TLB +
-Stage 4b SIMD + Stage 3 single-core out-of-order core, implemented
-and verified in simulation (19 Dec 2026).** Timer/RTC
-(`mtime`/`mtimecmp`/`msip` per hart, hart 0 wired), GPIO
-(out/oe/in/IRQ/set/clear) and a multicore-shaped PLIC-like
-external interrupt controller (priorities, per-context
-enable/threshold, claim/complete; four contexts shaped, context 0
-wired; sources UART RX + GPIO) alongside the existing UART, plus
-a read-only boot-ROM header stub — MMIO map in DECISIONS #17,
-flagged for Jeff, simulation only (no DDR/HDMI/Ethernet/SD,
-Cranelift or LenaOS port in this slice). Sv39-style paging: `ptbr` mode/ASID/root,
+**Stage 6b SD-over-SPI simulation slice on the Stage 6a SoC +
+Stage 5 paging/TLB + Stage 4b SIMD + Stage 3 single-core
+out-of-order core, implemented and verified in simulation
+(19 Dec 2026).** SD controller at `0x10005000`
+(control/status/LBA/IRQ-enable/capacity/clock-divider plus a
+512-byte sector buffer window; INIT = CMD0/8/55/41/58/16,
+READ = CMD17, WRITE = CMD24 on real SPI pins against a
+behavioural card model in the testbench, asynchronous
+BUSY/DONE/ERROR completion, PLIC source 3) alongside the
+Stage 6a timer/RTC (`mtime`/`mtimecmp`/`msip` per hart, hart 0
+wired), GPIO (out/oe/in/IRQ/set/clear), multicore-shaped
+PLIC-like external interrupt controller (priorities,
+per-context enable/threshold, claim/complete; four contexts
+shaped, context 0 wired; sources UART RX + GPIO + SD ready),
+the existing UART and a read-only boot-ROM header stub — MMIO
+map in DECISIONS #17/#19, flagged for Jeff, simulation only
+(no DDR/HDMI/Ethernet, Cranelift or LenaOS port in this
+slice). Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting
@@ -52,20 +59,22 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-533 checks, assembler 92, instruction suite 255 checks, 60
+562 checks, assembler 97, instruction suite 255 checks, 70
 directed GHDL programs (including 5 FP-specific, 6 SIMD-specific,
-10 paging-specific and 9 SoC-specific: GPIO/boot ROM, GPIO
-inputs, timer/msip, timer interrupt + WFI wake, PLIC
-claim/complete, PLIC + msip interrupts, MMIO faults, wrong-path
-MMIO, paging-mapped MMIO),
+10 paging-specific and 19 SoC-specific: the 9 Stage 6a programs
+plus 10 SD programs — INIT/CMD17 pattern read, CMD24
+write/readback, error paths, empty slot, PLIC source-3
+interrupt, poll/BUSY, wrong-path MMIO, paging-mapped MMIO,
+MMIO faults, buffer widths),
 randomised integer+FP+SIMD programs
 compared register-exact **and commit-trace-exact** (PC/rd/value per
 commit, v writes as rd = 32+vd with the 128-bit value, mask writes
 as rd = 64+kd, fcsr read back): 24 programs /
 6,933 commits in the standard suite, plus 8 randomised paging
-programs / 4,604 commits and 8 randomised SoC programs / 2,714
+programs / 4,604 commits and 8 randomised SoC programs / 3,730
 commits commit-trace-exact (SoC random subset is deterministic:
-no `mtime` reads, interrupts masked).
+no `mtime` reads, interrupts masked, SD commands followed by a
+timer/WFI settle so BUSY duration is never observed).
 hello/fib/hangman transcripts identical in model and RTL, cycle
 counts (testbench RAM is zero-latency; indicative only; +1/+4 vs
 Stage 5 from the MMIO-completion commit rule, DECISIONS #17):
@@ -93,8 +102,11 @@ docs/DECISIONS.md, flagged for Jeff's review.
 5. Paging/MMU/TLB — done in simulation, 18 Dec 2026.
 6. SoC: DDR, UART, framebuffer/HDMI, SD, Ethernet; boot LenaOS.
    6a. Timer/GPIO/PLIC/boot-ROM header in simulation — done
-       19 Dec 2026 (DECISIONS #17). DDR/HDMI/SD/Ethernet and the
-       LenaOS BSP remain.
+       19 Dec 2026 (DECISIONS #17).
+   6b. SD-over-SPI (INIT/CMD17/CMD24, buffer window, PLIC
+       source 3) in simulation — done 19 Dec 2026
+       (DECISIONS #19). DDR/HDMI/Ethernet and the LenaOS BSP
+       remain.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
 
 FPGA first (Arty A7-100T class). ASIC — in Jeff's usage,
@@ -107,7 +119,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/F64-ISA.md` — ISA definition draft
 - `docs/ARCHITECTURE.md` — architecture diagram (Stage 5)
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot-ROM header) + GHDL testbench (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot-ROM header/SD-over-SPI) + GHDL testbench with behavioural SD card (see rtl/README.md)
 - `programs/` — hello/fib/hangman assembly + .hex images
 - `tools/` — GHDL harness (directed + randomised vs golden model)
 - `tests/` — test harness pattern inherited from polished f00

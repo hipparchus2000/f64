@@ -7,11 +7,21 @@
 -- software/timer/external interrupt pins (EXT_IRQ_CYCLE remains as
 -- an extra external test hook, ORed in).  RX byte is consumed when
 -- the MMIO load commits (dmem_re asserted that cycle, exactly once).
+-- Stage 6b (DECISIONS #19) adds a behavioural SD card in SPI mode
+-- on the SoC's sd_cs_n/sd_sck/sd_mosi/sd_miso pins: CMD0/8/55/41/
+-- 58/16 init (ACMD41 ready on the second attempt, OCR CCS=1),
+-- CMD17 single-block read, CMD24 single-block write with data
+-- response + busy bytes, CRC7 checked on commands, CRC16 checked
+-- on write data (and generated on read data), R1 address error
+-- past capacity.  Initial contents are the golden model's pattern
+-- (byte = 0xA5 + 31*LBA + 7*offset); written blocks overlay it.
 --
 -- Generics: PROG_FILE one 8-hex-digit word per line loaded at 0;
 -- INPUT_FILE one 2-hex-digit byte per line (UART RX queue, may be empty);
 -- OUTPUT_FILE written at halt/timeout; MAX_CYCLES post-reset cycle limit;
--- GPIO_IN external GPIO pin levels (buttons) for pins not driven.
+-- GPIO_IN external GPIO pin levels (buttons) for pins not driven;
+-- SD_PRESENT 0 = empty slot (MISO stuck high), SD_BLOCKS card size
+-- in 512-byte blocks (also passed to the SoC CAPACITY register).
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -26,7 +36,9 @@ entity tb_f64 is
     MAX_CYCLES  : natural := 100000;
     EXT_IRQ_CYCLE : integer := -1; -- >=0: assert irq_external from this
                                    -- post-reset cycle on (test hook)
-    GPIO_IN       : natural := 0   -- external GPIO input pin levels
+    GPIO_IN       : natural := 0;  -- external GPIO input pin levels
+    SD_PRESENT    : natural := 1;  -- 0 = empty SD slot
+    SD_BLOCKS     : natural := 1024  -- modelled card blocks (512 B)
   );
 end entity tb_f64;
 
@@ -105,9 +117,120 @@ architecture sim of tb_f64 is
   signal uart_rx_ready : std_logic := '0';
   signal gpio_out_s, gpio_oe_s : std_logic_vector(31 downto 0)
     := (others => '0');
+  signal sd_cs_n_s, sd_sck_s, sd_mosi_s, sd_miso_s : std_logic := '1';
+  signal sd_reads_r, sd_writes_r : natural := 0;
   signal dbg_reg_addr : std_logic_vector(4 downto 0) := (others => '0');
   signal dbg_ic_hits, dbg_ic_misses, dbg_dc_hits, dbg_dc_misses
     : std_logic_vector(63 downto 0) := (others => '0');
+
+  -- Behavioural SD card storage: pattern-filled until a block is
+  -- written, then the written bytes overlay it (DECISIONS #19).
+  type sd_card_pt is protected
+    procedure write_byte(lba : natural; idx : natural;
+                         v : std_logic_vector(7 downto 0));
+    procedure mark_written(lba : natural);
+    impure function read_byte(lba : natural; idx : natural)
+      return std_logic_vector;
+  end protected sd_card_pt;
+  type sd_card_pt is protected body
+    type mem_t is array (0 to SD_BLOCKS * 512 - 1)
+      of std_logic_vector(7 downto 0);
+    type written_t is array (0 to SD_BLOCKS - 1) of boolean;
+    variable mem : mem_t := (others => (others => '0'));
+    variable written : written_t := (others => false);
+    procedure write_byte(lba : natural; idx : natural;
+                         v : std_logic_vector(7 downto 0)) is
+    begin
+      if lba < SD_BLOCKS and idx < 512 then
+        mem(lba * 512 + idx) := v;
+      end if;
+    end procedure;
+    procedure mark_written(lba : natural) is
+    begin
+      if lba < SD_BLOCKS then written(lba) := true; end if;
+    end procedure;
+    impure function read_byte(lba : natural; idx : natural)
+      return std_logic_vector is
+    begin
+      if lba < SD_BLOCKS and written(lba) then
+        return mem(lba * 512 + idx);
+      else
+        -- golden model sd_pattern_byte(lba, idx)
+        return std_logic_vector(
+          to_unsigned((16#A5# + lba * 31 + idx * 7) mod 256, 8));
+      end if;
+    end function;
+  end protected body sd_card_pt;
+
+  -- Card-to-controller byte queue (responses/data); empty = 0xFF.
+  type sd_queue_pt is protected
+    procedure push(v : unsigned(7 downto 0));
+    procedure clear;
+    impure function pop return unsigned;
+  end protected sd_queue_pt;
+  type sd_queue_pt is protected body
+    type q_t is array (0 to 1023) of unsigned(7 downto 0);
+    variable q : q_t := (others => (others => '1'));
+    variable head_v, tail_v, count_v : natural := 0;
+    procedure push(v : unsigned(7 downto 0)) is
+    begin
+      if count_v < 1024 then
+        q(tail_v) := v;
+        tail_v := (tail_v + 1) mod 1024;
+        count_v := count_v + 1;
+      end if;
+    end procedure;
+    procedure clear is
+    begin
+      head_v := 0; tail_v := 0; count_v := 0;
+    end procedure;
+    impure function pop return unsigned is
+      variable v : unsigned(7 downto 0);
+    begin
+      if count_v = 0 then
+        return x"FF";
+      end if;
+      v := q(head_v);
+      head_v := (head_v + 1) mod 1024;
+      count_v := count_v - 1;
+      return v;
+    end function;
+  end protected body sd_queue_pt;
+
+  shared variable sd_card_mem : sd_card_pt;
+  shared variable sd_queue : sd_queue_pt;
+
+  function sd_crc7(cmd : unsigned(7 downto 0); arg : unsigned(31 downto 0))
+    return unsigned is
+    variable data : unsigned(39 downto 0);
+    variable crc  : unsigned(6 downto 0) := (others => '0');
+    variable inv  : std_logic;
+  begin
+    data := (x"40" or cmd) & arg;
+    for i in 39 downto 0 loop
+      inv := data(i) xor crc(6);
+      crc := crc(5 downto 0) & '0';
+      if inv = '1' then
+        crc := crc xor "0001001";
+      end if;
+    end loop;
+    return crc;
+  end function;
+
+  function sd_crc16(crc : unsigned(15 downto 0);
+                    byte_v : unsigned(7 downto 0))
+    return unsigned is
+    variable c : unsigned(15 downto 0) := crc;
+  begin
+    for i in 7 downto 0 loop
+      if (c(15) xor byte_v(i)) = '1' then
+        c := (c(14 downto 0) & '0') xor x"1021";
+      else
+        c := c(14 downto 0) & '0';
+      end if;
+    end loop;
+    return c;
+  end function;
 
   function hexval(c : character) return integer is
   begin
@@ -163,6 +286,7 @@ begin
   uart_rx_ready <= '1' when rx_idx_r < rx_count_r else '0';
 
   soc : entity work.f64_soc
+    generic map (SD_BLOCKS => SD_BLOCKS)
     port map (
       clk => clk, rst => rst,
       bus_addr => dmem_addr, bus_wdata => dmem_wdata,
@@ -172,8 +296,214 @@ begin
       irq_software => soc_irq_sw, irq_timer => soc_irq_timer,
       irq_external => soc_irq_ext,
       gpio_in => std_logic_vector(to_unsigned(GPIO_IN, 32)),
-      gpio_out => gpio_out_s, gpio_oe => gpio_oe_s
+      gpio_out => gpio_out_s, gpio_oe => gpio_oe_s,
+      sd_cs_n => sd_cs_n_s, sd_sck => sd_sck_s,
+      sd_mosi => sd_mosi_s, sd_miso => sd_miso_s
     );
+
+  -- Behavioural SD card, SPI mode 0 (DECISIONS #19): MOSI sampled
+  -- on SCK rising, MISO advanced on SCK falling.  Byte protocol:
+  -- 6-byte commands (CRC7 checked), R1 after one 0xFF delay byte,
+  -- CMD8/CMD58 4 extra bytes, CMD17 data token + 512 + CRC16,
+  -- CMD24 token + 512 + CRC16 in, data response + busy zeros out.
+  -- CS high resynchronises (queue cleared, partial byte dropped).
+  sd_card_model : process(sd_sck_s, sd_cs_n_s)
+    type in_state_t is (EXPECT_CMD, EXPECT_TOKEN, EXPECT_DATA,
+                        EXPECT_CRC);
+    type byte_arr6 is array (0 to 5) of unsigned(7 downto 0);
+    type byte_arr512 is array (0 to 511) of unsigned(7 downto 0);
+    variable in_state : in_state_t := EXPECT_CMD;
+    variable ready_v : boolean := false;
+    variable app_cmd_v : boolean := false;
+    variable acmd41_tries_v : natural := 0;
+    variable in_shift : unsigned(7 downto 0) := (others => '1');
+    variable in_bits : natural range 0 to 8 := 0;
+    variable out_byte : unsigned(7 downto 0) := (others => '1');
+    variable out_bit : natural range 0 to 8 := 0;
+    variable cmd_bytes : byte_arr6 := (others => (others => '0'));
+    variable cmd_idx : natural range 0 to 6 := 0;
+    variable data_buf : byte_arr512 := (others => (others => '0'));
+    variable data_idx : natural range 0 to 512 := 0;
+    variable data_lba : natural := 0;
+    variable crc_v : unsigned(15 downto 0) := (others => '0');
+    variable crc_rx_v : unsigned(15 downto 0) := (others => '0');
+    variable byte_v : unsigned(7 downto 0);
+    variable cmd_v : unsigned(7 downto 0);
+    variable arg_v : unsigned(31 downto 0);
+    variable r1_v : unsigned(7 downto 0);
+  begin
+    if SD_PRESENT = 0 then
+      sd_miso_s <= '1';                    -- empty slot
+    elsif rising_edge(sd_cs_n_s) then
+      sd_queue.clear;
+      in_state := EXPECT_CMD;
+      in_bits := 0;
+      cmd_idx := 0;
+      sd_miso_s <= '1';
+    elsif falling_edge(sd_cs_n_s) then
+      in_bits := 0;
+      cmd_idx := 0;
+      in_state := EXPECT_CMD;
+      out_byte := sd_queue.pop;
+      out_bit := 0;
+      sd_miso_s <= out_byte(7);
+    elsif sd_cs_n_s = '0' and rising_edge(sd_sck_s) then
+      in_shift := in_shift(6 downto 0) & sd_mosi_s;
+      in_bits := in_bits + 1;
+      if in_bits = 8 then
+        in_bits := 0;
+        byte_v := in_shift;
+        case in_state is
+          when EXPECT_CMD =>
+            cmd_bytes(cmd_idx) := byte_v;
+            cmd_idx := cmd_idx + 1;
+            if cmd_idx = 6 then
+              cmd_idx := 0;
+              cmd_v := cmd_bytes(0) and x"3F";
+              arg_v := cmd_bytes(1) & cmd_bytes(2)
+                       & cmd_bytes(3) & cmd_bytes(4);
+              r1_v := (others => '0');
+              if cmd_bytes(5) /= (sd_crc7(cmd_v, arg_v) & '1') then
+                r1_v := r1_v or x"08";     -- CRC error
+              end if;
+              sd_queue.push(x"FF");        -- Ncr delay byte
+              if cmd_v = 0 then           -- CMD0: go idle
+                ready_v := false;
+                app_cmd_v := false;
+                acmd41_tries_v := 0;
+                sd_queue.push(r1_v or x"01");
+              elsif cmd_v = 8 then        -- CMD8: voltage/pattern
+                sd_queue.push(r1_v or x"01");
+                sd_queue.push(x"00");
+                sd_queue.push(x"00");
+                sd_queue.push(x"01");
+                sd_queue.push(x"AA");
+              elsif cmd_v = 55 then       -- CMD55: app command next
+                app_cmd_v := true;
+                if ready_v then
+                  sd_queue.push(r1_v);
+                else
+                  sd_queue.push(r1_v or x"01");
+                end if;
+              elsif cmd_v = 41 and app_cmd_v then
+                app_cmd_v := false;
+                acmd41_tries_v := acmd41_tries_v + 1;
+                if acmd41_tries_v >= 2 then
+                  ready_v := true;
+                  sd_queue.push(r1_v);
+                else
+                  sd_queue.push(r1_v or x"01");
+                end if;
+              elsif cmd_v = 58 then       -- CMD58: OCR, CCS=1
+                if ready_v then
+                  sd_queue.push(r1_v);
+                  sd_queue.push(x"C0");
+                  sd_queue.push(x"FF");
+                  sd_queue.push(x"80");
+                  sd_queue.push(x"00");
+                else
+                  sd_queue.push(r1_v or x"01");
+                  sd_queue.push(x"00");
+                  sd_queue.push(x"00");
+                  sd_queue.push(x"00");
+                  sd_queue.push(x"00");
+                end if;
+              elsif cmd_v = 16 then       -- CMD16: block length
+                if not ready_v then
+                  sd_queue.push(r1_v or x"01");
+                elsif arg_v /= 512 then
+                  sd_queue.push(r1_v or x"40");
+                else
+                  sd_queue.push(r1_v);
+                end if;
+              elsif cmd_v = 17 then       -- CMD17: read block
+                if not ready_v then
+                  sd_queue.push(r1_v or x"01");
+                elsif arg_v >= SD_BLOCKS then
+                  sd_queue.push(r1_v or x"20");  -- address error
+                else
+                  sd_queue.push(r1_v);
+                  sd_queue.push(x"FF");
+                  sd_queue.push(x"FE");
+                  crc_v := (others => '0');
+                  for i in 0 to 511 loop
+                    byte_v := unsigned(sd_card_mem.read_byte(
+                      to_integer(arg_v), i));
+                    sd_queue.push(byte_v);
+                    crc_v := sd_crc16(crc_v, byte_v);
+                  end loop;
+                  sd_queue.push(crc_v(15 downto 8));
+                  sd_queue.push(crc_v(7 downto 0));
+                  sd_reads_r <= sd_reads_r + 1;
+                end if;
+              elsif cmd_v = 24 then       -- CMD24: write block
+                if not ready_v then
+                  sd_queue.push(r1_v or x"01");
+                elsif arg_v >= SD_BLOCKS then
+                  sd_queue.push(r1_v or x"20");
+                else
+                  sd_queue.push(r1_v);
+                  data_lba := to_integer(arg_v);
+                  in_state := EXPECT_TOKEN;
+                end if;
+              else                         -- illegal command
+                if ready_v then
+                  sd_queue.push(r1_v or x"04");
+                else
+                  sd_queue.push(r1_v or x"05");
+                end if;
+                app_cmd_v := false;
+              end if;
+            end if;
+          when EXPECT_TOKEN =>
+            if byte_v = x"FE" then
+              data_idx := 0;
+              crc_v := (others => '0');
+              in_state := EXPECT_DATA;
+            end if;                        -- 0xFF gap bytes ignored
+          when EXPECT_DATA =>
+            data_buf(data_idx) := byte_v;
+            crc_v := sd_crc16(crc_v, byte_v);
+            data_idx := data_idx + 1;
+            if data_idx = 512 then
+              data_idx := 0;
+              crc_rx_v := (others => '0');
+              in_state := EXPECT_CRC;
+            end if;
+          when EXPECT_CRC =>
+            crc_rx_v := crc_rx_v(7 downto 0) & byte_v;
+            data_idx := data_idx + 1;
+            if data_idx = 2 then
+              data_idx := 0;
+              in_state := EXPECT_CMD;
+              sd_queue.push(x"FF");
+              if crc_rx_v = crc_v then
+                for i in 0 to 511 loop
+                  sd_card_mem.write_byte(
+                    data_lba, i, std_logic_vector(data_buf(i)));
+                end loop;
+                sd_card_mem.mark_written(data_lba);
+                sd_queue.push(x"E5");      -- data accepted
+                sd_queue.push(x"00");      -- busy while programming
+                sd_queue.push(x"00");
+                sd_queue.push(x"00");
+                sd_queue.push(x"00");
+                sd_writes_r <= sd_writes_r + 1;
+              else
+                sd_queue.push(x"EB");      -- CRC error, rejected
+              end if;
+            end if;
+        end case;
+      end if;
+    elsif sd_cs_n_s = '0' and falling_edge(sd_sck_s) then
+      out_bit := out_bit + 1;
+      if out_bit = 8 then
+        out_bit := 0;
+        out_byte := sd_queue.pop;
+      end if;
+      sd_miso_s <= out_byte(7 - out_bit);
+    end if;
+  end process sd_card_model;
 
   -- combinational instruction read
   imem_read : process(imem_addr, ram_version_r)
@@ -349,6 +679,10 @@ begin
     write(l, string'("GPIO_OUT ") & hex64(x"00000000" & gpio_out_s));
     writeline(out_f, l);
     write(l, string'("GPIO_OE ") & hex64(x"00000000" & gpio_oe_s));
+    writeline(out_f, l);
+    write(l, string'("SD_READS ") & integer'image(sd_reads_r));
+    writeline(out_f, l);
+    write(l, string'("SD_WRITES ") & integer'image(sd_writes_r));
     writeline(out_f, l);
     for i in 0 to 31 loop
       dbg_reg_addr <= std_logic_vector(to_unsigned(i, 5));

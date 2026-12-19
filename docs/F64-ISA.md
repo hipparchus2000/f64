@@ -458,10 +458,17 @@ for Jeff, simulation slice) adds the SoC map: timer/RTC
 `0x10001000`, GPIO (out/oe/in/irq mask+status/set/clear) at
 `0x10002000`, a PLIC-like external interrupt controller
 (priorities, pending, four contexts shaped with claim/complete,
-hart/context 0 wired; source 1 = UART RX, 2 = GPIO) at
-`0x10003000`, and a read-only boot-ROM header stub at
-`0x0F000000` (fetch faults; no ROM image yet). Registers are
-8-byte slots accessed exactly at their base (size 1/2/4/8);
+hart/context 0 wired; source 1 = UART RX, 2 = GPIO, 3 = SD
+ready) at `0x10003000`, and a read-only boot-ROM header stub at
+`0x0F000000` (fetch faults; no ROM image yet). Stage 6b
+(DECISIONS #19, flagged for Jeff) adds an SD-over-SPI controller
+at `0x10005000`: write-only control (INIT/READ/WRITE commands),
+status (BUSY/DONE/ERROR, write-1-to-clear), LBA, IRQ enable,
+capacity, clock divider, and a 512-byte sector buffer window at
++0x200; commands complete asynchronously (poll, IRQ via PLIC
+source 3, or WFI). Registers are
+8-byte slots accessed exactly at their base (size 1/2/4/8),
+except the SD buffer window (aligned accesses anywhere inside);
 loads return low bytes, stores merge low bytes; read-only
 registers fault on store, write-only on load, undefined offsets
 access-fault. Aligned accesses only. The board/DDR map remains
@@ -526,8 +533,8 @@ when `sstatus.SIE` and `sie & sip` (model: dispatch must be enabled):
 `mtimecmp[0]`; both compares reset to 2⁶⁴−1 so neither can fire
 before software arms it — the LenaOS scheduler tick and the
 appliance's wake-up), **external** (PLIC-like SoC controller,
-claim/complete via MMIO, DECISIONS #17; UART RX and GPIO sources
-in the Stage 6a slice, Ethernet/SD later), **software** (SoC
+claim/complete via MMIO, DECISIONS #17; UART RX, GPIO and SD
+ready sources in the Stage 6a/6b slices, Ethernet later), **software** (SoC
 `msip[0]`, the future SMP IPI; single-core it is a self-interrupt
 mechanism). Enables in `sie`, pending in `sip`, global gate
 `sstatus.SIE`. Priority when several are pending: external > timer >
@@ -690,6 +697,7 @@ encoding around its current internals.
 | PMP (8 regions, TOR/NAPOT, lock) | specified | **implemented** | n/a (CSR writes) |
 | UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | predefined symbols |
 | SoC timer/GPIO/PLIC/boot-ROM header (Stage 6a) | specified (DECISIONS #17) | **implemented** | predefined symbols |
+| SD-over-SPI controller (Stage 6b) | specified (DECISIONS #19) | **implemented** | predefined symbols |
 | Scalar FP (§7) | specified | **implemented** (Stage 4a) | **implemented** |
 | SIMD (§8) | specified | **implemented** (Stage 4b) | **implemented** |
 | Atomics, crypto | specified | trap illegal (later stages) | reject mnemonic |
@@ -725,5 +733,7 @@ and flagged for Jeff. Summary:
 
 Implementation-stage corners are recorded the same way:
 #12 caches, #13 OOO rename/serialisation, #14 scalar FP,
-#15 SIMD, #16 paging/TLB, #17 Stage 6a SoC MMIO map — all in
-`docs/DECISIONS.md`, flagged for Jeff.
+#15 SIMD, #16 paging/TLB, #17 Stage 6a SoC MMIO map, #18
+inference-before-blitter spine order (Jeff), #19 Stage 6b
+SD-over-SPI — all in `docs/DECISIONS.md`, flagged for Jeff
+except #18, which is Jeff's own call.

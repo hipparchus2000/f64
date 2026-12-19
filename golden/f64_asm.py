@@ -46,10 +46,11 @@ Syntax:
             .align 4
 
 Registers: r0..r31, or ABI names zero ra sp gp tp fp s0..s11 a0..a7
-t0..t6 (see F64-ISA.md section 3 for the ABI).  Stage 6a SoC addresses
-are predefined symbols (uart_data, timer_base, mtime, mtimecmp0,
-gpio_base, gpio_out, plic_base, plic_claim0, bootrom_base, ...;
-DECISIONS #17), usable in li and label arithmetic.
+t0..t6 (see F64-ISA.md section 3 for the ABI).  Stage 6a/6b SoC
+addresses are predefined symbols (uart_data, timer_base, mtime,
+mtimecmp0, gpio_base, gpio_out, plic_base, plic_claim0,
+bootrom_base, sd_base, sd_control, sd_status, sd_lba, sd_buffer,
+...; DECISIONS #17/#19), usable in li and label arithmetic.
 """
 
 import ast
@@ -68,7 +69,10 @@ from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
                        GPIO_OE, GPIO_IN, GPIO_IRQ_MASK, GPIO_IRQ_STATUS,
                        GPIO_OUT_SET, GPIO_OUT_CLEAR, PLIC_BASE,
                        PLIC_PRIORITY, PLIC_PENDING, PLIC_ENABLE,
-                       PLIC_THRESHOLD, PLIC_CLAIM, BOOTROM_BASE)
+                       PLIC_THRESHOLD, PLIC_CLAIM, BOOTROM_BASE,
+                       SD_BASE, SD_CONTROL, SD_STATUS, SD_LBA,
+                       SD_IRQ_ENABLE, SD_CAPACITY, SD_CLK_DIV,
+                       SD_BUFFER)
 
 ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
        "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
@@ -76,7 +80,8 @@ ABI.update({f"a{i}": 10 + i for i in range(8)})        # a0..a7 = r10..r17
 ABI.update({f"s{i}": 16 + i for i in range(2, 12)})    # s2..s11 = r18..r27
 ABI.update({f"t{i}": 25 + i for i in range(3, 7)})     # t3..t6 = r28..r31
 
-# Predefined SoC symbols (Stage 6a, DECISIONS #17): usable anywhere a
+# Predefined SoC symbols (Stage 6a/6b, DECISIONS #17/#19): usable
+# anywhere a
 # label/constant is, including `li rd, gpio_base` and `ld rd,
 # plic_claim0-plic_base(r1)`-style offsets via label arithmetic.
 # Reserved names: defining a label with one of these is an error.
@@ -89,6 +94,10 @@ PREDEFINED = {
     "gpio_out_clear": GPIO_OUT_CLEAR,
     "plic_base": PLIC_BASE, "plic_pending": PLIC_PENDING,
     "bootrom_base": BOOTROM_BASE,
+    "sd_base": SD_BASE, "sd_control": SD_CONTROL,
+    "sd_status": SD_STATUS, "sd_lba": SD_LBA,
+    "sd_irq_enable": SD_IRQ_ENABLE, "sd_capacity": SD_CAPACITY,
+    "sd_clk_div": SD_CLK_DIV, "sd_buffer": SD_BUFFER,
 }
 for _h in range(4):
     PREDEFINED[f"msip{_h}"] = MSIP[_h]
@@ -1164,6 +1173,37 @@ def self_test():
         check(False, "should reject redefining a SoC symbol")
     except AsmError:
         check(True, "rejects redefining a SoC symbol")
+
+    # Stage 6b SD symbols (DECISIONS #19): INIT + CMD17 through the
+    # assembler into the model (commands complete functionally).
+    cpu, labels, res = _run("""
+            li   t0, sd_base
+            li   a0, 1
+            sd   a0, sd_control-sd_base(t0)
+            ld   a1, sd_status-sd_base(t0)
+            ld   a2, sd_capacity-sd_base(t0)
+            li   a0, 3
+            sd   a0, sd_lba-sd_base(t0)
+            li   a0, 2
+            sd   a0, sd_control-sd_base(t0)
+            li   t1, sd_buffer
+            lbu  a3, 0(t1)
+            lbu  a4, 511(t1)
+            ebreak
+    """)
+    check(res == "ebreak" and cpu.regs[11] & 0x1A == 0x1A,
+          "SD symbols: init done/ready/ccs via assembler")
+    check(cpu.regs[12] == 1024, "SD symbols: capacity via assembler")
+    check(cpu.regs[13] == (0xA5 + 3 * 31) & 0xFF
+          and cpu.regs[14] == (0xA5 + 3 * 31 + 511 * 7) & 0xFF,
+          "SD symbols: CMD17 pattern bytes via assembler")
+    check(labels["sd_buffer"] == 0x10005200,
+          "SD symbols in label map")
+    try:
+        assemble("sd_base: nop")
+        check(False, "should reject redefining an SD symbol")
+    except AsmError:
+        check(True, "rejects redefining an SD symbol")
 
     print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
     return n

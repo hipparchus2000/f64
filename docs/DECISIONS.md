@@ -803,3 +803,72 @@ if he wants it otherwise.
   8 randomised paging programs / 4,396 commits (both extended
   with LR/SC/AMO) plus 8 SoC randomised / 4,160 commits, all
   trace-exact against the golden model.
+
+## #22 BSP slice (19 Dec 2026, flagged for Jeff)
+
+Jeff's sequence alloc → **BSP** → Stage 6 remainder → LenaOS
+compiling (pause before the inference accelerator). BSP crate
+`bsp/` in this repo (hardware contract with the ISA/SoC docs;
+toolchain gate `hello-bsp/` and later LenaOS consume by path),
+gate-verified on the golden model: exact UART, instret 319863,
+5 traps (1 external dispatch claiming 4,5,3,1 by priority,
+3 timer ticks, 1 ECALL recorded+skipped). Regressions gates
+1/2/3/atomic/alloc re-pass.
+
+- **Boot/trap/CSR shim in assembly** (`bsp/boot.s`, assembled by
+  `golden/f64_asm.py`, placed at 0x1000 by the flat linker with
+  layout constants substituted as fixed lui+addi pairs): cg_clif
+  `asm!()` cannot emit f64 yet, and CSR numbers are instruction
+  immediates. Sets sp/gp/tp, `sstatus.FS/VS=1`, `stvec`,
+  `sscratch` trap stack, zeroes BSS (proven against pre-dirtied
+  RAM; image truncated before BSS — cranelift-object emits zero
+  statics as PROGBITS, so the linker reclassifies all-zero
+  writeable sections without inbound relocs as BSS), calls Rust
+  `_start`, clears `stvec` so the harness `ebreak` halts.
+  `.data` relocation copy not needed in simulation (load == run
+  address); ROM/XIP board image adds it. *Flagged: shim shape
+  until f64 inline asm lands.*
+- **Simulation memory map** (`bsp::memmap`): image < 0x200000,
+  heap 0x200000 + 256 KiB, tp 0x3d0000, trap stack top
+  0x3e0000, stack top 0x3f0000, RAM 16 MiB in the gate.
+  *Flagged: all of it — board/DDR decision in Stage 6 remainder.
+  RTL testbench RAM is 256 KiB, so no GHDL run of the 742 KB
+  gate image this slice.*
+- **Drivers**: UART fmt::Write/RX, timer, GPIO, PLIC
+  claim/complete, SD INIT/READ/WRITE polling + async start,
+  PS/2 byte FIFOs — thin volatile MMIO over #17/#19/#20.
+- **Trap policy**: dispatcher routes PLIC sources into fixed
+  SPSC rings, timer tick+rearm, software IRQ clear, ECALL
+  recorded+skipped, other exceptions recorded then halt.
+  **No alloc, no FP/vector in handlers** (allocator lock not
+  interrupt-reentrant; shim saves integer registers only).
+  Nested traps unsupported. *Flagged: fatal-exception policy is
+  LenaOS's to replace.*
+- **Heap**: alloc-slice free-list allocator moved into the BSP
+  over the fixed memmap arena; app declares the
+  `#[global_allocator]` static.
+
+## #23 Rust emulator after LenaOS compiling (Jeff, 19 Dec 2026)
+
+Jeff: *"yes port golden model to rust. But after porting lenaOS
+I think. I suppose it just ends up being another release on
+LenaOS but with it's own emulator. in fact i don't mind which
+project it is in."*
+
+- **What.** Port the Python golden model to Rust as a fast
+  functional emulator: QEMU-like machine definition, devices per
+  the DECISIONS memory maps (#17/#19/#20 and Stage 6 remainder),
+  framebuffer display once HDMI lands, disk images, monitor/debug
+  interface as needed. Not a JIT and not an upstream QEMU target
+  unless performance later demands it; functional speed first.
+- **Sequence.** BSP → Stage 6 remainder (HDMI/Ethernet/DDR/audio/
+  boot ROM) → LenaOS compiling → **Rust emulator** → pause before
+  the inference accelerator, unchanged. The emulator is the
+  LenaOS-on-f64 development platform before FPGA hardware.
+- **Packaging.** A LenaOS release variant with its own emulator:
+  boot LenaOS-on-f64 in a window. Project home undecided — Jeff
+  does not mind; suggested split is emulator core in this repo,
+  release packaging in LenaOS.
+- **Correctness.** The Python golden model remains the reference
+  until the Rust port is trace-diffed against it; no semantic
+  divergence by construction.

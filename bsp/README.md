@@ -1,0 +1,62 @@
+# f64 BSP — board support package (simulation SoC)
+
+Rust `no_std` crate for the f64 SoC simulation map
+(DECISIONS #17/#19/#20/#21), plus `boot.s`, the hand-assembled
+boot/trap/CSR shim. Gate-verified 19 Dec 2026 on the golden model
+(toolchain `hello-bsp/`, exact UART, instret 319863).
+
+## Why here, why assembly
+
+The BSP lives in this repo because the hardware contract belongs
+with the ISA/SoC docs; the toolchain gate crate and later LenaOS
+consume it by path dependency. `boot.s` is assembly because
+cg_clif `asm!()` emits text for an external riscv-shaped assembler
+and cannot produce f64 instructions yet — boot stack setup, trap
+entry and CSR access (CSR numbers are instruction immediates)
+therefore live in a shim assembled by `golden/f64_asm.py` and
+placed by the flat linker. Everything else is Rust.
+
+## Contents
+
+- `memmap` — simulation RAM layout: image < 0x200000, heap
+  0x200000..0x240000 (256 KiB), tp page 0x3d0000, trap stack top
+  0x3e0000, stack top 0x3f0000; MMIO bases per #17/#19/#20.
+  Flagged simulation choices, not a frozen board ABI.
+- `uart` — TX/RX + `core::fmt::Write` (`uprintln!` macro).
+- `timer` — mtime/mtimecmp/msip (hart 0 wired).
+- `gpio` — out/oe/in/irq-mask/status/set/clear.
+- `plic` — priority/enable/threshold/claim/complete, sources
+  1 UART, 2 GPIO, 3 SD, 4 PS/2 kbd, 5 PS/2 mouse.
+- `sd` — INIT/READ/WRITE polling driver, 512-byte blocks,
+  buffer-window PIO, async `start_read` for IRQ completion.
+- `ps2` — keyboard/mouse byte FIFOs, overflow W1C, IRQ enable.
+- `csr` — supervisor CSR wrappers over the shim; interrupt
+  enable/disable.
+- `trap` — dispatcher called from the shim: external IRQ claim
+  loop routing into fixed SPSC rings (UART/PS2), timer tick +
+  rearm, software IRQ clear, ECALL recorded and skipped, other
+  exceptions recorded then halt. **No alloc and no FP/vector in
+  handlers** (allocator lock is not interrupt-reentrant; shim
+  saves integer registers only).
+- `heap` — `GlobalAlloc` over the fixed memmap arena,
+  address-ordered first-fit with splitting/coalescing.
+
+## Boot contract
+
+Reset S mode, RAM at 0. Shim `_boot_entry` sets sp/gp/tp,
+`sstatus.FS/VS=1`, `stvec`, `sscratch` (trap stack), zeroes BSS,
+calls Rust `_start`, clears `stvec`, returns to the harness stub
+whose `ebreak` halts. `.data` needs no relocation copy in
+simulation (load == run address); a ROM/XIP board image adds
+that copy in the shim. Nested traps are not supported (SIE
+clears on entry; handler must not fault).
+
+## Limits
+
+- Golden-model verified only. RTL testbench RAM is 256 KiB —
+  the 742 KB gate image plus heap/stack do not fit; an RTL run
+  needs the Stage 6 remainder DDR/RAM sizing decision.
+- Single hart (map shapes four), no paging/PMP setup yet
+  (LenaOS kernel milestone), no DMA anywhere, SD single-block
+  PIO, PS/2 wire protocol is FPGA-stage.
+- Heap fixed 256 KiB, align ≤ 4096, OOM/panic spin in the app.

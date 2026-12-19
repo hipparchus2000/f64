@@ -763,6 +763,6 @@ Implementation-stage corners are recorded the same way:
 inference-before-blitter spine order (Jeff), #19 Stage 6b
 SD-over-SPI, #20 Stage 6c PS/2, #21 atomics, #24 DDR/RAM
 sizing, #25 HDMI display, #26 boot ROM, #27 Ethernet
-MAC — all in
+MAC, #28 audio I2S/PCM — all in
 `docs/DECISIONS.md`, flagged for Jeff except #18, which is
 Jeff's own call.

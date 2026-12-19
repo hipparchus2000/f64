@@ -55,6 +55,15 @@
 --              MII pins + PHY are FPGA-stage).  TX streams
 --              asynchronously: TX_BUSY duration timing-dependent
 --              like SD BUSY, completion state exact.
+--   0x1000B000 audio I2S/PCM (DECISIONS #28): standalone PCM
+--              controller (not HDMI audio), 2048-byte circular
+--              TX buffer window +0x800, COMMIT frame count,
+--              TOTAL frames (0=continuous), RATE (48k default)/
+--              FORMAT (S16 stereo default, S16/U8 mono/stereo)/
+--              WATERMARK latched at CTRL.enable start, 1 frame/
+--              clock out aud_* (valid+data+len), silence+underrun
+--              counter on empty, done/underrun/error W1C, PLIC
+--              source 8 = low|done|underrun|error enabled.
 --   0x20000000 boot ROM (moved #24; Stage 6f #26): generated image
 --              (rtl/f64_bootrom_pkg.vhd, identical bytes to the
 --              golden model), reset vector at base, header v2 at
@@ -139,7 +148,13 @@ entity f64_soc is
     eth_rx_last  : in std_logic;
     eth_tx_data  : out std_logic_vector(7 downto 0);
     eth_tx_valid : out std_logic;
-    eth_tx_last  : out std_logic
+    eth_tx_last  : out std_logic;
+    -- Audio PCM frame stream (DECISIONS #28): 1 frame/clock,
+    -- low aud_len bytes of aud_data are the frame (I2S pins +
+    -- codec are FPGA-stage; TB peer captures exact bytes)
+    aud_data  : out std_logic_vector(31 downto 0);
+    aud_valid : out std_logic;
+    aud_len   : out std_logic_vector(2 downto 0)
   );
 end entity f64_soc;
 
@@ -162,6 +177,7 @@ architecture rtl of f64_soc is
   constant DDR_BASE     : u64 := x"0000000010007000";
   constant DISP_BASE    : u64 := x"0000000010008000";
   constant ETH_BASE     : u64 := x"0000000010009000";
+  constant AUDIO_BASE   : u64 := x"000000001000B000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
@@ -289,6 +305,28 @@ architecture rtl of f64_soc is
   signal eth_rx_active_r, eth_rx_drop_r : std_logic := '0';
   signal eth_rx_count_r : natural range 0 to 4095 := 0;
   signal eth_rx_crc_r   : u32 := (others => '1');
+  -- Stage 6h audio (DECISIONS #28): circular PCM FIFO in window.
+  type aud_buf_t is array (0 to 2047) of unsigned(7 downto 0);
+  signal aud_irq_en_r  : u32 := (others => '0');
+  signal aud_rate_r    : u32 := to_unsigned(48000, 32);
+  signal aud_format_r  : u32 := (others => '0');  -- S16 stereo
+  signal aud_total_r   : u32 := (others => '0');  -- 0 = continuous
+  signal aud_wm_r      : u32 := to_unsigned(64, 32);
+  signal aud_buf_r     : aud_buf_t := (others => (others => '0'));
+  signal aud_level_r   : natural range 0 to 2048 := 0;
+  signal aud_head_r    : natural range 0 to 2047 := 0;
+  signal aud_tail_r    : natural range 0 to 2047 := 0;
+  signal aud_running_r : std_logic := '0';
+  signal aud_done_r, aud_underrun_r, aud_error_r : std_logic := '0';
+  signal aud_played_r, aud_underruns_r, aud_errors_r : u32
+    := (others => '0');
+  signal aud_lat_format_r : u32 := (others => '0');
+  signal aud_lat_total_r  : u32 := (others => '0');
+  signal aud_lat_wm_r     : u32 := to_unsigned(64, 32);
+  signal aud_remain_r     : u32 := (others => '0');
+  signal aud_data_r  : unsigned(31 downto 0) := (others => '0');
+  signal aud_valid_r : std_logic := '0';
+  signal aud_len_r   : unsigned(2 downto 0) := (others => '0');
 
   -- SD command CRC7 (poly x^7+x^3+1) over the 5 command bytes.
   function sd_crc7(cmd : unsigned(7 downto 0); arg : u32)
@@ -364,6 +402,30 @@ architecture rtl of f64_soc is
     return end_v <= to_unsigned(ram, 64);
   end function;
 
+  -- Audio format frame bytes / validity (DECISIONS #28), mirroring
+  -- the golden model: formats 0..3 = 4/2/2/1 bytes, rate in set,
+  -- watermark within capacity.
+  function aud_frame_bytes(fmt : u32) return natural is
+  begin
+    case to_integer(fmt) is
+      when 0 => return 4;
+      when 1 | 2 => return 2;
+      when 3 => return 1;
+      when others => return 4;
+    end case;
+  end function;
+
+  function aud_cfg_valid(rate, fmt, wm : u32) return boolean is
+  begin
+    if fmt > 3 then return false; end if;
+    if wm > to_unsigned(2048 / aud_frame_bytes(fmt), 32) then
+      return false;
+    end if;
+    return rate = 8000 or rate = 11025 or rate = 16000
+        or rate = 22050 or rate = 32000 or rate = 44100
+        or rate = 48000 or rate = 88200 or rate = 96000;
+  end function;
+
   function reg_slot(addr : u64; base : u64; lo : natural; hi : natural)
     return boolean is
     variable off : u64;
@@ -422,6 +484,9 @@ begin
   eth_tx_data <= std_logic_vector(eth_tx_data_r);
   eth_tx_valid <= eth_tx_valid_r;
   eth_tx_last <= eth_tx_last_r;
+  aud_data <= std_logic_vector(aud_data_r);
+  aud_valid <= aud_valid_r;
+  aud_len <= std_logic_vector(aud_len_r);
   fb_addr <= std_logic_vector(disp_lat_fb_r
              + resize(disp_row_r * disp_lat_stride_r, 64)
              + resize(disp_col_r, 64));
@@ -456,6 +521,7 @@ begin
     variable ctx_v   : integer;
     variable disp_status_v : u32;
     variable eth_status_v : u32;
+    variable aud_status_v : u32;
   begin
     addr := unsigned(bus_addr);
     pins_v := (gpio_out_r and gpio_oe_r)
@@ -492,6 +558,14 @@ begin
         or (eth_irq_en_r(2) = '1' and eth_error_r = '1'))
        and claimed_r(7) = -1 then
       pending_v(7) := '1';
+    end if;
+    if ((aud_irq_en_r(0) = '1' and aud_running_r = '1'
+         and aud_level_r <= to_integer(aud_lat_wm_r))
+        or (aud_irq_en_r(1) = '1' and aud_done_r = '1')
+        or (aud_irq_en_r(2) = '1' and aud_underrun_r = '1')
+        or (aud_irq_en_r(3) = '1' and aud_error_r = '1'))
+       and claimed_r(8) = -1 then
+      pending_v(8) := '1';
     end if;
 
     -- Claim candidate per context: highest priority above threshold
@@ -672,6 +746,47 @@ begin
           rdata_v(i * 8 + 7 downto i * 8) := eth_rx_buf_r(ctx_v + i);
         end if;
       end loop;
+    elsif reg_slot(addr, AUDIO_BASE, 16#00#, 16#70#) then
+      aud_status_v := (others => '0');
+      aud_status_v(0) := aud_running_r;
+      if aud_running_r = '1'
+         and aud_level_r <= to_integer(aud_lat_wm_r) then
+        aud_status_v(1) := '1';                    -- low
+      end if;
+      aud_status_v(2) := aud_done_r;
+      aud_status_v(3) := aud_underrun_r;
+      aud_status_v(4) := aud_error_r;
+      if aud_cfg_valid(aud_rate_r, aud_format_r, aud_wm_r) then
+        aud_status_v(5) := '1';
+      end if;
+      case to_integer(addr - AUDIO_BASE) is
+        when 16#00# =>
+          if aud_running_r = '1' then
+            rdata_v := to_unsigned(1, 64);
+          end if;
+        when 16#08# => rdata_v := resize(aud_status_v, 64);
+        when 16#10# => rdata_v := resize(aud_irq_en_r, 64);
+        when 16#18# => rdata_v := resize(aud_rate_r, 64);
+        when 16#20# => rdata_v := resize(aud_format_r, 64);
+        when 16#28# => rdata_v := resize(aud_total_r, 64);
+        when 16#38# => rdata_v := to_unsigned(aud_level_r, 64);
+        when 16#40# => rdata_v := resize(aud_wm_r, 64);
+        when 16#48# => rdata_v := x"0001000F08000001";  -- CAPS
+        when 16#50# => rdata_v := resize(aud_played_r, 64);
+        when 16#58# => rdata_v := resize(aud_underruns_r, 64);
+        when 16#60# => rdata_v := resize(aud_errors_r, 64);
+        when 16#68# => rdata_v := to_unsigned(aud_head_r, 64);
+        when 16#70# => rdata_v := to_unsigned(aud_tail_r, 64);
+        when others => rdata_v := (others => '0');  -- COMMIT WO
+      end case;
+    elsif addr >= AUDIO_BASE + 16#800#
+          and addr < AUDIO_BASE + 16#1000# then
+      ctx_v := to_integer(addr - AUDIO_BASE - 16#800#);
+      for i in 0 to 7 loop
+        if ctx_v + i < 2048 then
+          rdata_v(i * 8 + 7 downto i * 8) := aud_buf_r(ctx_v + i);
+        end if;
+      end loop;
     else
       hit_v := false;
     end if;
@@ -705,6 +820,18 @@ begin
     variable eth_drop_v   : boolean;
     variable eth_dst_ok_v : boolean;
     variable disp_row_v   : natural;
+    variable aud_run_v    : boolean;
+    variable aud_level_v  : natural range 0 to 2048;
+    variable aud_head_v   : natural range 0 to 2047;
+    variable aud_tail_v   : natural range 0 to 2047;
+    variable aud_done_v, aud_under_v, aud_err_v : std_logic;
+    variable aud_played_v, aud_underruns_v, aud_errors_v : u32;
+    variable aud_lat_fmt_v, aud_lat_total_v, aud_lat_wm_v : u32;
+    variable aud_remain_v : u32;
+    variable aud_fb_v     : natural range 1 to 4;
+    variable aud_cap_v    : natural range 512 to 2048;
+    variable aud_n_v      : u32;
+    variable aud_new_v    : u32;
   begin
     if rising_edge(clk) then
       if rst = '1' then
@@ -768,6 +895,22 @@ begin
         eth_rx_overflow_r <= (others => '0');
         eth_tx_busy_r <= '0'; eth_tx_valid_r <= '0';
         eth_tx_last_r <= '0'; eth_rx_active_r <= '0';
+        aud_irq_en_r <= (others => '0');
+        aud_rate_r <= to_unsigned(48000, 32);
+        aud_format_r <= (others => '0');
+        aud_total_r <= (others => '0');
+        aud_wm_r <= to_unsigned(64, 32);
+        aud_level_r <= 0; aud_head_r <= 0; aud_tail_r <= 0;
+        aud_running_r <= '0';
+        aud_done_r <= '0'; aud_underrun_r <= '0'; aud_error_r <= '0';
+        aud_played_r <= (others => '0');
+        aud_underruns_r <= (others => '0');
+        aud_errors_r <= (others => '0');
+        aud_lat_format_r <= (others => '0');
+        aud_lat_total_r <= (others => '0');
+        aud_lat_wm_r <= to_unsigned(64, 32);
+        aud_remain_r <= (others => '0');
+        aud_valid_r <= '0'; aud_len_r <= (others => '0');
       else
         mtime_r <= mtime_r + 1;          -- write below overrides
         addr := unsigned(bus_addr);
@@ -1131,6 +1274,39 @@ begin
                 end if;
               end loop;
             end if;
+          elsif addr = AUDIO_BASE + 16#10# then
+            aud_irq_en_r <= merge32(aud_irq_en_r, wdata, size)
+                            and x"0000000F";
+          elsif addr = AUDIO_BASE + 16#18# then
+            if aud_running_r = '0' then
+              aud_rate_r <= merge32(aud_rate_r, wdata, size);
+            end if;                 -- running: error in streamer
+          elsif addr = AUDIO_BASE + 16#20# then
+            if aud_running_r = '0' then
+              aud_format_r <= merge32(aud_format_r, wdata, size);
+              if merge32(aud_format_r, wdata, size) /= aud_format_r then
+                aud_level_r <= 0; aud_head_r <= 0; aud_tail_r <= 0;
+              end if;
+            end if;
+          elsif addr = AUDIO_BASE + 16#28# then
+            if aud_running_r = '0' then
+              aud_total_r <= merge32(aud_total_r, wdata, size);
+            end if;
+          elsif addr = AUDIO_BASE + 16#40# then
+            if aud_running_r = '0' then
+              aud_wm_r <= merge32(aud_wm_r, wdata, size);
+            end if;
+          elsif addr >= AUDIO_BASE + 16#800#
+                and addr < AUDIO_BASE + 16#1000# then
+            -- Refill ahead of TAIL while running is the contract;
+            -- writing at/behind HEAD races the streamer.
+            ctx_v := to_integer(addr - AUDIO_BASE - 16#800#);
+            for i in 0 to 7 loop
+              if i < size and ctx_v + i < 2048 then
+                aud_buf_r(ctx_v + i)
+                  <= wdata(i * 8 + 7 downto i * 8);
+              end if;
+            end loop;
           elsif addr >= SD_BASE + 16#200#
                 and addr < SD_BASE + 16#400# then
             if sd_state_r = SD_IDLE then     -- ignored while BUSY
@@ -1144,6 +1320,140 @@ begin
             end if;
           end if;
         end if;
+
+        ------------------------------------------------------------
+        -- Audio streamer (DECISIONS #28): same-cycle bus write to
+        -- CTRL/STATUS/COMMIT/config applies first, then one frame
+        -- ticks -- the golden model's write-then-tick order, so
+        -- start/stop/commit/W1C races land identically.  Buffer
+        -- window writes are in the bus section above (old bytes
+        -- stream if HEAD is written the same cycle: race, above).
+        ------------------------------------------------------------
+        aud_valid_r <= '0';
+        aud_run_v := aud_running_r = '1';
+        aud_level_v := aud_level_r;
+        aud_head_v := aud_head_r;
+        aud_tail_v := aud_tail_r;
+        aud_done_v := aud_done_r;
+        aud_under_v := aud_underrun_r;
+        aud_err_v := aud_error_r;
+        aud_played_v := aud_played_r;
+        aud_underruns_v := aud_underruns_r;
+        aud_errors_v := aud_errors_r;
+        aud_lat_fmt_v := aud_lat_format_r;
+        aud_lat_total_v := aud_lat_total_r;
+        aud_lat_wm_v := aud_lat_wm_r;
+        aud_remain_v := aud_remain_r;
+        if aud_run_v then
+          aud_fb_v := aud_frame_bytes(aud_lat_fmt_v);
+        else
+          aud_fb_v := aud_frame_bytes(aud_format_r);
+        end if;
+        aud_cap_v := 2048 / aud_fb_v;
+        if bus_we = '1' then
+          if addr = AUDIO_BASE then              -- CTRL
+            if masked64(wdata, size)(1) = '1' then   -- flush
+              aud_level_v := 0; aud_head_v := 0; aud_tail_v := 0;
+            end if;
+            if masked64(wdata, size)(0) = '1' then
+              if not aud_run_v then              -- start attempt
+                aud_done_v := '0'; aud_under_v := '0';
+                aud_err_v := '0';
+                if aud_cfg_valid(aud_rate_r, aud_format_r, aud_wm_r) then
+                  aud_lat_fmt_v := aud_format_r;
+                  aud_lat_total_v := aud_total_r;
+                  aud_lat_wm_v := aud_wm_r;
+                  aud_remain_v := aud_total_r;
+                  aud_fb_v := aud_frame_bytes(aud_format_r);
+                  aud_cap_v := 2048 / aud_fb_v;
+                  aud_run_v := true;
+                else
+                  aud_done_v := '1'; aud_err_v := '1';
+                  aud_errors_v := aud_errors_v + 1;
+                end if;
+              end if;
+            else
+              aud_run_v := false;                -- stop
+            end if;
+          elsif addr = AUDIO_BASE + 16#08# then  -- STATUS W1C
+            if masked64(wdata, size)(2) = '1' then
+              aud_done_v := '0';
+            end if;
+            if masked64(wdata, size)(3) = '1' then
+              aud_under_v := '0';
+            end if;
+            if masked64(wdata, size)(4) = '1' then
+              aud_err_v := '0';
+            end if;
+          elsif addr = AUDIO_BASE + 16#30# then  -- COMMIT (WO)
+            aud_n_v := masked64(wdata, size)(31 downto 0);
+            if aud_n_v /= 0 then
+              if aud_n_v > to_unsigned(aud_cap_v - aud_level_v, 32) then
+                aud_err_v := '1';                -- rejected whole
+                aud_errors_v := aud_errors_v + 1;
+              else
+                aud_tail_v := (aud_tail_v + to_integer(aud_n_v))
+                              mod aud_cap_v;
+                aud_level_v := aud_level_v + to_integer(aud_n_v);
+              end if;
+            end if;
+          elsif addr = AUDIO_BASE + 16#20# and not aud_run_v then
+            -- FORMAT change while stopped flushes (bus section set
+            -- the register; FIFO state is owned here).
+            aud_new_v := merge32(aud_format_r, wdata, size);
+            if aud_new_v /= aud_format_r then
+              aud_level_v := 0; aud_head_v := 0; aud_tail_v := 0;
+            end if;
+          elsif (addr = AUDIO_BASE + 16#18#
+                 or addr = AUDIO_BASE + 16#20#
+                 or addr = AUDIO_BASE + 16#28#
+                 or addr = AUDIO_BASE + 16#40#)
+                and aud_run_v then
+            aud_err_v := '1';      -- config latched; write ignored
+            aud_errors_v := aud_errors_v + 1;
+          end if;
+        end if;
+        if aud_run_v then
+          aud_valid_r <= '1';
+          aud_len_r <= to_unsigned(aud_fb_v, 3);
+          aud_data_r <= (others => '0');
+          if aud_level_v > 0 then
+            for i in 0 to 3 loop
+              if i < aud_fb_v then
+                aud_data_r(i * 8 + 7 downto i * 8)
+                  <= aud_buf_r(aud_head_v * aud_fb_v + i);
+              end if;
+            end loop;
+            aud_head_v := (aud_head_v + 1) mod aud_cap_v;
+            aud_level_v := aud_level_v - 1;
+            aud_played_v := aud_played_v + 1;
+          else
+            aud_under_v := '1';                  -- silence frame
+            aud_underruns_v := aud_underruns_v + 1;
+          end if;
+          if aud_lat_total_v /= 0 then
+            aud_remain_v := aud_remain_v - 1;
+            if aud_remain_v = 0 then
+              aud_run_v := false;
+              aud_done_v := '1';
+            end if;
+          end if;
+        end if;
+        if aud_run_v then aud_running_r <= '1';
+        else aud_running_r <= '0'; end if;
+        aud_level_r <= aud_level_v;
+        aud_head_r <= aud_head_v;
+        aud_tail_r <= aud_tail_v;
+        aud_done_r <= aud_done_v;
+        aud_underrun_r <= aud_under_v;
+        aud_error_r <= aud_err_v;
+        aud_played_r <= aud_played_v;
+        aud_underruns_r <= aud_underruns_v;
+        aud_errors_r <= aud_errors_v;
+        aud_lat_format_r <= aud_lat_fmt_v;
+        aud_lat_total_r <= aud_lat_total_v;
+        aud_lat_wm_r <= aud_lat_wm_v;
+        aud_remain_r <= aud_remain_v;
 
         ------------------------------------------------------------
         -- Ethernet TX streamer + RX accumulator (DECISIONS #27).

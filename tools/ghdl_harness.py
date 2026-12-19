@@ -61,6 +61,10 @@ from f64_model import (  # noqa: E402
     ETH_RX_FRAMES, ETH_RX_LEN, ETH_RX_OVERFLOW, ETH_STATUS,
     ETH_TX_BUF, ETH_TX_ERRORS, ETH_TX_FRAMES, ETH_TX_GO, ETH_TX_LEN,
     eth_wire,
+    AUDIO_BASE, AUDIO_BUF, AUDIO_CAPS, AUDIO_CAPS_VALUE, AUDIO_COMMIT,
+    AUDIO_CTRL, AUDIO_ERRORS, AUDIO_FORMAT, AUDIO_HEAD, AUDIO_IRQ_ENABLE,
+    AUDIO_LEVEL, AUDIO_PLAYED, AUDIO_RATE, AUDIO_STATUS, AUDIO_TAIL,
+    AUDIO_TOTAL, AUDIO_UNDERRUNS, AUDIO_WATERMARK,
     SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
     BOOTROM_VERSION, BOOT_IMAGE_LBA, make_sd_image,
@@ -169,7 +173,8 @@ def parse_output(text):
               "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0,
               "gpio_out": 0, "gpio_oe": 0, "sd_reads": 0,
               "sd_writes": 0, "ps2_kbd_tx": b"", "ps2_mouse_tx": b"",
-              "eth_tx": b"", "eth_tx_frames": 0}
+              "eth_tx": b"", "eth_tx_frames": 0,
+              "audio_tx": b"", "audio_tx_frames": 0}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -194,6 +199,11 @@ def parse_output(text):
                                 if len(parts) > 1 else b"")
         elif parts[0] == "ETH_TX_FRAMES":
             result["eth_tx_frames"] = int(parts[1])
+        elif parts[0] == "AUDIO_TX":
+            result["audio_tx"] = (bytes.fromhex(parts[1])
+                                  if len(parts) > 1 else b"")
+        elif parts[0] == "AUDIO_TX_FRAMES":
+            result["audio_tx_frames"] = int(parts[1])
         elif parts[0] in ("SD_READS", "SD_WRITES"):
             result[parts[0].lower()] = int(parts[1])
         elif parts[0] in ("IC_HIT", "IC_MISS", "DC_HIT", "DC_MISS"):
@@ -218,7 +228,8 @@ def check_expected(result, expected):
         want_b = expected["uart"].encode("latin-1")
         if result["uart"] != want_b:
             errors.append(f"uart: got {result['uart']!r}, want {want_b!r}")
-    for key in ("ps2_kbd_tx_hex", "ps2_mouse_tx_hex", "eth_tx_hex"):
+    for key in ("ps2_kbd_tx_hex", "ps2_mouse_tx_hex", "eth_tx_hex",
+                "audio_tx_hex"):
         if key in expected:
             got = result[key[:-4]].hex()
             if got != expected[key]:
@@ -243,7 +254,7 @@ def check_expected(result, expected):
     for key in ("halted", "cause", "pc", "cycles", "icache_hits",
                 "icache_misses", "dcache_hits", "dcache_misses",
                 "gpio_out", "gpio_oe", "sd_reads", "sd_writes",
-                "eth_tx_frames"):
+                "eth_tx_frames", "audio_tx_frames"):
         if key in expected:
             want_v = expected[key]
             want_v = int(want_v, 0) if isinstance(want_v, str) else want_v
@@ -3229,6 +3240,169 @@ def directed_programs():
         trace_dispatch=True,
         expected={"halted": 1, "cause": 3, "eth_tx_frames": 0,
                   "regs": {4: 1, 20: 6, 21: 3, 22: 31}}))
+    # ---- Stage 6h audio I2S/PCM (DECISIONS #28) ----
+    import math as _math
+    import struct as _struct
+    sine = b"".join(_struct.pack(
+        "<hh", round(12000 * _math.sin(2 * _math.pi * i / 16)),
+        round(12000 * _math.cos(2 * _math.pi * i / 16)))
+        for i in range(16))
+    # 91. Sine play exact + low-watermark claim (256-frame play,
+    #     watermark=level) + U8 mono; WFI waits, trace-exact.
+    p = Prog()
+    lui_base(p, 20, AUDIO_BASE)
+    lui_base(p, 21, PLIC_BASE)
+    emit_li(p, 22, AUDIO_BUF)
+    p.emit(enc_i("LD", 1, 20, AUDIO_CAPS - AUDIO_BASE))
+    p.emit(enc_i("LD", 2, 20, AUDIO_RATE - AUDIO_BASE))      # 48000
+    p.emit(enc_i("LD", 3, 20, AUDIO_STATUS - AUDIO_BASE))    # valid
+    for off in range(0, len(sine), 8):
+        emit_li(p, 5, int.from_bytes(sine[off:off + 8], "little"))
+        p.emit(enc_s("SD", 5, 22, off))
+    p.li20(5, 16).emit(enc_s("SD", 5, 20, AUDIO_COMMIT - AUDIO_BASE))
+    p.li20(5, 16).emit(enc_s("SD", 5, 20, AUDIO_TOTAL - AUDIO_BASE))
+    p.li20(5, 4).emit(enc_s("SD", 5, 20, AUDIO_WATERMARK - AUDIO_BASE))
+    p.li20(5, 2).emit(enc_s("SD", 5, 20, AUDIO_IRQ_ENABLE - AUDIO_BASE))
+    p.li20(5, 5).emit(enc_s("SD", 5, 21, PLIC_PRIORITY[8] - PLIC_BASE))
+    p.li20(5, 1 << 8).emit(enc_s("SD", 5, 21, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(5, 1 << 9).emit(csrrw(0, "sie", 5))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, AUDIO_CTRL - AUDIO_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 4, 21, PLIC_CLAIM[0] - PLIC_BASE))    # 8
+    p.emit(enc_i("LD", 5, 20, AUDIO_STATUS - AUDIO_BASE))    # done|valid
+    p.emit(enc_i("LD", 6, 20, AUDIO_PLAYED - AUDIO_BASE))    # 16
+    p.emit(enc_i("LD", 7, 20, AUDIO_UNDERRUNS - AUDIO_BASE))  # 0
+    p.emit(enc_i("LD", 8, 20, AUDIO_LEVEL - AUDIO_BASE))     # 0
+    p.emit(enc_i("LD", 9, 20, AUDIO_HEAD - AUDIO_BASE))      # 16
+    p.emit(enc_i("LD", 10, 20, AUDIO_TAIL - AUDIO_BASE))     # 16
+    p.li20(5, 4).emit(enc_s("SD", 5, 20, AUDIO_STATUS - AUDIO_BASE))
+    p.emit(enc_s("SD", 4, 21, PLIC_CLAIM[0] - PLIC_BASE))
+    # Low IRQ: flush, commit 256 (sine + zero window), watermark 256.
+    p.li20(5, 2).emit(enc_s("SD", 5, 20, AUDIO_CTRL - AUDIO_BASE))
+    p.li20(5, 256).emit(enc_s("SD", 5, 20, AUDIO_COMMIT - AUDIO_BASE))
+    p.li20(5, 256).emit(enc_s("SD", 5, 20, AUDIO_TOTAL - AUDIO_BASE))
+    p.li20(5, 256).emit(enc_s("SD", 5, 20, AUDIO_WATERMARK - AUDIO_BASE))
+    p.li20(5, 3).emit(enc_s("SD", 5, 20, AUDIO_IRQ_ENABLE - AUDIO_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, AUDIO_CTRL - AUDIO_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))          # low pends
+    p.emit(enc_i("LD", 11, 21, PLIC_CLAIM[0] - PLIC_BASE))   # 8
+    p.emit(enc_i("LD", 12, 20, AUDIO_STATUS - AUDIO_BASE))   # run|low|valid
+    p.li20(5, 2).emit(enc_s("SD", 5, 20, AUDIO_IRQ_ENABLE - AUDIO_BASE))
+    p.emit(enc_s("SD", 11, 21, PLIC_CLAIM[0] - PLIC_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))          # done
+    p.emit(enc_i("LD", 13, 21, PLIC_CLAIM[0] - PLIC_BASE))   # 8
+    p.emit(enc_i("LD", 14, 20, AUDIO_STATUS - AUDIO_BASE))   # done|valid
+    p.emit(enc_i("LD", 15, 20, AUDIO_PLAYED - AUDIO_BASE))   # 272
+    p.emit(enc_i("LD", 17, 20, AUDIO_LEVEL - AUDIO_BASE))    # 0
+    p.emit(enc_i("LD", 18, 20, AUDIO_HEAD - AUDIO_BASE))     # 256
+    p.li20(5, 4).emit(enc_s("SD", 5, 20, AUDIO_STATUS - AUDIO_BASE))
+    p.emit(enc_s("SD", 13, 21, PLIC_CLAIM[0] - PLIC_BASE))
+    # U8 mono at 22050: format change flushes.
+    emit_li(p, 5, 22050)
+    p.emit(enc_s("SD", 5, 20, AUDIO_RATE - AUDIO_BASE))
+    p.li20(5, 3).emit(enc_s("SD", 5, 20, AUDIO_FORMAT - AUDIO_BASE))
+    emit_li(p, 5, int.from_bytes(b"\x80\x90\xa0\xb0\xc0\xd0\xe0\xf0",
+                                 "little"))
+    p.emit(enc_s("SD", 5, 22, 0))
+    p.li20(5, 8).emit(enc_s("SD", 5, 20, AUDIO_COMMIT - AUDIO_BASE))
+    p.li20(5, 8).emit(enc_s("SD", 5, 20, AUDIO_TOTAL - AUDIO_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, AUDIO_CTRL - AUDIO_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 19, 21, PLIC_CLAIM[0] - PLIC_BASE))   # 8
+    p.emit(enc_i("LD", 15, 20, AUDIO_PLAYED - AUDIO_BASE))   # 280
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_audio_play", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "audio_tx_hex": (sine + sine + bytes(960)
+                                   + b"\x80\x90\xa0\xb0\xc0\xd0\xe0\xf0"
+                                   ).hex(),
+                  "audio_tx_frames": 280,
+                  "regs": {1: AUDIO_CAPS_VALUE, 2: 48000, 3: 32,
+                           4: 8, 6: 16, 7: 0, 8: 0, 9: 16,
+                           10: 16, 11: 8, 12: 35, 13: 8, 14: 36,
+                           15: 280, 17: 0, 18: 256, 19: 8}}))
+    # 92. Overcommit rejected, underrun silence exact, invalid
+    #     rate start error-completes.
+    pcm4 = b"".join((0x11111111 * (i + 1)).to_bytes(4, "little")
+                    for i in range(4))
+    p = Prog()
+    lui_base(p, 20, AUDIO_BASE)
+    lui_base(p, 21, PLIC_BASE)
+    emit_li(p, 22, AUDIO_BUF)
+    for off in range(0, len(pcm4), 8):
+        emit_li(p, 5, int.from_bytes(pcm4[off:off + 8], "little"))
+        p.emit(enc_s("SD", 5, 22, off))
+    p.li20(5, 513).emit(enc_s("SD", 5, 20, AUDIO_COMMIT - AUDIO_BASE))
+    p.emit(enc_i("LD", 1, 20, AUDIO_STATUS - AUDIO_BASE))    # err|valid
+    p.emit(enc_i("LD", 2, 20, AUDIO_ERRORS - AUDIO_BASE))    # 1
+    p.emit(enc_i("LD", 3, 20, AUDIO_LEVEL - AUDIO_BASE))     # 0
+    p.li20(5, 16).emit(enc_s("SD", 5, 20, AUDIO_STATUS - AUDIO_BASE))
+    p.li20(5, 4).emit(enc_s("SD", 5, 20, AUDIO_COMMIT - AUDIO_BASE))
+    p.li20(5, 10).emit(enc_s("SD", 5, 20, AUDIO_TOTAL - AUDIO_BASE))
+    p.li20(5, 2).emit(enc_s("SD", 5, 20, AUDIO_WATERMARK - AUDIO_BASE))
+    p.li20(5, 2).emit(enc_s("SD", 5, 20, AUDIO_IRQ_ENABLE - AUDIO_BASE))  # done only
+    p.li20(5, 5).emit(enc_s("SD", 5, 21, PLIC_PRIORITY[8] - PLIC_BASE))
+    p.li20(5, 1 << 8).emit(enc_s("SD", 5, 21, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(5, 1 << 9).emit(csrrw(0, "sie", 5))
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, AUDIO_CTRL - AUDIO_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 4, 21, PLIC_CLAIM[0] - PLIC_BASE))    # 8
+    p.emit(enc_i("LD", 5, 20, AUDIO_STATUS - AUDIO_BASE))    # done|und|valid
+    p.emit(enc_i("LD", 6, 20, AUDIO_PLAYED - AUDIO_BASE))    # 4
+    p.emit(enc_i("LD", 7, 20, AUDIO_UNDERRUNS - AUDIO_BASE))  # 6
+    p.emit(enc_i("LD", 8, 20, AUDIO_LEVEL - AUDIO_BASE))     # 0
+    p.emit(enc_i("LD", 9, 20, AUDIO_HEAD - AUDIO_BASE))      # 4
+    p.emit(enc_i("LD", 10, 20, AUDIO_TAIL - AUDIO_BASE))     # 4
+    p.emit(enc_i("LD", 11, 20, AUDIO_ERRORS - AUDIO_BASE))   # 1
+    p.li20(5, 12).emit(enc_s("SD", 5, 20, AUDIO_STATUS - AUDIO_BASE))
+    p.emit(enc_s("SD", 4, 21, PLIC_CLAIM[0] - PLIC_BASE))
+    emit_li(p, 5, 12345)
+    p.emit(enc_s("SD", 5, 20, AUDIO_RATE - AUDIO_BASE))
+    p.emit(enc_i("LD", 12, 20, AUDIO_STATUS - AUDIO_BASE))   # 0
+    p.li20(5, 1).emit(enc_s("SD", 5, 20, AUDIO_CTRL - AUDIO_BASE))
+    p.emit(enc_i("LD", 13, 20, AUDIO_STATUS - AUDIO_BASE))   # done|err
+    p.emit(enc_i("LD", 14, 20, AUDIO_ERRORS - AUDIO_BASE))   # 2
+    p.emit(enc_i("LD", 15, 20, AUDIO_CTRL - AUDIO_BASE))     # 0
+    emit_li(p, 5, 48000)
+    p.emit(enc_s("SD", 5, 20, AUDIO_RATE - AUDIO_BASE))
+    p.li20(5, 20).emit(enc_s("SD", 5, 20, AUDIO_STATUS - AUDIO_BASE))
+    p.emit(enc_i("LD", 16, 20, AUDIO_STATUS - AUDIO_BASE))   # valid
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_audio_underrun", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "audio_tx_hex": (pcm4 + bytes(24)).hex(),
+                  "audio_tx_frames": 10,
+                  "regs": {1: 48, 2: 1, 3: 0, 4: 8, 6: 4,
+                           7: 6, 8: 0, 9: 4, 10: 4, 11: 1, 12: 0,
+                           13: 20, 14: 2, 15: 0, 16: 32}}))
+    # 93. Audio MMIO faults precise: RO store, WO load, undefined
+    #     offset, past window, CAPS store.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 18, AUDIO_BASE)
+    emit_li(p, 19, AUDIO_BUF)
+    p.emit(enc_s("SD", 5, 18, AUDIO_LEVEL - AUDIO_BASE))     # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_i("LD", 3, 18, AUDIO_COMMIT - AUDIO_BASE))    # WO: 5
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.emit(enc_i("LD", 3, 18, 0x78))                         # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    p.emit(enc_i("LD", 3, 19, 2048))                         # past: 5
+    p.emit(enc_i("ADDI", 22, 22, 8))
+    p.emit(enc_s("SD", 5, 18, AUDIO_CAPS - AUDIO_BASE))      # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 16))
+    p.emit(enc_i("LD", 4, 18, AUDIO_RATE - AUDIO_BASE))      # 48000
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_audio_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "audio_tx_frames": 0,
+                  "regs": {4: 48000, 20: 6, 21: 3, 22: 31}}))
 
     return progs
 
@@ -3316,7 +3490,7 @@ def random_program(rng, n_instr=200):
             name = rng.choice(alu_names)
             rs2 = 0 if name in UNARY_ALU else rng.choice(pool)
             words.append(enc_alu_r(name, rd, rng.choice(pool), rs2))
-        elif kind < 0.44:
+        elif kind < 0.40:
             words.append(enc_i(rng.choice(imm_ops), rd, rng.choice(pool),
                                rng.randint(-16384, 16383)))
         elif kind < 0.50:
@@ -3329,7 +3503,7 @@ def random_program(rng, n_instr=200):
             op, size = rng.choice(loads)
             off = rng.randrange(0, 4096 // size) * size
             words.append(enc_i(op, rd, rng.choice([29, 30]), off))
-        elif kind < 0.72:
+        elif kind < 0.66:
             op, size = rng.choice(stores)
             off = rng.randrange(0, 4096 // size) * size
             words.append(enc_s(op, rng.randint(1, 15),
@@ -3560,7 +3734,7 @@ def random_paging_program(rng, n_instr=120):
             p.emit(enc_i(rng.choice(
                 ["ADDI", "ANDI", "ORI", "XORI", "SLTI", "SLTIU"]),
                 rd, rng.randint(1, 15), rng.randint(-100, 100)))
-        elif kind < 0.62:
+        elif kind < 0.56:
             op, size = rng.choice(loads)
             off = rng.randrange(0, 512 // size) * size
             p.emit(enc_i(op, rd, rng.choice(bases + [26]), off))
@@ -3647,7 +3821,7 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
     p = Prog()
     # Bases: r26 SD, r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM,
     # r27 scratch.
-    for rd, base in ((22, ETH_BASE), (23, DISP_BASE),
+    for rd, base in ((20, AUDIO_BASE), (22, ETH_BASE), (23, DISP_BASE),
                      (24, DDR_BASE), (25, PS2_BASE),
                      (26, SD_BASE),
                      (28, GPIO_BASE), (29, PLIC_BASE),
@@ -3656,6 +3830,7 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
     p.li20(27, 0x10000)
     emit_li(p, 18, ETH_TX_BUF)
     emit_li(p, 19, ETH_RX_BUF)
+    emit_li(p, 21, AUDIO_BUF)
     for r in range(1, 16):
         p.li20(r, rng.randint(-1000, 1000))
     for _ in range(80):      # PS/2 injection (1 byte/cycle) settles
@@ -3665,23 +3840,23 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
     for _ in range(n_instr):
         kind = rng.random()
         rd = rng.randint(1, 15)
-        if kind < 0.15:                       # GPIO write + readback
+        if kind < 0.13:                       # GPIO write + readback
             reg = rng.choice(gpio_rw + [GPIO_OUT_SET, GPIO_OUT_CLEAR])
             p.li20(16, rng.randint(0, 0xFF))
             op = rng.choice(["SB", "SH", "SW", "SD"])
             p.emit(enc_s(op, 16, 28, reg - GPIO_BASE))
             p.emit(enc_i("LD", rd, 28,
                          rng.choice(gpio_rw + gpio_ro) - GPIO_BASE))
-        elif kind < 0.32:                     # PLIC config
+        elif kind < 0.29:                     # PLIC config
             sub = rng.random()
             if sub < 0.4:
-                src = rng.randint(1, 7)
+                src = rng.randint(1, 8)
                 p.li20(16, rng.randint(0, 7))
                 p.emit(enc_s("SD", 16, 29,
                              PLIC_PRIORITY[src] - PLIC_BASE))
             elif sub < 0.7:
                 ctx = rng.randint(0, 1)
-                p.li20(16, rng.randint(0, 0b11111110))
+                p.li20(16, rng.randint(0, 0b111111110))
                 p.emit(enc_s("SD", 16, 29, PLIC_ENABLE[ctx] - PLIC_BASE))
             else:
                 ctx = rng.randint(0, 1)
@@ -3697,10 +3872,10 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
                 # unless this context holds it).
                 src_reg = rd if rng.random() < 0.8 else 16
                 if src_reg == 16:
-                    p.li20(16, rng.randint(0, 5))
+                    p.li20(16, rng.randint(0, 8))
                 p.emit(enc_s("SD", src_reg, 29,
                              PLIC_CLAIM[ctx] - PLIC_BASE))
-        elif kind < 0.56:                     # timer registers
+        elif kind < 0.51:                     # timer registers
             sub = rng.random()
             if sub < 0.35:
                 hart = rng.randint(0, 3)
@@ -3728,7 +3903,7 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
             else:
                 p.emit(enc_i("LD", rd, 24, rng.choice(
                     [DDR_STATUS, DDR_SIZE, DDR_RAM_BASE]) - DDR_BASE))
-        elif kind < 0.67:                     # display config (#25)
+        elif kind < 0.61:                     # display config (#25)
             # Never enable (vsync timing is not trace-exact); config
             # writes + status/count/hash/caps reads are exact, and
             # STATUS.valid tracks the shadow mode vs RAM size.
@@ -3793,7 +3968,45 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
                      ETH_CAPS, ETH_TX_FRAMES, ETH_RX_FRAMES,
                      ETH_TX_ERRORS, ETH_RX_ERRORS, ETH_RX_FILTERED,
                      ETH_RX_OVERFLOW]) - ETH_BASE))
-        elif kind < 0.75:                     # ALU / RAM scratch
+        elif kind < 0.71:                     # audio regs (#28)
+            # Never start (streaming timing is not trace-exact, SD
+            # BUSY contract): config/commit/flush/W1C/window and
+            # level/head/tail/counters are exact while stopped,
+            # incl. overcommit error + PLIC source 8 pending.
+            sub = rng.random()
+            if sub < 0.30:
+                reg, vals = rng.choice([
+                    (AUDIO_RATE, [48000, 44100, 12345, 8000, 96000]),
+                    (AUDIO_FORMAT, [0, 1, 2, 3, 4]),
+                    (AUDIO_TOTAL, [0, 16, 1000]),
+                    (AUDIO_WATERMARK, [0, 2, 64, 512, 513]),
+                    (AUDIO_IRQ_ENABLE, [0, 1, 2, 4, 8, 15])])
+                emit_li(p, 16, rng.choice(vals))
+                p.emit(enc_s(rng.choice(["SB", "SH", "SW", "SD"]),
+                             16, 20, reg - AUDIO_BASE))
+            elif sub < 0.45:
+                p.li20(16, rng.choice([0, 1, 4, 16, 512, 513, 2048]))
+                p.emit(enc_s("SD", 16, 20, AUDIO_COMMIT - AUDIO_BASE))
+            elif sub < 0.55:
+                p.li20(16, rng.choice([0, 2]))   # stop / flush only
+                p.emit(enc_s("SD", 16, 20, AUDIO_CTRL - AUDIO_BASE))
+            elif sub < 0.65:
+                p.li20(16, rng.choice([0, 4, 8, 16, 28]))  # W1C
+                p.emit(enc_s("SD", 16, 20, AUDIO_STATUS - AUDIO_BASE))
+            elif sub < 0.85:                  # window write/read
+                off = rng.randrange(0, 2048 // 8) * 8
+                emit_li(p, 16, rng.getrandbits(64))
+                p.emit(enc_s("SD", 16, 21, off))
+                p.emit(enc_i("LD", rd, 21,
+                             rng.randrange(0, 2048 // 8) * 8))
+            if sub >= 0.85 or rng.random() < 0.7:
+                p.emit(enc_i("LD", rd, 20, rng.choice(
+                    [AUDIO_CTRL, AUDIO_STATUS, AUDIO_IRQ_ENABLE,
+                     AUDIO_RATE, AUDIO_FORMAT, AUDIO_TOTAL,
+                     AUDIO_LEVEL, AUDIO_WATERMARK, AUDIO_CAPS,
+                     AUDIO_PLAYED, AUDIO_UNDERRUNS, AUDIO_ERRORS,
+                     AUDIO_HEAD, AUDIO_TAIL]) - AUDIO_BASE))
+        elif kind < 0.74:                     # ALU / RAM scratch
             if rng.random() < 0.5:
                 name = rng.choice(list(FUNCT_ALU))
                 p.emit(enc_alu_r(name, rd, rng.randint(1, 15),
@@ -3813,9 +4026,9 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
                 off = rng.randrange(0, 512 // 8) * 8
                 p.emit(enc_s("SD", rng.randint(1, 15), 27, off))
                 p.emit(enc_i("LD", rd, 27, off))
-        elif kind < 0.78:                     # sip / pending snapshot
+        elif kind < 0.77:                     # sip / pending snapshot
             p.emit(csrrs(rd, "sip"))
-        elif kind < 0.84:                     # PS/2 ports (6c)
+        elif kind < 0.83:                     # PS/2 ports (6c)
             port = rng.choice(PS2_PORTS)
             off = port["data"] - PS2_BASE
             sub = rng.random()
@@ -3835,7 +4048,7 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
                 p.li20(16, rng.choice([0, 4]))
                 p.emit(enc_s("SD", 16, 25, off + 8))   # W1C overflow
                 p.emit(enc_i("LD", rd, 25, off + 8))
-        elif kind < 0.92:                     # SD regs / buffer window
+        elif kind < 0.91:                     # SD regs / buffer window
             sub = rng.random()
             if sub < 0.35:                    # buffer word write/read
                 off = rng.randrange(0, 512 // 8) * 8
@@ -3990,6 +4203,10 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 eth_link_up=bool((prog.get("generics") or {})
                                  .get("ETH_LINK_UP", 1)))
             errors += trace_errors(result["trace"], gold)
+            if result["audio_tx"] != bytes(cpu.audio_out):
+                errors.append(
+                    f"audio tx rtl {result['audio_tx'].hex()} golden "
+                    f"{bytes(cpu.audio_out).hex()}")
             if result["eth_tx"] != b"".join(cpu.eth_out):
                 errors.append(
                     f"eth tx rtl {result['eth_tx'].hex()} golden "
@@ -4088,6 +4305,8 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 f"mouse={bytes(cpu.ps2_out[1]).hex()}")
         if result["eth_tx"] != b"".join(cpu.eth_out):
             errors.append("eth tx in soc-random (no traffic expected)")
+        if result["audio_tx"] != bytes(cpu.audio_out):
+            errors.append("audio tx in soc-random (never started)")
         if result["gpio_out"] != cpu.gpio_out \
                 or result["gpio_oe"] != cpu.gpio_oe:
             errors.append(f"gpio rtl out={result['gpio_out']:#x} "

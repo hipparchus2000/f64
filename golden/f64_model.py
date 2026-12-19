@@ -281,6 +281,7 @@ PLIC_SRC_PS2_KBD = 4
 PLIC_SRC_PS2_MOUSE = 5
 PLIC_SRC_DISPLAY = 6
 PLIC_SRC_ETH = 7
+PLIC_SRC_AUDIO = 8
 # Stage 6b SD-over-SPI controller (DECISIONS #19, flagged for Jeff):
 # one 4 KiB page after the PLIC's two.  CONTROL is write-only (store
 # a command: 0 nop, 1 INIT, 2 READ/CMD17, 3 WRITE/CMD24, anything
@@ -435,6 +436,57 @@ ETH_DEFAULT_MAC = bytes([0x02, 0x66, 0x34, 0x00, 0x00, 0x01])
 ETH_LINK_VALUE = 1 | 2 | (100 << 16)       # up, full duplex, 100 Mb/s
 ETH_CAPS_VALUE = 1 | (ETH_MAX_FRAME << 16) | (ETH_BUF_SIZE << 32) | (1 << 48)
 
+# Stage 6h audio I2S/PCM (DECISIONS #28, flagged for Jeff):
+# standalone PCM controller, not HDMI audio (that rides the #25
+# display slice's FPGA-stage TMDS work; Jeff's call).  One 4 KiB
+# page: registers + a 2048-byte circular TX buffer window at
+# +0x800 (PIO, SD/Ethernet precedent; no DMA/descriptor ABI).
+# Software writes PCM frames into the window at TAIL, COMMITs a
+# frame count, sets TOTAL frames to play (0 = continuous until
+# stop) and starts with CTRL.enable.  One frame streams per tick
+# (model: retired instruction, RTL: clock -- RATE is the nominal
+# sample rate for the FPGA I2S divider, as Ethernet's 100 Mb/s
+# link streams 1 byte/clock in simulation).  An empty FIFO while
+# running emits a silence frame and counts an underrun, so a
+# bounded TOTAL play is exact: captured samples + silence, in
+# audio_out here / the TB peer capture in RTL.  LEVEL/HEAD/TAIL/
+# counters while running are timing-dependent (tick rate differs)
+# and exact once done/stopped, the SD BUSY contract (#19).
+# Config (RATE/FORMAT/TOTAL/WATERMARK) latches at start; writes
+# while running are ignored + error.  FORMAT change while stopped
+# flushes the FIFO (frame size changes).  CTRL bit1 = flush
+# (write-1, reads 0).  Done/invalid-start auto-clear CTRL.enable.
+# PLIC source 8 level = IRQ_ENABLE & (low level | done |
+# underrun | error stickies W1C); low = running & LEVEL<=WATERMARK.
+AUDIO_BASE = 0x1000B000
+AUDIO_CTRL = AUDIO_BASE + 0x00       # RW bit0 enable/run, bit1 flush W1
+AUDIO_STATUS = AUDIO_BASE + 0x08     # running/low/valid RO, done/underrun/error W1C
+AUDIO_IRQ_ENABLE = AUDIO_BASE + 0x10 # RW low/done/underrun/error
+AUDIO_RATE = AUDIO_BASE + 0x18       # RW32 Hz, default 48000
+AUDIO_FORMAT = AUDIO_BASE + 0x20     # RW32 0=S16 stereo 1=S16 mono 2=U8 stereo 3=U8 mono
+AUDIO_TOTAL = AUDIO_BASE + 0x28      # RW32 frames to play, 0=continuous
+AUDIO_COMMIT = AUDIO_BASE + 0x30     # WO32 append n frames at TAIL
+AUDIO_LEVEL = AUDIO_BASE + 0x38      # RO32 frames buffered
+AUDIO_WATERMARK = AUDIO_BASE + 0x40  # RW32 low threshold, default 64
+AUDIO_CAPS = AUDIO_BASE + 0x48       # RO64 ver|buf<<16|formats<<32|pio<<48
+AUDIO_PLAYED = AUDIO_BASE + 0x50     # RO32 real frames played
+AUDIO_UNDERRUNS = AUDIO_BASE + 0x58  # RO32 silence frames
+AUDIO_ERRORS = AUDIO_BASE + 0x60     # RO32 invalid start/commit/config
+AUDIO_HEAD = AUDIO_BASE + 0x68       # RO32 play frame index
+AUDIO_TAIL = AUDIO_BASE + 0x70       # RO32 commit frame index
+AUDIO_BUF = AUDIO_BASE + 0x800       # RW 2048-byte circular PCM window
+AUDIO_BUF_SIZE = 2048
+AUDIO_RATES = (8000, 11025, 16000, 22050, 32000, 44100, 48000,
+               88200, 96000)
+AUDIO_FMT_BYTES = {0: 4, 1: 2, 2: 2, 3: 1}   # frame bytes by format
+AUDIO_CTRL_ENABLE, AUDIO_CTRL_FLUSH = 1, 2
+AUDIO_ST_RUNNING, AUDIO_ST_LOW = 1, 2
+AUDIO_ST_DONE, AUDIO_ST_UNDERRUN = 4, 8
+AUDIO_ST_ERROR, AUDIO_ST_VALID = 16, 32
+AUDIO_IRQ_LOW, AUDIO_IRQ_DONE = 1, 2
+AUDIO_IRQ_UNDERRUN, AUDIO_IRQ_ERROR = 4, 8
+AUDIO_CAPS_VALUE = 1 | (AUDIO_BUF_SIZE << 16) | (0b1111 << 32) | (1 << 48)
+
 
 def eth_fcs(frame):
     """Ethernet FCS (CRC-32/ISO-HDLC) of a frame without FCS,
@@ -555,6 +607,16 @@ def soc_register(pa):
         return ("eth_tx_buf", True, True)
     if ETH_RX_BUF <= pa < ETH_RX_BUF + ETH_BUF_SIZE:
         return ("eth_rx_buf", True, False)
+    if pa in (AUDIO_CTRL, AUDIO_STATUS, AUDIO_IRQ_ENABLE, AUDIO_RATE,
+              AUDIO_FORMAT, AUDIO_TOTAL, AUDIO_WATERMARK):
+        return ("audio_rw", True, True)
+    if pa == AUDIO_COMMIT:
+        return ("audio_wo", False, True)
+    if pa in (AUDIO_LEVEL, AUDIO_CAPS, AUDIO_PLAYED, AUDIO_UNDERRUNS,
+              AUDIO_ERRORS, AUDIO_HEAD, AUDIO_TAIL):
+        return ("audio_ro", True, False)
+    if AUDIO_BUF <= pa < AUDIO_BUF + AUDIO_BUF_SIZE:
+        return ("audio_buf", True, True)
     if pa == MTIME:
         return ("mtime", True, True)
     if pa == MTIME_FREQ:
@@ -1414,6 +1476,27 @@ class F64:
         self.eth_out = []
         for frame in eth_rx_frames:
             self.eth_inject(frame)
+        # Stage 6h audio (DECISIONS #28): stopped, 48 kHz S16
+        # stereo default, empty FIFO; audio_out captures the exact
+        # PCM byte stream (real frames + underrun silence).
+        self.audio_irq_enable = 0
+        self.audio_rate = 48000
+        self.audio_format = 0
+        self.audio_total = 0
+        self.audio_watermark = 64
+        self.audio_buf = bytearray(AUDIO_BUF_SIZE)
+        self.audio_level = 0
+        self.audio_head = 0
+        self.audio_tail = 0
+        self.audio_running = False
+        self.audio_done = False
+        self.audio_underrun = False
+        self.audio_error = False
+        self.audio_played = 0
+        self.audio_underruns = 0
+        self.audio_errors = 0
+        self.audio_out = bytearray()
+        self._audio_latched = None   # dict at start: fmt/total/wm/remain
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -1618,6 +1701,104 @@ class F64:
             eth_wire(self.eth_tx_buf[:self.eth_tx_len]))
         self.eth_tx_frames = (self.eth_tx_frames + 1) & 0xFFFFFFFF
 
+    # -- Stage 6h audio I2S/PCM (DECISIONS #28) ------------------------
+    def _audio_frame_bytes(self):
+        fmt = (self._audio_latched["format"] if self.audio_running
+               else self.audio_format)
+        return AUDIO_FMT_BYTES.get(fmt, 4)
+
+    def _audio_capacity(self):
+        return AUDIO_BUF_SIZE // self._audio_frame_bytes()
+
+    def _audio_valid(self):
+        return (self.audio_rate in AUDIO_RATES
+                and self.audio_format in AUDIO_FMT_BYTES
+                and self.audio_watermark
+                <= AUDIO_BUF_SIZE // AUDIO_FMT_BYTES[self.audio_format])
+
+    def _audio_low(self):
+        return (self.audio_running and self.audio_level
+                <= self._audio_latched["watermark"])
+
+    def _audio_status(self):
+        st = 0
+        if self.audio_running:
+            st |= AUDIO_ST_RUNNING
+        if self._audio_low():
+            st |= AUDIO_ST_LOW
+        if self.audio_done:
+            st |= AUDIO_ST_DONE
+        if self.audio_underrun:
+            st |= AUDIO_ST_UNDERRUN
+        if self.audio_error:
+            st |= AUDIO_ST_ERROR
+        if self._audio_valid():
+            st |= AUDIO_ST_VALID
+        return st
+
+    def _audio_flush(self):
+        self.audio_level = 0
+        self.audio_head = 0
+        self.audio_tail = 0
+
+    def _audio_error_event(self):
+        self.audio_error = True
+        self.audio_errors = (self.audio_errors + 1) & 0xFFFFFFFF
+
+    def _audio_start(self):
+        """CTRL.enable 0->1: latch config and run, or error-complete
+        (done+error, enable auto-clears) so a waiter always wakes."""
+        self.audio_done = False
+        self.audio_underrun = False
+        self.audio_error = False
+        if not self._audio_valid():
+            self.audio_done = True
+            self._audio_error_event()
+            return
+        self._audio_latched = {
+            "format": self.audio_format, "rate": self.audio_rate,
+            "total": self.audio_total,
+            "watermark": self.audio_watermark,
+            "remain": self.audio_total}
+        self.audio_running = True
+
+    def _audio_commit(self, n):
+        """Append n frames written at TAIL; overcommit (n > free
+        space) is rejected whole + error, FIFO untouched."""
+        if n == 0:
+            return
+        if n > self._audio_capacity() - self.audio_level:
+            self._audio_error_event()
+            return
+        self.audio_tail = (self.audio_tail + n) % self._audio_capacity()
+        self.audio_level += n
+
+    def _audio_tick(self, n=1):
+        """Stream n frames, 1 per tick: FIFO frame at HEAD, or
+        silence + underrun when empty.  Bounded TOTAL reaching
+        zero stops with done sticky (enable auto-clears)."""
+        while n > 0 and self.audio_running:
+            n -= 1
+            fb = self._audio_frame_bytes()
+            if self.audio_level > 0:
+                off = self.audio_head * fb
+                self.audio_out += self.audio_buf[off:off + fb]
+                self.audio_head = ((self.audio_head + 1)
+                                   % self._audio_capacity())
+                self.audio_level -= 1
+                self.audio_played = (self.audio_played + 1) & 0xFFFFFFFF
+            else:
+                self.audio_out += bytes(fb)      # silence frame
+                self.audio_underrun = True
+                self.audio_underruns = \
+                    (self.audio_underruns + 1) & 0xFFFFFFFF
+            lat = self._audio_latched
+            if lat["total"]:
+                lat["remain"] -= 1
+                if lat["remain"] <= 0:
+                    self.audio_running = False
+                    self.audio_done = True
+
     def _plic_source_level(self, src):
         if src == PLIC_SRC_UART:
             return self._uart_rx_ready()
@@ -1638,6 +1819,15 @@ class F64:
                             and self.eth_tx_done)
                         or (self.eth_irq_enable & ETH_IRQ_ERROR
                             and self.eth_error))
+        if src == PLIC_SRC_AUDIO:
+            return bool((self.audio_irq_enable & AUDIO_IRQ_LOW
+                         and self._audio_low())
+                        or (self.audio_irq_enable & AUDIO_IRQ_DONE
+                            and self.audio_done)
+                        or (self.audio_irq_enable & AUDIO_IRQ_UNDERRUN
+                            and self.audio_underrun)
+                        or (self.audio_irq_enable & AUDIO_IRQ_ERROR
+                            and self.audio_error))
         return False
 
     def _plic_pending_bits(self):
@@ -1815,6 +2005,39 @@ class F64:
             return int.from_bytes(
                 bytes(self.eth_rx_buf[off:off + 8]).ljust(8, b"\0"),
                 "little")
+        if pa == AUDIO_CTRL:
+            return AUDIO_CTRL_ENABLE if self.audio_running else 0
+        if pa == AUDIO_STATUS:
+            return self._audio_status()
+        if pa == AUDIO_IRQ_ENABLE:
+            return self.audio_irq_enable
+        if pa == AUDIO_RATE:
+            return self.audio_rate
+        if pa == AUDIO_FORMAT:
+            return self.audio_format
+        if pa == AUDIO_TOTAL:
+            return self.audio_total
+        if pa == AUDIO_LEVEL:
+            return self.audio_level
+        if pa == AUDIO_WATERMARK:
+            return self.audio_watermark
+        if pa == AUDIO_CAPS:
+            return AUDIO_CAPS_VALUE
+        if pa == AUDIO_PLAYED:
+            return self.audio_played
+        if pa == AUDIO_UNDERRUNS:
+            return self.audio_underruns
+        if pa == AUDIO_ERRORS:
+            return self.audio_errors
+        if pa == AUDIO_HEAD:
+            return self.audio_head
+        if pa == AUDIO_TAIL:
+            return self.audio_tail
+        if AUDIO_BUF <= pa < AUDIO_BUF + AUDIO_BUF_SIZE:
+            off = pa - AUDIO_BUF
+            return int.from_bytes(
+                bytes(self.audio_buf[off:off + 8]).ljust(8, b"\0"),
+                "little")
         if pa == MTIME:
             return self.mtime
         if pa == MTIME_FREQ:
@@ -1978,6 +2201,45 @@ class F64:
         elif ETH_TX_BUF <= pa < ETH_TX_BUF + ETH_BUF_SIZE:
             off = pa - ETH_TX_BUF
             self.eth_tx_buf[off:off + size] = value.to_bytes(size, "little")
+        elif pa == AUDIO_CTRL:
+            if value & AUDIO_CTRL_FLUSH:
+                self._audio_flush()
+            if value & AUDIO_CTRL_ENABLE:
+                if not self.audio_running:
+                    self._audio_start()
+            else:
+                self.audio_running = False
+        elif pa == AUDIO_STATUS:
+            if value & AUDIO_ST_DONE:
+                self.audio_done = False
+            if value & AUDIO_ST_UNDERRUN:
+                self.audio_underrun = False
+            if value & AUDIO_ST_ERROR:
+                self.audio_error = False
+        elif pa == AUDIO_IRQ_ENABLE:
+            self.audio_irq_enable = merge(self.audio_irq_enable) & 0xF
+        elif pa in (AUDIO_RATE, AUDIO_FORMAT, AUDIO_TOTAL,
+                    AUDIO_WATERMARK):
+            if self.audio_running:
+                # Latched at start; mid-stream config is an error.
+                self._audio_error_event()
+            elif pa == AUDIO_RATE:
+                self.audio_rate = merge(self.audio_rate) & 0xFFFFFFFF
+            elif pa == AUDIO_FORMAT:
+                new = merge(self.audio_format) & 0xFFFFFFFF
+                if new != self.audio_format:
+                    self.audio_format = new
+                    self._audio_flush()
+            elif pa == AUDIO_TOTAL:
+                self.audio_total = merge(self.audio_total) & 0xFFFFFFFF
+            else:
+                self.audio_watermark = merge(
+                    self.audio_watermark) & 0xFFFFFFFF
+        elif pa == AUDIO_COMMIT:
+            self._audio_commit(value & 0xFFFFFFFF)
+        elif AUDIO_BUF <= pa < AUDIO_BUF + AUDIO_BUF_SIZE:
+            off = pa - AUDIO_BUF
+            self.audio_buf[off:off + size] = value.to_bytes(size, "little")
         elif pa == DISP_CTRL:
             old = self.disp_ctrl
             self.disp_ctrl = merge(old) & 0x3
@@ -2353,6 +2615,26 @@ class F64:
                 > self.plic_threshold[0]:
             deltas.append(self._disp_latched["period"]
                           - self._disp_tick_in_frame)
+        if sie & (1 << IRQ["SE"]) and self.audio_running \
+                and self.plic_claimed_by[PLIC_SRC_AUDIO] is None \
+                and (self.plic_enable[0] >> PLIC_SRC_AUDIO) & 1 \
+                and self.plic_priority[PLIC_SRC_AUDIO] \
+                > self.plic_threshold[0]:
+            lat = self._audio_latched
+            cand = []
+            if self.audio_irq_enable & AUDIO_IRQ_LOW \
+                    and not self._audio_low():
+                cand.append(self.audio_level - lat["watermark"])
+            if self.audio_irq_enable & AUDIO_IRQ_UNDERRUN \
+                    and not self.audio_underrun \
+                    and (not lat["total"]
+                         or lat["remain"] > self.audio_level):
+                cand.append(self.audio_level + 1)
+            if self.audio_irq_enable & AUDIO_IRQ_DONE and lat["total"]:
+                cand.append(lat["remain"])
+            cand = [c for c in cand if c > 0]
+            if cand:
+                deltas.append(min(cand))
         if not deltas:
             return
         delta = min(min(deltas), 50_000_000)
@@ -2361,6 +2643,7 @@ class F64:
             self.csrs["cycle"] = (self.csrs["cycle"] + delta) & MASK64
             self.csrs["time"] = (self.csrs["time"] + delta) & MASK64
         self._disp_tick(delta)
+        self._audio_tick(delta)
 
     def _take_interrupt(self):
         """At an instruction boundary: dispatch a pending enabled
@@ -2589,6 +2872,7 @@ class F64:
         # SoC mtime always ticks (CFREEZE freezes core counters only).
         self.mtime = (self.mtime + 1) & MASK64
         self._disp_tick(1)
+        self._audio_tick(1)
 
     def _atomic(self, op, rd, rs2_field, funct, addr, src, pc, word):
         """LR/SC/AMO (F64-ISA.md section 12, DECISIONS #21).
@@ -5047,6 +5331,122 @@ def self_test():
     check(cpu.read_mem(ETH_RX_LEN, 8) == 60
           and cpu.read_mem(ETH_MAC_LO, 8) == 0x44332211,
           "eth: MAC reprogram + filter follows")
+
+
+    # ---- Stage 6h audio I2S/PCM (DECISIONS #28) ----
+    cpu = F64(mem_size=1 << 20)
+    check(cpu.read_mem(AUDIO_CTRL, 8) == 0
+          and cpu.read_mem(AUDIO_RATE, 8) == 48000
+          and cpu.read_mem(AUDIO_FORMAT, 8) == 0
+          and cpu.read_mem(AUDIO_CAPS, 8) == AUDIO_CAPS_VALUE
+          and cpu.read_mem(AUDIO_STATUS, 8) == AUDIO_ST_VALID
+          and cpu.read_mem(AUDIO_LEVEL, 8) == 0,
+          "audio: reset stopped 48k S16 stereo, caps, valid")
+    expect_access(cpu, lambda: cpu.read_mem(AUDIO_COMMIT, 8),
+                  CAUSE["LOAD_ACCESS"], "audio: commit write-only")
+    expect_access(cpu, lambda: cpu.write_mem(AUDIO_LEVEL, 8, 0),
+                  CAUSE["STORE_ACCESS"], "audio: level read-only")
+    expect_access(cpu, lambda: cpu.read_mem(AUDIO_BASE + 0x78, 8),
+                  CAUSE["LOAD_ACCESS"], "audio: undefined offset faults")
+    expect_access(cpu, lambda: cpu.read_mem(AUDIO_BUF + AUDIO_BUF_SIZE, 8),
+                  CAUSE["LOAD_ACCESS"], "audio: past buffer faults")
+    # Play 4 pattern frames, total 6: 2 silence underruns, exact.
+    _pcm = b"".join((0x11111111 * (i + 1)).to_bytes(4, "little")
+                    for i in range(4))
+    for off in range(0, len(_pcm), 8):
+        cpu.write_mem(AUDIO_BUF + off, 8,
+                      int.from_bytes(_pcm[off:off + 8].ljust(8, b"\0"),
+                                     "little"))
+    check(cpu.read_mem(AUDIO_BUF, 8)
+          == int.from_bytes(_pcm[:8], "little"),
+          "audio: buffer window readback")
+    cpu.write_mem(AUDIO_COMMIT, 8, 513)        # > 512-frame capacity
+    check(cpu.read_mem(AUDIO_LEVEL, 8) == 0
+          and cpu.read_mem(AUDIO_ERRORS, 8) == 1
+          and cpu.read_mem(AUDIO_STATUS, 8) & AUDIO_ST_ERROR,
+          "audio: overcommit rejected whole + error")
+    cpu.write_mem(AUDIO_STATUS, 8, AUDIO_ST_ERROR)
+    cpu.write_mem(AUDIO_COMMIT, 8, 4)
+    cpu.write_mem(AUDIO_TOTAL, 8, 6)
+    cpu.write_mem(AUDIO_WATERMARK, 8, 2)
+    cpu.write_mem(AUDIO_IRQ_ENABLE, 8,
+                  AUDIO_IRQ_LOW | AUDIO_IRQ_DONE | AUDIO_IRQ_UNDERRUN)
+    cpu.write_mem(PLIC_PRIORITY[PLIC_SRC_AUDIO], 8, 5)
+    cpu.write_mem(PLIC_ENABLE[0], 8, 1 << PLIC_SRC_AUDIO)
+    cpu.write_mem(AUDIO_CTRL, 8, AUDIO_CTRL_ENABLE)
+    check(cpu.read_mem(AUDIO_STATUS, 8)
+          == AUDIO_ST_RUNNING | AUDIO_ST_VALID
+          and cpu.read_mem(PLIC_PENDING, 8) == 0,
+          "audio: running, level above watermark, no IRQ yet")
+    cpu.write_mem(AUDIO_RATE, 8, 44100)        # while running: error
+    check(cpu.read_mem(AUDIO_RATE, 8) == 48000
+          and cpu.read_mem(AUDIO_ERRORS, 8) == 2,
+          "audio: config write while running ignored + error")
+    cpu._audio_tick(2)                          # level 4 -> 2 = low
+    check(cpu.read_mem(AUDIO_STATUS, 8) & AUDIO_ST_LOW
+          and cpu.read_mem(PLIC_PENDING, 8) == 1 << PLIC_SRC_AUDIO
+          and cpu.read_mem(PLIC_CLAIM[0], 8) == PLIC_SRC_AUDIO,
+          "audio: low watermark pends PLIC source 8, claim=8")
+    cpu.write_mem(PLIC_CLAIM[0], 8, PLIC_SRC_AUDIO)
+    cpu._audio_tick(10)
+    check(bytes(cpu.audio_out) == _pcm + bytes(8)
+          and cpu.read_mem(AUDIO_PLAYED, 8) == 4
+          and cpu.read_mem(AUDIO_UNDERRUNS, 8) == 2
+          and cpu.read_mem(AUDIO_LEVEL, 8) == 0
+          and cpu.read_mem(AUDIO_HEAD, 8) == 4
+          and cpu.read_mem(AUDIO_TAIL, 8) == 4
+          and cpu.read_mem(AUDIO_CTRL, 8) == 0,
+          "audio: bounded play exact samples + silence, auto-stop")
+    check(cpu.read_mem(AUDIO_STATUS, 8)
+          == AUDIO_ST_DONE | AUDIO_ST_UNDERRUN | AUDIO_ST_ERROR
+          | AUDIO_ST_VALID,
+          "audio: done+underrun+error stickies at completion")
+    cpu.write_mem(AUDIO_STATUS, 8, AUDIO_ST_DONE | AUDIO_ST_UNDERRUN
+                  | AUDIO_ST_ERROR)
+    check(cpu.read_mem(AUDIO_STATUS, 8) == AUDIO_ST_VALID
+          and cpu.read_mem(PLIC_PENDING, 8) == 0,
+          "audio: W1C clears stickies + PLIC level")
+    # Invalid rate start error-completes; fix and play U8 mono.
+    cpu.write_mem(AUDIO_RATE, 8, 12345)
+    check(not cpu.read_mem(AUDIO_STATUS, 8) & AUDIO_ST_VALID,
+          "audio: invalid rate clears valid")
+    cpu.write_mem(AUDIO_CTRL, 8, AUDIO_CTRL_ENABLE)
+    check(cpu.read_mem(AUDIO_STATUS, 8)
+          == AUDIO_ST_DONE | AUDIO_ST_ERROR
+          and cpu.read_mem(AUDIO_ERRORS, 8) == 3
+          and cpu.read_mem(AUDIO_CTRL, 8) == 0,
+          "audio: invalid start done+error, enable auto-clears")
+    cpu.write_mem(AUDIO_RATE, 8, 22050)
+    cpu.write_mem(AUDIO_FORMAT, 8, 3)           # U8 mono: flushes FIFO
+    check(cpu.read_mem(AUDIO_LEVEL, 8) == 0
+          and cpu.read_mem(AUDIO_HEAD, 8) == 0,
+          "audio: format change while stopped flushes")
+    for i, b in enumerate(b"\x80\x90\xa0\xb0"):
+        cpu.write_mem(AUDIO_BUF + i, 1, b)
+    cpu.write_mem(AUDIO_COMMIT, 8, 4)
+    cpu.write_mem(AUDIO_TOTAL, 8, 4)
+    cpu.write_mem(AUDIO_CTRL, 8, AUDIO_CTRL_ENABLE)
+    cpu._audio_tick(4)
+    check(bytes(cpu.audio_out) == _pcm + bytes(8) + b"\x80\x90\xa0\xb0"
+          and cpu.read_mem(AUDIO_PLAYED, 8) == 8
+          and cpu.read_mem(AUDIO_UNDERRUNS, 8) == 2,
+          "audio: U8 mono frames exact")
+    # Continuous + stop + flush.
+    cpu.write_mem(AUDIO_TOTAL, 8, 0)
+    cpu.write_mem(AUDIO_COMMIT, 8, 2)
+    cpu.write_mem(AUDIO_CTRL, 8, AUDIO_CTRL_ENABLE)
+    cpu._audio_tick(3)                          # 2 real + 1 silence
+    cpu.write_mem(AUDIO_CTRL, 8, 0)             # stop
+    _n = len(cpu.audio_out)
+    cpu._audio_tick(5)
+    check(len(cpu.audio_out) == _n
+          and cpu.read_mem(AUDIO_UNDERRUNS, 8) == 3,
+          "audio: continuous underruns, stop halts stream")
+    cpu.write_mem(AUDIO_COMMIT, 8, 3)
+    cpu.write_mem(AUDIO_CTRL, 8, AUDIO_CTRL_FLUSH)
+    check(cpu.read_mem(AUDIO_LEVEL, 8) == 0
+          and cpu.read_mem(AUDIO_TAIL, 8) == 0,
+          "audio: flush clears level/head/tail")
 
     # ---- Stage 6b SD-over-SPI (DECISIONS #19) ----
     cpu = F64(mem_size=1 << 20)

@@ -57,7 +57,13 @@ Stage 6g (DECISIONS #27): Ethernet MAC at `0x10009000` (span
 0x1800) — PIO packet windows (TX +0x800, RX +0x1000 read-only,
 2048 B each, one frame each way; no descriptor DMA), MAC/link
 (100 Mb/s full duplex in simulation)/counters, FCS appended/
-verified in hardware, PLIC source 7. Audio remains. Sv39-style paging: `ptbr` mode/ASID/root,
+verified in hardware, PLIC source 7.
+Stage 6h (DECISIONS #28): standalone audio I2S/PCM controller at
+`0x1000B000` — circular 2048-byte PIO buffer window, commit/total/
+start, 48 kHz S16 stereo default (S16/U8 mono/stereo), silence +
+underrun counter on empty, low-watermark/done/underrun/error IRQ,
+PLIC source 8; not HDMI audio (FPGA-stage TMDS, Jeff's call).
+Stage 6 remainder is complete in simulation. Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting
@@ -147,7 +153,10 @@ docs/DECISIONS.md, flagged for Jeff's review.
    6f. Boot ROM (reset vector, SD kernel load) — done
        19 Dec 2026 (DECISIONS #26).
    6g. Ethernet MAC (PIO packet windows, PLIC source 7) — done
-       19 Dec 2026 (DECISIONS #27). Audio remains.
+       19 Dec 2026 (DECISIONS #27).
+   6h. Audio I2S/PCM (circular PIO buffer, PLIC source 8) —
+       done 19 Dec 2026 (DECISIONS #28). Stage 6 remainder
+       complete; LenaOS compiling is next in Jeff's sequence.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
    Atomics (LR/SC/AMO) done 19 Dec 2026 (DECISIONS #21),
    ahead of `alloc` in Jeff's sequence.
@@ -162,7 +171,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/F64-ISA.md` — ISA definition draft
 - `docs/ARCHITECTURE.md` — architecture diagram (Stage 5)
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot ROM/SD-over-SPI/PS/2/DDR/display/Ethernet) + generated boot-ROM package + GHDL testbench with behavioural SD card (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot ROM/SD-over-SPI/PS/2/DDR/display/Ethernet/audio) + generated boot-ROM package + GHDL testbench with behavioural SD card (see rtl/README.md)
 - `boot/` — boot-ROM assembly source (generated image in golden/ + rtl/)
 - `programs/` — hello/fib/hangman assembly + .hex images
 - `tools/` — GHDL harness (directed + randomised vs golden model) + boot-ROM image generator

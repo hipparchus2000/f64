@@ -4,7 +4,8 @@
 //! (SD-over-SPI), #20 (PS/2), #21 (atomics), #24 (256 MiB DDR RAM
 //! + discovery stub), #25 (HDMI framebuffer display), #26 (boot
 //! ROM: reset vector, SD kernel image), #27 (Ethernet MAC, PIO
-//! packet windows). Every
+//! packet windows), #28 (audio I2S/PCM, circular PIO buffer).
+//! Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
 //!
@@ -50,6 +51,7 @@ pub mod memmap {
     pub const DDR_BASE: usize = 0x1000_7000;
     pub const DISP_BASE: usize = 0x1000_8000;
     pub const ETH_BASE: usize = 0x1000_9000; // span 0x1800 (#27)
+    pub const AUDIO_BASE: usize = 0x1000_B000; // span 0x1000 (#28)
     pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24, image #26
     pub const BOOTROM_SIZE: usize = 0x1_0000;
 }
@@ -249,6 +251,7 @@ pub mod plic {
     pub const SRC_PS2_MOUSE: u32 = 5;
     pub const SRC_DISPLAY: u32 = 6;
     pub const SRC_ETH: u32 = 7;
+    pub const SRC_AUDIO: u32 = 8;
 
     const CTX0: usize = PLIC_BASE + 0x1000;
 
@@ -752,9 +755,157 @@ pub mod eth {
     }
 }
 
+
+// ---------------------------------------------------------------- Audio
+pub mod audio {
+    //! Audio I2S/PCM (DECISIONS #28): standalone PCM controller
+    //! (not HDMI audio), circular 2048-byte PIO buffer window, no
+    //! DMA. Write frames at `tail()`, `commit(n)`, set total and
+    //! `start()`; one frame streams per tick (RATE is nominal for
+    //! the FPGA I2S divider). Empty FIFO while running emits
+    //! silence and counts underruns; low-watermark/done/underrun/
+    //! error IRQ on PLIC source 8. Config latches at start --
+    //! writes while running are ignored + error sticky.
+    use super::memmap::AUDIO_BASE;
+    use super::{mmio_read32, mmio_read64, mmio_write32, mmio_write8};
+
+    const CTRL: usize = AUDIO_BASE;
+    const STATUS: usize = AUDIO_BASE + 0x08;
+    const IRQ_ENABLE: usize = AUDIO_BASE + 0x10;
+    const RATE: usize = AUDIO_BASE + 0x18;
+    const FORMAT: usize = AUDIO_BASE + 0x20;
+    const TOTAL: usize = AUDIO_BASE + 0x28;
+    const COMMIT: usize = AUDIO_BASE + 0x30;   // write-only
+    const LEVEL: usize = AUDIO_BASE + 0x38;
+    const WATERMARK: usize = AUDIO_BASE + 0x40;
+    const CAPS: usize = AUDIO_BASE + 0x48;
+    const COUNTERS: usize = AUDIO_BASE + 0x50; // played, underruns,
+    // errors, head, tail -- 8-byte slots
+    pub const BUF: usize = AUDIO_BASE + 0x800;
+    pub const BUF_SIZE: usize = 2048;
+
+    pub const FMT_S16_STEREO: u32 = 0;   // reset default, 48 kHz
+    pub const FMT_S16_MONO: u32 = 1;
+    pub const FMT_U8_STEREO: u32 = 2;
+    pub const FMT_U8_MONO: u32 = 3;
+    pub const ST_RUNNING: u32 = 1;
+    pub const ST_LOW: u32 = 2;
+    pub const ST_DONE: u32 = 4;          // sticky, W1C
+    pub const ST_UNDERRUN: u32 = 8;      // sticky, W1C
+    pub const ST_ERROR: u32 = 16;        // sticky, W1C
+    pub const ST_VALID: u32 = 32;
+    pub const IRQ_LOW: u32 = 1;
+    pub const IRQ_DONE: u32 = 2;
+    pub const IRQ_UNDERRUN: u32 = 4;
+    pub const IRQ_ERROR: u32 = 8;
+
+    pub fn caps() -> u64 { unsafe { mmio_read64(CAPS) } }
+    pub fn status() -> u32 { unsafe { mmio_read32(STATUS) } }
+    pub fn running() -> bool { status() & ST_RUNNING != 0 }
+    pub fn valid() -> bool { status() & ST_VALID != 0 }
+    pub fn level() -> u32 { unsafe { mmio_read32(LEVEL) } }
+    pub fn tail() -> u32 { unsafe { mmio_read32(COUNTERS + 32) } }
+    pub fn head() -> u32 { unsafe { mmio_read32(COUNTERS + 24) } }
+    pub fn frame_bytes(format: u32) -> usize {
+        [4, 2, 2, 1].get(format as usize).copied().unwrap_or(4)
+    }
+    pub fn capacity_frames(format: u32) -> usize {
+        BUF_SIZE / frame_bytes(format)
+    }
+    pub fn set_rate(hz: u32) { unsafe { mmio_write32(RATE, hz) } }
+    pub fn rate() -> u32 { unsafe { mmio_read32(RATE) } }
+    /// Changing format while stopped flushes the FIFO.
+    pub fn set_format(f: u32) { unsafe { mmio_write32(FORMAT, f) } }
+    pub fn format() -> u32 { unsafe { mmio_read32(FORMAT) } }
+    /// Frames to play; 0 = continuous until `stop()`.
+    pub fn set_total(frames: u32) { unsafe { mmio_write32(TOTAL, frames) } }
+    pub fn set_watermark(frames: u32) {
+        unsafe { mmio_write32(WATERMARK, frames) }
+    }
+    pub fn set_irq_enable(v: u32) {
+        unsafe { mmio_write32(IRQ_ENABLE, v) }
+    }
+    pub fn irq_enable() -> u32 { unsafe { mmio_read32(IRQ_ENABLE) } }
+    pub fn clear_done() { unsafe { mmio_write32(STATUS, ST_DONE) } }
+    pub fn clear_underrun() {
+        unsafe { mmio_write32(STATUS, ST_UNDERRUN) }
+    }
+    pub fn clear_error() { unsafe { mmio_write32(STATUS, ST_ERROR) } }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Counters {
+        pub played: u32, pub underruns: u32, pub errors: u32,
+    }
+    pub fn counters() -> Counters {
+        let r = |i: usize| unsafe { mmio_read32(COUNTERS + 8 * i) };
+        Counters { played: r(0), underruns: r(1), errors: r(2) }
+    }
+
+    /// Append `frames` (already written at `tail()`) to the FIFO.
+    /// Overcommit is rejected whole by hardware + error sticky.
+    pub fn commit(frames: u32) { unsafe { mmio_write32(COMMIT, frames) } }
+    /// Copy PCM bytes into the window at the tail (wrapping) and
+    /// commit whole frames; returns frames committed. Caller
+    /// ensures free space (`capacity_frames - level()`).
+    pub fn write_pcm(pcm: &[u8]) -> usize {
+        let fb = frame_bytes(format());
+        let frames = pcm.len() / fb;
+        let base = tail() as usize * fb;
+        for (i, &b) in pcm[..frames * fb].iter().enumerate() {
+            unsafe { mmio_write8(BUF + (base + i) % BUF_SIZE, b) }
+        }
+        commit(frames as u32);
+        frames
+    }
+    /// Start streaming (config latches). Invalid config
+    /// error-completes: done+error stickies, not running.
+    pub fn start() { unsafe { mmio_write32(CTRL, 1) } }
+    pub fn stop() { unsafe { mmio_write32(CTRL, 0) } }
+    /// Flush FIFO (level/head/tail = 0); keeps running if running.
+    pub fn flush() {
+        unsafe { mmio_write32(CTRL, if running() { 3 } else { 2 }) }
+    }
+    /// Bounded poll play of one buffer's worth of PCM: configure,
+    /// preload, start, poll done. Err on hardware error/timeout.
+    /// For longer streams use low-IRQ refill with total=0.
+    pub fn play_poll(pcm: &[u8], rate_hz: u32, format: u32,
+                     spins: u32) -> Result<Counters, ()> {
+        if running() || pcm.len() > BUF_SIZE {
+            return Err(());
+        }
+        stop();
+        flush();
+        set_format(format);
+        set_rate(rate_hz);
+        if !valid() {
+            return Err(());
+        }
+        clear_done();
+        clear_underrun();
+        clear_error();
+        let frames = write_pcm(pcm);
+        set_total(frames as u32);
+        start();
+        for _ in 0..spins {
+            let st = status();
+            if st & ST_DONE != 0 {
+                let c = counters();
+                clear_done();
+                if st & ST_ERROR != 0 {
+                    clear_error();
+                    return Err(());
+                }
+                return Ok(c);
+            }
+            core::hint::spin_loop();
+        }
+        Err(())
+    }
+}
+
 // ------------------------------------------------------------ Trap core
 pub mod trap {
-    use super::{csr, display, eth, gpio, plic, ps2, sd, timer, uart};
+    use super::{audio, csr, display, eth, gpio, plic, ps2, sd, timer, uart};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -807,6 +958,7 @@ pub mod trap {
     pub static GPIO_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static VSYNC_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static ETH_IRQS: AtomicUsize = AtomicUsize::new(0);
+    pub static AUDIO_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static SOFTWARE_IRQS: AtomicUsize = AtomicUsize::new(0);
     /// PLIC claim order of the most recent external dispatch(es),
     /// for bring-up verification; wraps at 16.
@@ -870,6 +1022,19 @@ pub mod trap {
                     if eth::rx_ready() {
                         eth::set_irq_enable(
                             eth::irq_enable() & !eth::IRQ_RX);
+                    }
+                }
+                plic::SRC_AUDIO => {
+                    // Count + clear stickies; low is a level, so
+                    // mask IRQ_LOW until the driver refills and
+                    // re-enables it (audio::set_irq_enable).
+                    AUDIO_IRQS.fetch_add(1, Ordering::Relaxed);
+                    audio::clear_done();
+                    audio::clear_underrun();
+                    audio::clear_error();
+                    if audio::status() & audio::ST_LOW != 0 {
+                        audio::set_irq_enable(
+                            audio::irq_enable() & !audio::IRQ_LOW);
                     }
                 }
                 _ => {}
@@ -1063,6 +1228,8 @@ pub fn init() {
     ps2::set_irq_enable(ps2::Port::Keyboard, false);
     ps2::set_irq_enable(ps2::Port::Mouse, false);
     display::disable();
+    audio::stop();
+    audio::set_irq_enable(0);
 }
 
 // Keep fmt linked for Uart users that only use uprintln!.

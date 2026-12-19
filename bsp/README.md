@@ -1,7 +1,7 @@
 # f64 BSP — board support package (simulation SoC)
 
 Rust `no_std` crate for the f64 SoC simulation map
-(DECISIONS #17/#19/#20/#21/#24/#25/#26/#27), plus `boot.s`, the hand-assembled
+(DECISIONS #17/#19/#20/#21/#24/#25/#26/#27/#28), plus `boot.s`, the hand-assembled
 boot/trap/CSR shim. Gate-verified 19 Dec 2026 on the golden model
 (toolchain `hello-bsp/`, exact UART, instret 319863).
 
@@ -32,12 +32,16 @@ placed by the flat linker. Everything else is Rust.
   cache maintenance), MAC/link/counters, `send_poll`/`recv`;
   trap dispatcher counts source 7 and masks RX IRQ until
   `eth::rx_ack`.
+- `audio` — I2S/PCM controller (#28): circular 2048-byte PIO
+  buffer, commit/total/start, underrun counter, low-watermark
+  IRQ (PLIC source 8, dispatcher masks low until refill),
+  `play_poll` for one buffer, continuous + refill for streams.
 - `uart` — TX/RX + `core::fmt::Write` (`uprintln!` macro).
 - `timer` — mtime/mtimecmp/msip (hart 0 wired).
 - `gpio` — out/oe/in/irq-mask/status/set/clear.
 - `plic` — priority/enable/threshold/claim/complete, sources
   1 UART, 2 GPIO, 3 SD, 4 PS/2 kbd, 5 PS/2 mouse, 6 display,
-  7 Ethernet.
+  7 Ethernet, 8 audio.
 - `sd` — INIT/READ/WRITE polling driver, 512-byte blocks,
   buffer-window PIO, async `start_read` for IRQ completion.
 - `ps2` — keyboard/mouse byte FIFOs, overflow W1C, IRQ enable.

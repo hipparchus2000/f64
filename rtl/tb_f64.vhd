@@ -39,6 +39,8 @@
 -- injected 1 byte/cycle after reset; TX wire frames captured
 -- and reported as ETH_TX hex + ETH_TX_LENS.  ETH_LINK_UP 0 =
 -- link down.
+-- Stage 6h (DECISIONS #28): audio PCM peer -- aud_* frame stream
+-- captured byte-exact and reported as AUDIO_TX hex + frame count.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -134,12 +136,17 @@ architecture sim of tb_f64 is
   shared variable ps2_kbd_mem, ps2_mouse_mem : io_pt;
   shared variable ps2_kbd_tx_mem, ps2_mouse_tx_mem : io_pt;
   shared variable eth_rx_mem, eth_rx_last_mem, eth_tx_mem : io_pt;
+  shared variable aud_tx_mem : io_pt;
   signal eth_rx_count_r, eth_rx_idx_r : natural := 0;
   signal eth_tx_count_r, eth_tx_frames_r : natural := 0;
   signal eth_rx_data_s, eth_tx_data_s
     : std_logic_vector(7 downto 0) := (others => '0');
   signal eth_rx_valid_s, eth_rx_last_s : std_logic := '0';
   signal eth_tx_valid_s, eth_tx_last_s : std_logic := '0';
+  signal aud_tx_count_r, aud_tx_frames_r : natural := 0;
+  signal aud_data_s : std_logic_vector(31 downto 0) := (others => '0');
+  signal aud_valid_s : std_logic := '0';
+  signal aud_len_s : std_logic_vector(2 downto 0) := (others => '0');
   signal ps2_kbd_count_r, ps2_mouse_count_r : natural := 0;
   signal ps2_kbd_idx_r, ps2_mouse_idx_r : natural := 0;
   signal ps2_kbd_tx_count_r, ps2_mouse_tx_count_r : natural := 0;
@@ -373,7 +380,9 @@ begin
       eth_rx_data => eth_rx_data_s, eth_rx_valid => eth_rx_valid_s,
       eth_rx_last => eth_rx_last_s,
       eth_tx_data => eth_tx_data_s, eth_tx_valid => eth_tx_valid_s,
-      eth_tx_last => eth_tx_last_s
+      eth_tx_last => eth_tx_last_s,
+      aud_data => aud_data_s, aud_valid => aud_valid_s,
+      aud_len => aud_len_s
     );
 
   -- Display scanout read port (DECISIONS #25): combinational byte
@@ -808,6 +817,18 @@ begin
           eth_rx_valid_s <= '0';
           eth_rx_last_s <= '0';
         end if;
+        if aud_valid_s = '1' then
+          for i in 0 to 3 loop
+            if i < to_integer(unsigned(aud_len_s))
+               and aud_tx_count_r + i < MAX_IO then
+              aud_tx_mem.write_byte(aud_tx_count_r + i,
+                aud_data_s(i * 8 + 7 downto i * 8));
+            end if;
+          end loop;
+          aud_tx_count_r <= aud_tx_count_r
+            + to_integer(unsigned(aud_len_s));
+          aud_tx_frames_r <= aud_tx_frames_r + 1;
+        end if;
         if eth_tx_valid_s = '1' and eth_tx_count_r < MAX_IO then
           eth_tx_mem.write_byte(eth_tx_count_r, eth_tx_data_s);
           eth_tx_count_r <= eth_tx_count_r + 1;
@@ -916,6 +937,21 @@ begin
     writeline(out_f, l);
     write(l, string'("ETH_TX_FRAMES ")
              & integer'image(eth_tx_frames_r));
+    writeline(out_f, l);
+    for i in 0 to MAX_IO - 1 loop
+      if i < aud_tx_count_r then
+        uart_hex(2 * i + 1 to 2 * i + 2)
+          := hex8(aud_tx_mem.read_byte(i));
+      end if;
+    end loop;
+    if aud_tx_count_r > 0 then
+      write(l, string'("AUDIO_TX ") & uart_hex(1 to 2 * aud_tx_count_r));
+    else
+      write(l, string'("AUDIO_TX "));
+    end if;
+    writeline(out_f, l);
+    write(l, string'("AUDIO_TX_FRAMES ")
+             & integer'image(aud_tx_frames_r));
     writeline(out_f, l);
     for i in 0 to 31 loop
       dbg_reg_addr <= std_logic_vector(to_unsigned(i, 5));

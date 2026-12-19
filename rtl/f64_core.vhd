@@ -142,6 +142,7 @@ architecture rtl of f64_core is
   constant DDR_BASE   : u64 := x"0000000010007000";
   constant DISP_BASE  : u64 := x"0000000010008000";
   constant ETH_BASE   : u64 := x"0000000010009000";
+  constant AUDIO_BASE : u64 := x"000000001000B000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
@@ -171,6 +172,10 @@ architecture rtl of f64_core is
           and addr < ETH_BASE + 16#1000#)
       or (addr >= ETH_BASE + 16#1000#                      -- eth RX buf RO
           and addr < ETH_BASE + 16#1800#)
+      or (reg_slot(addr, AUDIO_BASE, 16#00#, 16#70#)       -- audio (#28)
+          and addr /= AUDIO_BASE + 16#30#)                 -- COMMIT WO
+      or (addr >= AUDIO_BASE + 16#800#                     -- audio buf
+          and addr < AUDIO_BASE + 16#1000#)
       or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
       or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)        -- msip[0..3]
       or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)        -- mtimecmp
@@ -212,6 +217,12 @@ architecture rtl of f64_core is
       or addr = ETH_BASE + 16#30# or addr = ETH_BASE + 16#40#
       or (addr >= ETH_BASE + 16#800#                       -- eth TX buf
           and addr < ETH_BASE + 16#1000#)
+      or addr = AUDIO_BASE or addr = AUDIO_BASE + 8        -- audio (#28)
+      or addr = AUDIO_BASE + 16#10# or addr = AUDIO_BASE + 16#18#
+      or addr = AUDIO_BASE + 16#20# or addr = AUDIO_BASE + 16#28#
+      or addr = AUDIO_BASE + 16#30# or addr = AUDIO_BASE + 16#40#
+      or (addr >= AUDIO_BASE + 16#800#                     -- audio buf
+          and addr < AUDIO_BASE + 16#1000#)
       or addr = SD_BASE                                    -- SD control
       or addr = SD_BASE + 16#08#                           -- SD status W1C
       or addr = SD_BASE + 16#10#                           -- SD lba

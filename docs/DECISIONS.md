@@ -1241,3 +1241,117 @@ Ethernet → audio). MMIO `0x10009000`, PLIC source 7.
   gate already proven) and LenaOS's own porting work, not by
   missing devices; audio is not on that path unless LenaOS
   requires it to boot.
+
+## #28 Audio I2S/PCM, Stage 6h (19 Dec 2026, flagged for Jeff)
+
+Stage 6 remainder slice 5, last (DDR #24 → HDMI #25 → boot ROM
+#26 → Ethernet #27 → audio). MMIO `0x1000B000`, PLIC source 8.
+**Stage 6 remainder is complete in simulation.**
+
+- **Standalone I2S/PCM-shaped controller, not HDMI audio.**
+  *Flagged: this slice's main design choice, Jeff's call.* HDMI
+  audio rides the #25 display slice's FPGA-stage TMDS work
+  (audio sample packets in blanking, clock regeneration) and
+  cannot be exercised until that exists; a standalone PCM
+  controller is simulation-honest now, gives LenaOS an audio
+  device to drive, and on a board maps to I2S pins + codec
+  (Arty-class PMOD) or, later, the same sample stream feeding
+  HDMI audio packets. Nothing in the register contract assumes
+  which wire it drives.
+- **Circular PIO buffer, not descriptor-ring DMA** (SD #19 /
+  Ethernet #27 precedent, same reasoning: no DMA coherency
+  contract, no descriptor ABI before LenaOS has an audio stack,
+  deterministic simulation; CAPS bit48 advertises PIO for a v2).
+  One 4 KiB page: registers + 2048-byte circular TX window at
+  `+0x800`. Software writes PCM frames at TAIL, COMMITs a frame
+  count, sets TOTAL and starts; refill ahead of TAIL on the
+  low-watermark IRQ for streams longer than the buffer
+  (512 S16-stereo frames ≈ 10.7 ms at 48 kHz — refill IRQ rate
+  ~47/s at half-buffer watermark, trivial for the OOO core;
+  a DMA ring is a v2 if CPU copy ever matters).
+- **Register map** (8-byte slots): `+0x00` CTRL RW (bit0
+  enable/run — reads back running, auto-clears on done/invalid
+  start; bit1 flush write-1, reads 0; flush store without bit0
+  also stops), `+0x08` STATUS (running/low/valid live RO;
+  done/underrun/error sticky W1C), `+0x10` IRQ_ENABLE RW
+  (low/done/underrun/error; PLIC source 8 level is the OR of
+  enabled conditions, low = running & LEVEL ≤ WATERMARK),
+  `+0x18` RATE RW32 Hz (reset 48000; valid 8000/11025/16000/
+  22050/32000/44100/48000/88200/96000), `+0x20` FORMAT RW32
+  (0=S16 stereo reset default, 1=S16 mono, 2=U8 stereo,
+  3=U8 mono; change while stopped flushes the FIFO), `+0x28`
+  TOTAL RW32 frames to play (0 = continuous until stop),
+  `+0x30` COMMIT WO32 (append n frames at TAIL; overcommit
+  rejected whole + error sticky + errors counter, FIFO
+  untouched), `+0x38` LEVEL RO32, `+0x40` WATERMARK RW32
+  (reset 64), `+0x48` CAPS RO64 (version 1 | buf 2048<<16 |
+  formats 0b1111<<32 | PIO<<48), `+0x50..+0x70` RO32 played /
+  underruns / errors / head / tail. RO/WO/undefined accesses
+  fault precisely, as elsewhere.
+- **Stream contract.** Config (rate/format/total/watermark)
+  latches at start; config writes while running are ignored +
+  error sticky + errors++. One frame streams per tick (model:
+  retired instruction, RTL: clock, `aud_data/valid/len` frame
+  port to the TB peer; I2S bit clock/LRCK/codec config are
+  FPGA-stage — RATE is the nominal rate for that divider, as
+  Ethernet's 100 Mb/s link streams 1 byte/clock in simulation).
+  Empty FIFO while running emits a silence frame (zero bytes,
+  frame-sized) and counts an underrun, so a bounded TOTAL play
+  is exact — captured PCM + silence in model `audio_out` / TB
+  `AUDIO_TX` — while LEVEL/HEAD/TAIL/counters mid-stream are
+  timing-dependent and exact once done/stopped (SD BUSY
+  contract, #19). Same-cycle CTRL/STATUS/COMMIT writes apply
+  before that tick in both model and RTL (write-then-tick);
+  writing the window at/behind HEAD while running races the
+  streamer. Invalid config at start (bad rate/format,
+  watermark > capacity) error-completes with done+error so a
+  waiter always wakes. WFI fast-forward in the model advances
+  to the next low/underrun/done IRQ event.
+- **BSP.** `audio` module (caps/status/level/head/tail,
+  rate/format/total/watermark, irq enable, W1C clears,
+  counters, `commit`/`write_pcm` wrap-aware, start/stop/flush,
+  `play_poll` one-buffer), `memmap::AUDIO_BASE`, PLIC
+  `SRC_AUDIO`; trap dispatcher counts source 8, clears
+  stickies and masks IRQ_LOW while low until the driver
+  refills + re-enables. `cargo check` clean (host); no BSP
+  gate re-run this slice (directed programs cover the
+  contract, as #24–#27).
+- **Verification (19 Dec 2026).** Full `tests/run-tests.sh` pass
+  (3m28s): golden model **706 checks** (was 687; reset 48k S16
+  stereo/caps/valid, buffer readback, overcommit rejected,
+  config-while-running error, low-watermark PLIC source 8
+  claim, bounded play exact samples+silence, W1C, invalid-rate
+  start error-complete, U8 mono, continuous/stop/flush,
+  RO/WO/undefined/past-window faults), assembler 112,
+  instruction suite 301, 4 program cases, **93 directed GHDL
+  programs** (3 new, all trace-exact: `soc_audio_play` —
+  16-frame sine exact capture, 256-frame low-watermark claim=8
+  then done claim, U8 mono at 22050, 280 frames captured
+  byte-exact vs golden, 557 cycles; `soc_audio_underrun` —
+  overcommit error, 4 pattern frames + 6 silence exact,
+  underruns=6, invalid-rate start error-completes, 186 cycles;
+  `soc_audio_faults` — RO/WO/undefined/past-window/CAPS precise
+  faults, trace-exact dispatch), 24 randomised / 7,139
+  commits, 8 paging-randomised / 4,344, 8 SoC-randomised /
+  **4,581** commits (audio config/commit/flush/W1C/window +
+  PLIC source 8 in the mix, never started — streaming timing
+  is not trace-exact), 4 GHDL program cases. BSP `cargo check`
+  clean (host). Limits: TX only (no capture/input), no volume/
+  mute, no S24/S32 formats, I2S pins/codec + HDMI audio are
+  FPGA-stage.
+- **Stage 6 remainder complete + LenaOS compiling readiness.**
+  The SoC surface is complete in simulation: UART, timer/RTC,
+  GPIO, PLIC (sources 1–8), SD-over-SPI, PS/2 kbd/mouse, DDR
+  discovery (256 MiB), HDMI framebuffer, boot ROM (SD kernel
+  load with boot args), Ethernet MAC, audio PCM — golden
+  model, RTL and BSP driver for each, all trace-exact against
+  the model. Compiling LenaOS for f64 is therefore gated by
+  the toolchain (cg_clif `f64-unknown-none`; core+alloc+BSP
+  gate already proven) and LenaOS's own porting work (kernel
+  entry on the boot contract, drivers over the BSP/MMIO map,
+  paging/PMP setup), not by missing devices. Remaining
+  hardware-stage items are FPGA work, not simulation slices:
+  DDR training/controller, TMDS (+HDMI audio if Jeff chooses
+  it), RMII/MII+PHY, I2S/codec, PS/2 wire protocol, real
+  UART/SD clocking. Per Jeff's sequence: LenaOS compiling
+  next, pause before the inference accelerator (step 6).

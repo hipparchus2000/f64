@@ -1622,3 +1622,85 @@ Next: SoC integration (MMIO decode, PLIC 9/10, DMA arbitration
 through L2), descriptor/command-ring, 32-MAC/cycle lane widening,
 BSP drivers, LenaOS dispatch with VDOT/software fallback, then
 quad core replication + coherence. No board decision changed.
+
+## 35. Inference + blitter SoC integration (19 Dec 2026)
+
+Jeff lifted the pause (#34) and approved SoC integration the same
+evening.  The standalone engines are now wired into the SoC
+unchanged as compute cores (`busy_o`/`done_o` added); a sequencer
+in `f64_soc.vhd` owns the architectural contract, mirrored
+function-for-function in the golden model (the specification) and
+the Rust emulator.
+
+**MMIO.**  Inference `0x1000C000` (PLIC source 9), blitter
+`0x1000D000` (PLIC source 10), one 4 KiB page each, 8-byte
+register slots, exact-base decode, merge-on-store, no vector
+MMIO.  Device registers: inference A/B/C/M/K/N/CFG at
++0x10..+0x40 (CFG shift[7:0], relu[8]); blitter SRC/DST/
+SRC_STRIDE/DST_STRIDE/WIDTH/HEIGHT/CFG/COLOUR at +0x10..+0x48
+(strides in pixels; CFG mode[1:0] 0=fill/1=copy/2=alpha,
+alpha[15:8]).  Common tail: CTRL +0x00 (irq_enable, start
+write-1, ring_enable), STATUS +0x08 (done/busy/error/
+ring_nonempty, error code [15:8]; done+error sticky W1C, PLIC
+level = irq_enable & (done|error)), CAPS +0x80 =
+`0x0100004000010001` (version 1, lanes 1, descriptor 64 B, ring
+max 256), RING_BASE +0x88, RING_SIZE +0x90, RING_HEAD +0x98 RO,
+RING_TAIL +0xA0 (doorbell), COMPLETED +0xA8, ERRORS +0xB0.
+Reserved offsets fault.  Address/colour/CFG stores mask to 32
+bits, dimension/stride to 16.
+
+**Jobs.**  Direct start (CTRL.start) or 64-byte command-ring
+descriptors (opcode 1, seq[63:32], device fields packed, word 6
+completion writeback status/err/seq-echo).  Ring size power of
+two 2..256, base 64-aligned in RAM, head==tail empty so size-1
+outstanding; tail write is the doorbell, ring-enable also kicks;
+disabling while idle resets head/tail.  Jobs validate whole
+before any DMA write (no partial writes on error): dims/mode/
+shift (code 1), address range/alignment incl. nonzero descriptor
+address high half (2), bad opcode (3), ring config/tail (4),
+stride<width (5; fill ignores source).  Invalid descriptors
+error-complete, advance head and the ring continues; bad ring
+config / rejected tail set done+error and count ERRORS but not
+COMPLETED; every consumed descriptor and every direct start
+counts COMPLETED.  Starting does not clear done/error stickies.
+
+**DMA + coherency.**  Both engines and both ring fetch/completion
+writers share one 32-bit physical-RAM DMA word port through a
+round-robin arbiter (TB RAM in simulation; arbitrated DDR/L2 on
+FPGA).  DMA bypasses the D-cache like display scanout: software
+CACHE-cleans inputs/descriptors before start/doorbell and
+invalidates outputs/completion words after done (BSP drivers do
+this).  Overlapping buffers are defined by exact raster order
+(inference i,j,k; blitter y,x); golden/emulator execute in that
+order, not snapshot order.  Golden/emulator complete jobs
+functionally at the start/doorbell store (BUSY never observed);
+RTL BUSY/head timing is timing-dependent, completion state,
+counters, writeback, PLIC-after-settle and RAM exact — directed
+tests settle via timer/WFI like SD.  Config writes while a
+device is busy are ignored in RTL; software waits for done/head
+before reconfiguring (same contract as SD BUSY).
+
+**Verification.**  Golden self-test 720 checks (was 706);
+standalone inference/blitter/quad TBs still pass; 4 new directed
+trace-compared programs (direct+PLIC, ring wrap+bad descriptors,
+concurrent rings over the arbiter, faults) — 97 directed total —
+plus randomised SoC programs poking accel registers (never
+starting a job) and emulator trace-diff including accel final
+state.  The concurrent-ring test also exposed a pre-existing
+core bug: a D-cache fill starting in the same cycle as an
+inflight MMIO access sampled the MMIO read data as fill beat 0
+(MMIO has dmem-port priority); fill/writeback beats now advance
+only when the port actually carried them (`port_owner_v`).
+Gates: GHDL harness 97 directed + 8 randomised + 8 paging +
+8 SoC randomised trace-compared programs pass; emulator
+trace-diff 122 cases (97 directed + 24 randomised + boot-ROM)
+identical; BSP `cargo check` pass; GHDL `--synth` of `f64_soc`
+(with both engines) pass.  Core `--synth` still OOMs (#33); no
+LUT/Fmax claimed.
+
+**Not in this slice** (next, in #34's order): 32-MAC/cycle lane
+widening (CAPS lanes stays 1), LenaOS dispatch with VDOT/software
+fallback, quad core replication + coherence, FPGA DMA/L2 and
+board work.  BSP gained `accel`/`inference`/`blitter` drivers
+(direct poll + ring producer, cache clean/flush) and PLIC 9/10
+trap handling.

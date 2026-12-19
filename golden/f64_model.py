@@ -282,6 +282,8 @@ PLIC_SRC_PS2_MOUSE = 5
 PLIC_SRC_DISPLAY = 6
 PLIC_SRC_ETH = 7
 PLIC_SRC_AUDIO = 8
+PLIC_SRC_INFERENCE = 9
+PLIC_SRC_BLITTER = 10
 # Stage 6b SD-over-SPI controller (DECISIONS #19, flagged for Jeff):
 # one 4 KiB page after the PLIC's two.  CONTROL is write-only (store
 # a command: 0 nop, 1 INIT, 2 READ/CMD17, 3 WRITE/CMD24, anything
@@ -487,6 +489,83 @@ AUDIO_IRQ_LOW, AUDIO_IRQ_DONE = 1, 2
 AUDIO_IRQ_UNDERRUN, AUDIO_IRQ_ERROR = 4, 8
 AUDIO_CAPS_VALUE = 1 | (AUDIO_BUF_SIZE << 16) | (0b1111 << 32) | (1 << 48)
 
+# Stage 8a/8b SoC integration (DECISIONS #35, flagged for Jeff): the
+# standalone inference accelerator (rtl/inference, int8 matmul) and
+# blitter (rtl/blitter, XRGB8888 fill/copy/alpha) wired into the SoC
+# as DMA masters with a shared command-ring pattern.  One 4 KiB page
+# each, 8-byte register slots, merge-on-store, exact-base decode.
+# Device registers live below +0x80; the common tail at +0x80 is
+# CAPS / RING_BASE / RING_SIZE / RING_HEAD / RING_TAIL (doorbell) /
+# COMPLETED / ERRORS.  PLIC sources 9 (inference) / 10 (blitter),
+# level = CTRL.irq_enable & (STATUS.done | STATUS.error), both
+# sticky W1C.  CTRL: bit0 irq_enable, bit1 start (write-1, reads 0),
+# bit2 ring_enable.  STATUS: bit0 done (W1C), bit1 busy (RO; never
+# set in the model, which completes jobs functionally at the start /
+# doorbell store -- BUSY duration is timing-dependent, the SD
+# contract #19), bit2 error (W1C), bit3 ring_nonempty (RO),
+# bits[15:8] last error code (RO, cleared with error W1C).
+# DMA reads/writes physical RAM, bypassing the D-cache exactly like
+# display scanout (#25): software CACHE-cleans inputs + descriptors
+# before the doorbell and CACHE-invalidates outputs + completion
+# words after done.  Jobs are validated whole before any DMA write:
+# an invalid direct start error-completes (done+error, no writes);
+# an invalid descriptor error-completes in its completion word and
+# the ring advances to the next descriptor (never wedges).
+# Overlap between input and output buffers is defined by the RTL
+# raster order (matmul i,j,k with C written per dot product; blitter
+# raster y,x reading src/dst per pixel), mirrored here loop for loop.
+INF_BASE = 0x1000C000
+BLIT_BASE = 0x1000D000
+ACCEL_BASES = (INF_BASE, BLIT_BASE)
+ACCEL_CTRL, ACCEL_STATUS = 0x00, 0x08
+ACCEL_CAPS, ACCEL_RING_BASE = 0x80, 0x88
+ACCEL_RING_SIZE, ACCEL_RING_HEAD = 0x90, 0x98
+ACCEL_RING_TAIL, ACCEL_COMPLETED = 0xA0, 0xA8
+ACCEL_ERRORS = 0xB0
+# Inference device registers (offsets): A/B/C phys addrs, M/K/N dims,
+# CFG shift[7:0] + relu[8].
+INF_A, INF_B, INF_C = 0x10, 0x18, 0x20
+INF_M, INF_K, INF_N, INF_CFG = 0x28, 0x30, 0x38, 0x40
+# Blitter device registers: SRC/DST phys addrs, strides in pixels,
+# WIDTH/HEIGHT pixels, CFG mode[1:0] (0 fill, 1 copy, 2 alpha) +
+# alpha[15:8], COLOUR XRGB8888.
+BLIT_SRC, BLIT_DST = 0x10, 0x18
+BLIT_SSTRIDE, BLIT_DSTRIDE = 0x20, 0x28
+BLIT_WIDTH, BLIT_HEIGHT = 0x30, 0x38
+BLIT_CFG, BLIT_COLOUR = 0x40, 0x48
+ACCEL_CTRL_IRQ, ACCEL_CTRL_START, ACCEL_CTRL_RING = 1, 2, 4
+ACCEL_ST_DONE, ACCEL_ST_BUSY = 1, 2
+ACCEL_ST_ERROR, ACCEL_ST_RING = 4, 8
+# CAPS: version[15:0]=1, lanes[31:16]=1 (1 MAC / 1 pixel per cycle
+# in this slice; widening is a later slice), descriptor bytes
+# [47:32]=64, max ring entries [63:48]=256.
+ACCEL_CAPS_VALUE = 1 | (1 << 16) | (64 << 32) | (256 << 48)
+ACCEL_DESC_BYTES = 64
+ACCEL_RING_MAX = 256
+ACCEL_OP = 1            # descriptor word0 op[7:0]; seq in [63:32]
+# Error codes (STATUS[15:8], descriptor completion word6[15:8]).
+ACCEL_ERR_NONE, ACCEL_ERR_DIMS = 0, 1     # zero dim / bad mode/shift
+ACCEL_ERR_ADDR, ACCEL_ERR_OP = 2, 3       # range/align, bad desc op
+ACCEL_ERR_RING, ACCEL_ERR_STRIDE = 4, 5   # ring config, stride<width
+# Descriptor (64 bytes, 8 little-endian u64, in RAM):
+#   w0 op[7:0]=1 | flags[15:8] (ignored) | seq[63:32]
+#   inference: w1 A, w2 B, w3 C,
+#              w4 M[15:0]|K[31:16]|N[47:32]|shift[55:48]|relu[56]
+#   blitter:   w1 SRC, w2 DST,
+#              w3 sstride[15:0]|dstride[31:16]|width[47:32]|height[63:48]
+#              w4 mode[7:0]|alpha[15:8]|colour[63:32]
+#   w5 reserved (ignored), w7 reserved (ignored)
+#   w6 completion (HW writes): status[7:0]=1 done | err[15:8] |
+#              seq echo[63:32]; software zeroes w6 before doorbell.
+# Ring: RING_SIZE entries (0 = disabled, else power of two
+# 2..256), RING_BASE 64-aligned with the whole ring inside RAM,
+# head = hardware consumer, tail = software producer (write =
+# doorbell); head == tail is empty, so size-1 descriptors can be
+# outstanding.  Ring config writes are ignored while the ring is
+# nonempty/busy in RTL (the model drains synchronously, so it is
+# never nonempty at a store); disabling the ring (CTRL.ring_enable
+# 1->0 while idle) resets head = tail = 0.
+
 
 def eth_fcs(frame):
     """Ethernet FCS (CRC-32/ISO-HDLC) of a frame without FCS,
@@ -617,6 +696,19 @@ def soc_register(pa):
         return ("audio_ro", True, False)
     if AUDIO_BUF <= pa < AUDIO_BUF + AUDIO_BUF_SIZE:
         return ("audio_buf", True, True)
+    for _base, _dev in ((INF_BASE, (INF_A, INF_B, INF_C, INF_M, INF_K,
+                                    INF_N, INF_CFG)),
+                        (BLIT_BASE, (BLIT_SRC, BLIT_DST, BLIT_SSTRIDE,
+                                     BLIT_DSTRIDE, BLIT_WIDTH,
+                                     BLIT_HEIGHT, BLIT_CFG,
+                                     BLIT_COLOUR))):
+        _off = pa - _base
+        if _off in (ACCEL_CTRL, ACCEL_STATUS, ACCEL_RING_BASE,
+                    ACCEL_RING_SIZE, ACCEL_RING_TAIL) or _off in _dev:
+            return ("accel_rw", True, True)
+        if _off in (ACCEL_CAPS, ACCEL_RING_HEAD, ACCEL_COMPLETED,
+                    ACCEL_ERRORS):
+            return ("accel_ro", True, False)
     if pa == MTIME:
         return ("mtime", True, True)
     if pa == MTIME_FREQ:
@@ -1497,6 +1589,15 @@ class F64:
         self.audio_errors = 0
         self.audio_out = bytearray()
         self._audio_latched = None   # dict at start: fmt/total/wm/remain
+        # Stage 8a/8b accelerators (DECISIONS #35): [inference,
+        # blitter] register/ring state.  Jobs complete functionally
+        # at the start/doorbell store, so busy is never observed
+        # here; completion state, counters, descriptor writeback
+        # and DMA results in RAM are exact.
+        self.accel = [dict(ctrl=0, done=False, error=False, err=0,
+                           ring_base=0, ring_size=0, ring_head=0,
+                           ring_tail=0, completed=0, errors=0,
+                           regs={}) for _ in range(2)]
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -1799,6 +1900,202 @@ class F64:
                     self.audio_running = False
                     self.audio_done = True
 
+    # -- Stage 8a/8b inference + blitter (DECISIONS #35) -------------
+    def _accel_status(self, i):
+        a = self.accel[i]
+        st = 0
+        if a["done"]:
+            st |= ACCEL_ST_DONE
+        # BUSY never set: functional completion (SD contract #19).
+        if a["error"]:
+            st |= ACCEL_ST_ERROR
+        if a["ring_head"] != a["ring_tail"]:
+            st |= ACCEL_ST_RING
+        return st | ((a["err"] & 0xFF) << 8)
+
+    def _accel_range_ok(self, addr, length):
+        return addr + length <= self.mem_size
+
+    def _accel_validate(self, i, prm):
+        """Whole-job validation before any DMA write; returns an
+        ACCEL_ERR_* code.  Mirrored in rtl/f64_soc.vhd and the Rust
+        emulator."""
+        if i == 0:      # inference: C[MxN] = requant(A[MxK] . B[KxN])
+            if not prm["m"] or not prm["k"] or not prm["n"] \
+                    or prm["shift"] > 31:
+                return ACCEL_ERR_DIMS
+            if prm["c"] & 3 \
+                    or not self._accel_range_ok(
+                        prm["a"], prm["m"] * prm["k"]) \
+                    or not self._accel_range_ok(
+                        prm["b"], prm["k"] * prm["n"]) \
+                    or not self._accel_range_ok(
+                        prm["c"], prm["m"] * prm["n"] * 4):
+                return ACCEL_ERR_ADDR
+            return ACCEL_ERR_NONE
+        # blitter: XRGB8888 fill/copy/alpha, strides in pixels
+        if prm["mode"] > 2 or not prm["w"] or not prm["h"]:
+            return ACCEL_ERR_DIMS
+        if prm["dstride"] < prm["w"] or (prm["mode"] != 0
+                                         and prm["sstride"] < prm["w"]):
+            return ACCEL_ERR_STRIDE
+        dst_len = ((prm["h"] - 1) * prm["dstride"] + prm["w"]) * 4
+        if prm["dst"] & 3 or not self._accel_range_ok(prm["dst"],
+                                                      dst_len):
+            return ACCEL_ERR_ADDR
+        if prm["mode"] != 0:
+            src_len = ((prm["h"] - 1) * prm["sstride"]
+                       + prm["w"]) * 4
+            if prm["src"] & 3 or not self._accel_range_ok(
+                    prm["src"], src_len):
+                return ACCEL_ERR_ADDR
+        return ACCEL_ERR_NONE
+
+    def _accel_execute(self, i, prm):
+        """Run a validated job in exact RTL raster order, so
+        overlapping input/output buffers behave identically."""
+        mem = self.mem
+        if i == 0:
+            for r in range(prm["m"]):
+                for c in range(prm["n"]):
+                    acc = 0
+                    for k in range(prm["k"]):
+                        av = mem[prm["a"] + r * prm["k"] + k]
+                        bv = mem[prm["b"] + k * prm["n"] + c]
+                        acc += (av - 256 if av > 127 else av) \
+                            * (bv - 256 if bv > 127 else bv)
+                    v = acc >> prm["shift"]   # arithmetic, as VHDL
+                    if prm["relu"] and v < 0:
+                        v = 0
+                    off = prm["c"] + (r * prm["n"] + c) * 4
+                    mem[off:off + 4] = (v & 0xFFFFFFFF).to_bytes(
+                        4, "little")
+            return
+        for y in range(prm["h"]):
+            for x in range(prm["w"]):
+                doff = prm["dst"] + (y * prm["dstride"] + x) * 4
+                if prm["mode"] == 0:
+                    px = prm["colour"]
+                else:
+                    soff = prm["src"] + (y * prm["sstride"] + x) * 4
+                    px = int.from_bytes(mem[soff:soff + 4], "little")
+                    if prm["mode"] == 2:
+                        dst = int.from_bytes(mem[doff:doff + 4],
+                                             "little")
+                        a = prm["alpha"]
+                        src_px, px = px, 0xFF000000
+                        for ch in range(3):
+                            v = (((src_px >> (ch * 8)) & 0xFF) * a
+                                 + ((dst >> (ch * 8)) & 0xFF)
+                                 * (255 - a)) >> 8
+                            px |= v << (ch * 8)
+                mem[doff:doff + 4] = (px & 0xFFFFFFFF).to_bytes(
+                    4, "little")
+
+    def _accel_finish(self, i, err):
+        a = self.accel[i]
+        a["done"] = True
+        a["completed"] = (a["completed"] + 1) & MASK64
+        if err:
+            a["error"] = True
+            a["err"] = err
+            a["errors"] = (a["errors"] + 1) & MASK64
+
+    def _accel_direct_params(self, i):
+        r = self.accel[i]["regs"]
+        if i == 0:
+            cfg = r.get(INF_CFG, 0)
+            return dict(a=r.get(INF_A, 0), b=r.get(INF_B, 0),
+                        c=r.get(INF_C, 0), m=r.get(INF_M, 0),
+                        k=r.get(INF_K, 0), n=r.get(INF_N, 0),
+                        shift=cfg & 0xFF, relu=bool(cfg & 0x100))
+        cfg = r.get(BLIT_CFG, 0)
+        return dict(src=r.get(BLIT_SRC, 0), dst=r.get(BLIT_DST, 0),
+                    sstride=r.get(BLIT_SSTRIDE, 0),
+                    dstride=r.get(BLIT_DSTRIDE, 0),
+                    w=r.get(BLIT_WIDTH, 0), h=r.get(BLIT_HEIGHT, 0),
+                    mode=cfg & 3, alpha=(cfg >> 8) & 0xFF,
+                    colour=r.get(BLIT_COLOUR, 0))
+
+    def _accel_direct_start(self, i):
+        prm = self._accel_direct_params(i)
+        err = self._accel_validate(i, prm)
+        if not err:
+            self._accel_execute(i, prm)
+        self._accel_finish(i, err)
+
+    def _accel_ring_config_ok(self, i):
+        a = self.accel[i]
+        size = a["ring_size"]
+        return (2 <= size <= ACCEL_RING_MAX
+                and size & (size - 1) == 0
+                and a["ring_base"] & (ACCEL_DESC_BYTES - 1) == 0
+                and self._accel_range_ok(
+                    a["ring_base"], size * ACCEL_DESC_BYTES))
+
+    def _accel_drain_ring(self, i):
+        """Consume descriptors head..tail (wrapping), snapshot
+        each 64-byte descriptor before running it, write its
+        completion word (w6) afterwards, advance head.  Invalid
+        descriptors error-complete and the ring moves on."""
+        a = self.accel[i]
+        if not a["ctrl"] & ACCEL_CTRL_RING:
+            return
+        if a["ring_head"] == a["ring_tail"]:
+            return
+        if not self._accel_ring_config_ok(i):
+            # Bad ring config at doorbell: error-complete the
+            # submission as a whole, head/tail unchanged, no DMA.
+            a["done"] = True
+            a["error"] = True
+            a["err"] = ACCEL_ERR_RING
+            a["errors"] = (a["errors"] + 1) & MASK64
+            return
+        while a["ring_head"] != a["ring_tail"]:
+            base = a["ring_base"] + a["ring_head"] * ACCEL_DESC_BYTES
+            w = [int.from_bytes(self.mem[base + 8 * j:
+                                         base + 8 * j + 8],
+                                "little") for j in range(8)]
+            seq = (w[0] >> 32) & 0xFFFFFFFF
+            if w[0] & 0xFF != ACCEL_OP:
+                err = ACCEL_ERR_OP
+            elif i == 0:
+                prm = dict(a=w[1] & 0xFFFFFFFF, b=w[2] & 0xFFFFFFFF,
+                           c=w[3] & 0xFFFFFFFF, m=w[4] & 0xFFFF,
+                           k=(w[4] >> 16) & 0xFFFF,
+                           n=(w[4] >> 32) & 0xFFFF,
+                           shift=(w[4] >> 48) & 0xFF,
+                           relu=bool(w[4] >> 56 & 1))
+                # Descriptor addrs are 64-bit fields; a nonzero
+                # high half is out of range, not truncated.
+                if w[1] >> 32 or w[2] >> 32 or w[3] >> 32:
+                    err = ACCEL_ERR_ADDR
+                else:
+                    err = self._accel_validate(i, prm)
+                    if not err:
+                        self._accel_execute(i, prm)
+            else:
+                prm = dict(src=w[1] & 0xFFFFFFFF,
+                           dst=w[2] & 0xFFFFFFFF,
+                           sstride=w[3] & 0xFFFF,
+                           dstride=(w[3] >> 16) & 0xFFFF,
+                           w=(w[3] >> 32) & 0xFFFF,
+                           h=(w[3] >> 48) & 0xFFFF,
+                           mode=w[4] & 0xFF,
+                           alpha=(w[4] >> 8) & 0xFF,
+                           colour=(w[4] >> 32) & 0xFFFFFFFF)
+                if w[1] >> 32 or w[2] >> 32:
+                    err = ACCEL_ERR_ADDR
+                else:
+                    err = self._accel_validate(i, prm)
+                    if not err:
+                        self._accel_execute(i, prm)
+            comp = 1 | (err << 8) | (seq << 32)
+            self.mem[base + 48:base + 56] = comp.to_bytes(
+                8, "little")
+            a["ring_head"] = (a["ring_head"] + 1) % a["ring_size"]
+            self._accel_finish(i, err)
+
     def _plic_source_level(self, src):
         if src == PLIC_SRC_UART:
             return self._uart_rx_ready()
@@ -1819,6 +2116,10 @@ class F64:
                             and self.eth_tx_done)
                         or (self.eth_irq_enable & ETH_IRQ_ERROR
                             and self.eth_error))
+        if src in (PLIC_SRC_INFERENCE, PLIC_SRC_BLITTER):
+            a = self.accel[src - PLIC_SRC_INFERENCE]
+            return bool(a["ctrl"] & ACCEL_CTRL_IRQ
+                        and (a["done"] or a["error"]))
         if src == PLIC_SRC_AUDIO:
             return bool((self.audio_irq_enable & AUDIO_IRQ_LOW
                          and self._audio_low())
@@ -2038,6 +2339,33 @@ class F64:
             return int.from_bytes(
                 bytes(self.audio_buf[off:off + 8]).ljust(8, b"\0"),
                 "little")
+        for i, base in enumerate(ACCEL_BASES):
+            off = pa - base
+            if off == ACCEL_CTRL:
+                return self.accel[i]["ctrl"] & ~ACCEL_CTRL_START
+            if off == ACCEL_STATUS:
+                return self._accel_status(i)
+            if off == ACCEL_CAPS:
+                return ACCEL_CAPS_VALUE
+            if off == ACCEL_RING_BASE:
+                return self.accel[i]["ring_base"]
+            if off == ACCEL_RING_SIZE:
+                return self.accel[i]["ring_size"]
+            if off == ACCEL_RING_HEAD:
+                return self.accel[i]["ring_head"]
+            if off == ACCEL_RING_TAIL:
+                return self.accel[i]["ring_tail"]
+            if off == ACCEL_COMPLETED:
+                return self.accel[i]["completed"]
+            if off == ACCEL_ERRORS:
+                return self.accel[i]["errors"]
+            if off in self.accel[i]["regs"]:
+                return self.accel[i]["regs"][off]
+            if base <= pa < base + 0x1000 and off in (
+                    INF_A, INF_B, INF_C, INF_M, INF_K, INF_N, INF_CFG,
+                    BLIT_SRC, BLIT_DST, BLIT_SSTRIDE, BLIT_DSTRIDE,
+                    BLIT_WIDTH, BLIT_HEIGHT, BLIT_CFG, BLIT_COLOUR):
+                return 0        # device register, reset value
         if pa == MTIME:
             return self.mtime
         if pa == MTIME_FREQ:
@@ -2240,6 +2568,54 @@ class F64:
         elif AUDIO_BUF <= pa < AUDIO_BUF + AUDIO_BUF_SIZE:
             off = pa - AUDIO_BUF
             self.audio_buf[off:off + size] = value.to_bytes(size, "little")
+        elif any(base <= pa < base + 0x1000
+                 for base in ACCEL_BASES):
+            i = 0 if pa < BLIT_BASE else 1
+            a = self.accel[i]
+            off = pa - ACCEL_BASES[i]
+            if off == ACCEL_CTRL:
+                old = a["ctrl"]
+                new = merge(old) & (ACCEL_CTRL_IRQ | ACCEL_CTRL_RING)
+                a["ctrl"] = new
+                if old & ACCEL_CTRL_RING \
+                        and not new & ACCEL_CTRL_RING:
+                    a["ring_head"] = a["ring_tail"] = 0
+                if value & ACCEL_CTRL_START:
+                    self._accel_direct_start(i)
+                # Ring-enable rising kicks queued descriptors even
+                # when the same write also started a direct job
+                # (RTL: kick latched, drains after the direct job).
+                if new & ACCEL_CTRL_RING \
+                        and not old & ACCEL_CTRL_RING:
+                    self._accel_drain_ring(i)
+            elif off == ACCEL_STATUS:
+                if value & ACCEL_ST_DONE:
+                    a["done"] = False
+                if value & ACCEL_ST_ERROR:
+                    a["error"] = False
+                    a["err"] = ACCEL_ERR_NONE
+            elif off == ACCEL_RING_BASE:
+                a["ring_base"] = merge(a["ring_base"]) & MASK64
+            elif off == ACCEL_RING_SIZE:
+                a["ring_size"] = merge(a["ring_size"]) & 0xFFFFFFFF
+            elif off == ACCEL_RING_TAIL:
+                tail = merge(a["ring_tail"]) & 0xFFFFFFFF
+                if a["ring_size"] and tail >= a["ring_size"]:
+                    a["done"] = True
+                    a["error"] = True
+                    a["err"] = ACCEL_ERR_RING
+                    a["errors"] = (a["errors"] + 1) & MASK64
+                else:
+                    a["ring_tail"] = tail
+                    self._accel_drain_ring(i)
+            else:
+                # Device register: width-masked merge (addrs/colour
+                # 32-bit, dims/strides 16-bit, cfg as stored).
+                width = 0xFFFFFFFF
+                if off in (INF_M, INF_K, INF_N, BLIT_SSTRIDE,
+                           BLIT_DSTRIDE, BLIT_WIDTH, BLIT_HEIGHT):
+                    width = 0xFFFF
+                a["regs"][off] = merge(a["regs"].get(off, 0)) & width
         elif pa == DISP_CTRL:
             old = self.disp_ctrl
             self.disp_ctrl = merge(old) & 0x3
@@ -5348,8 +5724,10 @@ def self_test():
                   CAUSE["STORE_ACCESS"], "audio: level read-only")
     expect_access(cpu, lambda: cpu.read_mem(AUDIO_BASE + 0x78, 8),
                   CAUSE["LOAD_ACCESS"], "audio: undefined offset faults")
-    expect_access(cpu, lambda: cpu.read_mem(AUDIO_BUF + AUDIO_BUF_SIZE, 8),
-                  CAUSE["LOAD_ACCESS"], "audio: past buffer faults")
+    # AUDIO_BUF + AUDIO_BUF_SIZE is now the inference page (#35);
+    # an undefined audio register offset still faults.
+    expect_access(cpu, lambda: cpu.read_mem(AUDIO_BASE + 0x7F8, 8),
+                  CAUSE["LOAD_ACCESS"], "audio: undefined offset faults")
     # Play 4 pattern frames, total 6: 2 silence underruns, exact.
     _pcm = b"".join((0x11111111 * (i + 1)).to_bytes(4, "little")
                     for i in range(4))
@@ -5447,6 +5825,147 @@ def self_test():
     check(cpu.read_mem(AUDIO_LEVEL, 8) == 0
           and cpu.read_mem(AUDIO_TAIL, 8) == 0,
           "audio: flush clears level/head/tail")
+
+    # ---- Stage 8a/8b inference + blitter SoC (DECISIONS #35) ----
+    cpu = F64(mem_size=1 << 20)
+    check(cpu.read_mem(INF_BASE + ACCEL_CAPS, 8) == ACCEL_CAPS_VALUE
+          and cpu.read_mem(BLIT_BASE + ACCEL_CAPS, 8)
+          == ACCEL_CAPS_VALUE
+          and cpu.read_mem(INF_BASE + ACCEL_STATUS, 8) == 0
+          and cpu.read_mem(BLIT_BASE + ACCEL_RING_HEAD, 8) == 0,
+          "accel: reset idle, caps, ring empty")
+    expect_access(cpu, lambda: cpu.write_mem(
+        INF_BASE + ACCEL_CAPS, 8, 0), CAUSE["STORE_ACCESS"],
+        "accel: caps read-only")
+    expect_access(cpu, lambda: cpu.read_mem(INF_BASE + 0x48, 8),
+                  CAUSE["LOAD_ACCESS"],
+                  "accel: inference reserved offset faults")
+    expect_access(cpu, lambda: cpu.read_mem(BLIT_BASE + 0x50, 8),
+                  CAUSE["LOAD_ACCESS"],
+                  "accel: blitter reserved offset faults")
+    # Direct inference: the standalone TB vector (shift 1, ReLU).
+    cpu.mem[0x1000:0x1006] = bytes([1, 254, 3, 4, 5, 250])
+    cpu.mem[0x1010:0x1016] = bytes([7, 8, 247, 10, 11, 244])
+    for _off, _v in ((INF_A, 0x1000), (INF_B, 0x1010),
+                     (INF_C, 0x1040), (INF_M, 2), (INF_K, 3),
+                     (INF_N, 2), (INF_CFG, 0x101)):
+        cpu.write_mem(INF_BASE + _off, 8, _v)
+    cpu.write_mem(PLIC_PRIORITY[PLIC_SRC_INFERENCE], 8, 5)
+    cpu.write_mem(PLIC_ENABLE[0], 8, 1 << PLIC_SRC_INFERENCE)
+    cpu.write_mem(INF_BASE + ACCEL_CTRL, 8,
+                  ACCEL_CTRL_IRQ | ACCEL_CTRL_START)
+    check([int.from_bytes(cpu.mem[0x1040 + 4 * i:0x1044 + 4 * i],
+                          "little", signed=True) for i in range(4)]
+          == [29, 0, 0, 77]
+          and cpu.read_mem(INF_BASE + ACCEL_STATUS, 8)
+          == ACCEL_ST_DONE
+          and cpu.read_mem(INF_BASE + ACCEL_COMPLETED, 8) == 1
+          and cpu.read_mem(PLIC_PENDING, 8)
+          == 1 << PLIC_SRC_INFERENCE
+          and cpu.read_mem(PLIC_CLAIM[0], 8) == PLIC_SRC_INFERENCE,
+          "accel: direct matmul exact, done, PLIC source 9 claim")
+    cpu.write_mem(PLIC_CLAIM[0], 8, PLIC_SRC_INFERENCE)
+    cpu.write_mem(INF_BASE + ACCEL_STATUS, 8, ACCEL_ST_DONE)
+    check(cpu.read_mem(PLIC_PENDING, 8) == 0,
+          "accel: W1C done drops PLIC level")
+    # Invalid direct start (C misaligned): error-complete, no DMA.
+    cpu.write_mem(INF_BASE + INF_C, 8, 0x1042)
+    cpu.write_mem(INF_BASE + ACCEL_CTRL, 8,
+                  ACCEL_CTRL_IRQ | ACCEL_CTRL_START)
+    check(cpu.read_mem(INF_BASE + ACCEL_STATUS, 8)
+          == ACCEL_ST_DONE | ACCEL_ST_ERROR
+          | (ACCEL_ERR_ADDR << 8)
+          and cpu.read_mem(INF_BASE + ACCEL_ERRORS, 8) == 1,
+          "accel: misaligned C error-completes with code")
+    cpu.write_mem(INF_BASE + ACCEL_STATUS, 8,
+                  ACCEL_ST_DONE | ACCEL_ST_ERROR)
+    # Direct blitter: alpha (standalone TB vector), then fill.
+    cpu.mem[0x2000:0x2004] = (0xFF804020).to_bytes(4, "little")
+    cpu.mem[0x2040:0x2044] = (0xFF102030).to_bytes(4, "little")
+    for _off, _v in ((BLIT_SRC, 0x2000), (BLIT_DST, 0x2040),
+                     (BLIT_SSTRIDE, 1), (BLIT_DSTRIDE, 1),
+                     (BLIT_WIDTH, 1), (BLIT_HEIGHT, 1),
+                     (BLIT_CFG, 128 * 256 + 2)):
+        cpu.write_mem(BLIT_BASE + _off, 8, _v)
+    cpu.write_mem(BLIT_BASE + ACCEL_CTRL, 8, ACCEL_CTRL_START)
+    check(int.from_bytes(cpu.mem[0x2040:0x2044], "little")
+          == 0xFF472F27, "accel: direct alpha blend exact")
+    for _off, _v in ((BLIT_DST, 0x2080), (BLIT_DSTRIDE, 4),
+                     (BLIT_WIDTH, 2), (BLIT_HEIGHT, 2),
+                     (BLIT_CFG, 0), (BLIT_COLOUR, 0xFF112233)):
+        cpu.write_mem(BLIT_BASE + _off, 8, _v)
+    cpu.write_mem(BLIT_BASE + ACCEL_CTRL, 8, ACCEL_CTRL_START)
+    check(all(int.from_bytes(cpu.mem[0x2080 + o:0x2084 + o],
+                             "little") == 0xFF112233
+              for o in (0, 4, 16, 20)),
+          "accel: direct fill 2x2 stride 4 exact")
+    # Command rings: inference ring of 4, two descriptors (second
+    # bad op error-completes, ring advances); blitter ring copy.
+    def _desc(ring, idx, words):
+        cpu.mem[ring + idx * 64:ring + idx * 64 + 64] = b"".join(
+            w.to_bytes(8, "little") for w in words)
+    _desc(0x3000, 0, [1 | (7 << 32), 0x1000, 0x1010, 0x1080,
+                      2 | (3 << 16) | (2 << 32) | (1 << 48)
+                      | (1 << 56), 0, 0, 0])
+    _desc(0x3000, 1, [9 | (8 << 32), 0, 0, 0, 0, 0, 0, 0])
+    cpu.write_mem(INF_BASE + ACCEL_RING_BASE, 8, 0x3000)
+    cpu.write_mem(INF_BASE + ACCEL_RING_SIZE, 8, 4)
+    cpu.write_mem(INF_BASE + ACCEL_CTRL, 8,
+                  ACCEL_CTRL_IRQ | ACCEL_CTRL_RING)
+    cpu.write_mem(INF_BASE + ACCEL_RING_TAIL, 8, 2)
+    check(cpu.read_mem(INF_BASE + ACCEL_RING_HEAD, 8) == 2
+          and int.from_bytes(cpu.mem[0x3000 + 48:0x3000 + 56],
+                             "little") == 1 | (7 << 32)
+          and int.from_bytes(cpu.mem[0x3040 + 48:0x3040 + 56],
+                             "little")
+          == 1 | (ACCEL_ERR_OP << 8) | (8 << 32)
+          and [int.from_bytes(cpu.mem[0x1080 + 4 * i:
+                                      0x1084 + 4 * i],
+                              "little", signed=True)
+               for i in range(4)] == [29, 0, 0, 77],
+          "accel: ring matmul + bad-op completion words, head=2")
+    # Wrap: submit descriptors 2,3 then tail wraps to 1 (size 4,
+    # head 2 -> consumes 2,3,0; descriptor 0 reruns the matmul).
+    _desc(0x3000, 2, [1 | (9 << 32), 0x1000, 0x1010, 0x10C0,
+                      1 | (3 << 16) | (1 << 32), 0, 0, 0])
+    _desc(0x3000, 3, [1 | (10 << 32), 0x1000, 0x1010, 0x10C4,
+                      1 | (3 << 16) | (1 << 32) | (32 << 48),
+                      0, 0, 0])          # shift 32: DIMS error
+    cpu.write_mem(INF_BASE + ACCEL_RING_TAIL, 8, 1)
+    check(cpu.read_mem(INF_BASE + ACCEL_RING_HEAD, 8) == 1
+          and int.from_bytes(cpu.mem[0x10C0:0x10C4], "little",
+                             signed=True) == -36  # 1*7-2*8+3*-9
+          and int.from_bytes(cpu.mem[0x30F0:0x30F8],
+                             "little")
+          == 1 | (ACCEL_ERR_DIMS << 8) | (10 << 32),
+          "accel: ring wraps, shift>31 descriptor error-completes")
+    # Bad tail (>= size) rejected; ring disable resets head/tail.
+    _errs = cpu.read_mem(INF_BASE + ACCEL_ERRORS, 8)
+    cpu.write_mem(INF_BASE + ACCEL_RING_TAIL, 8, 4)
+    check(cpu.read_mem(INF_BASE + ACCEL_RING_TAIL, 8) == 1
+          and cpu.read_mem(INF_BASE + ACCEL_ERRORS, 8) == _errs + 1,
+          "accel: tail >= ring size rejected + error")
+    cpu.write_mem(INF_BASE + ACCEL_CTRL, 8, ACCEL_CTRL_IRQ)
+    check(cpu.read_mem(INF_BASE + ACCEL_RING_HEAD, 8) == 0
+          and cpu.read_mem(INF_BASE + ACCEL_RING_TAIL, 8) == 0,
+          "accel: ring disable resets head/tail")
+    # Blitter ring: copy 2x1, PLIC source 10.
+    cpu.mem[0x2100:0x2108] = (0xFF010203).to_bytes(4, "little") \
+        + (0xFF040506).to_bytes(4, "little")
+    _desc(0x3200, 0, [1 | (3 << 32), 0x2100, 0x2140,
+                      2 | (2 << 16) | (2 << 32) | (1 << 48),
+                      1, 0, 0, 0])
+    cpu.write_mem(BLIT_BASE + ACCEL_RING_BASE, 8, 0x3200)
+    cpu.write_mem(BLIT_BASE + ACCEL_RING_SIZE, 8, 2)
+    cpu.write_mem(PLIC_PRIORITY[PLIC_SRC_BLITTER], 8, 6)
+    cpu.write_mem(PLIC_ENABLE[0], 8, 1 << PLIC_SRC_BLITTER)
+    cpu.write_mem(BLIT_BASE + ACCEL_CTRL, 8,
+                  ACCEL_CTRL_IRQ | ACCEL_CTRL_RING)
+    cpu.write_mem(BLIT_BASE + ACCEL_RING_TAIL, 8, 1)
+    check(cpu.mem[0x2140:0x2148] == cpu.mem[0x2100:0x2108]
+          and cpu.read_mem(PLIC_CLAIM[0], 8) == PLIC_SRC_BLITTER,
+          "accel: blitter ring copy exact, PLIC source 10 claim")
+    cpu.write_mem(PLIC_CLAIM[0], 8, PLIC_SRC_BLITTER)
 
     # ---- Stage 6b SD-over-SPI (DECISIONS #19) ----
     cpu = F64(mem_size=1 << 20)

@@ -13,7 +13,8 @@ entity f64_inference is
   mem_addr:out unsigned(31 downto 0):=(others=>'0'); mem_req:out std_logic;
   mem_we:out std_logic; mem_wdata:out unsigned(31 downto 0):=(others=>'0');
   mem_rdata:in unsigned(31 downto 0); mem_ack:in std_logic;
-  irq:out std_logic);
+  irq:out std_logic;
+  busy_o:out std_logic; done_o:out std_logic);
 end entity;
 architecture rtl of f64_inference is
  type state_t is (IDLE,FETCH_A,FETCH_B,WRITE_C,DONE_S);
@@ -38,7 +39,8 @@ architecture rtl of f64_inference is
 begin
  busy_r<='0' when st=IDLE else '1';
  irq<=done_r and irq_en;
- process(reg_addr,st,done_r,a_addr,b_addr,c_addr,m_dim,k_dim,n_dim,shift_amt,relu_en)
+ busy_o<=busy_r; done_o<=done_r;
+ process(reg_addr,st,done_r,irq_en,busy_r,a_addr,b_addr,c_addr,m_dim,k_dim,n_dim,shift_amt,relu_en)
  begin
   case to_integer(reg_addr) is
    when 0=>reg_rdata<=(0=>irq_en,others=>'0');

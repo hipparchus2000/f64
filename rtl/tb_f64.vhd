@@ -41,6 +41,10 @@
 -- link down.
 -- Stage 6h (DECISIONS #28): audio PCM peer -- aud_* frame stream
 -- captured byte-exact and reported as AUDIO_TX hex + frame count.
+-- Stage 8a/8b (DECISIONS #35): accelerator DMA word port on the
+-- SoC (dma_*): combinational 32-bit RAM read, ack = registered req,
+-- writes land in mem_write (DMA wins a same-cycle core write to the
+-- same bytes; software must not race DMA with core stores).
 -- Synthesisable-core slice 1 (DECISIONS #33): the core no longer
 -- writes f64_commit_trace.txt itself (that was the last simulation
 -- construct in f64_core.vhd); this TB renders the registered trace
@@ -152,6 +156,10 @@ architecture sim of tb_f64 is
   signal aud_data_s : std_logic_vector(31 downto 0) := (others => '0');
   signal aud_valid_s : std_logic := '0';
   signal aud_len_s : std_logic_vector(2 downto 0) := (others => '0');
+  signal dma_addr_s : std_logic_vector(63 downto 0) := (others => '0');
+  signal dma_wdata_s, dma_rdata_s : std_logic_vector(31 downto 0)
+    := (others => '0');
+  signal dma_we_s, dma_req_s, dma_ack_s : std_logic := '0';
   signal ps2_kbd_count_r, ps2_mouse_count_r : natural := 0;
   signal ps2_kbd_idx_r, ps2_mouse_idx_r : natural := 0;
   signal ps2_kbd_tx_count_r, ps2_mouse_tx_count_r : natural := 0;
@@ -447,8 +455,33 @@ begin
       eth_tx_data => eth_tx_data_s, eth_tx_valid => eth_tx_valid_s,
       eth_tx_last => eth_tx_last_s,
       aud_data => aud_data_s, aud_valid => aud_valid_s,
-      aud_len => aud_len_s
+      aud_len => aud_len_s,
+      dma_addr => dma_addr_s, dma_wdata => dma_wdata_s,
+      dma_we => dma_we_s, dma_req => dma_req_s,
+      dma_rdata => dma_rdata_s, dma_ack => dma_ack_s
     );
+
+  -- Accelerator DMA RAM port (#35): ack is req registered one
+  -- cycle (the engine/ring handshake), read data combinational.
+  dma_ack_reg : process(clk)
+  begin
+    if rising_edge(clk) then dma_ack_s <= dma_req_s; end if;
+  end process;
+  dma_read : process(dma_addr_s, ram_version_r)
+    variable a : unsigned(63 downto 0);
+  begin
+    -- Aligned word containing the byte address: the inference
+    -- engine selects the byte lane itself (byte_of), exactly as
+    -- its standalone TB presents mem_rdata.
+    a := unsigned(dma_addr_s) and x"FFFFFFFFFFFFFFFC";
+    dma_rdata_s <= (others => '0');
+    if a + 4 <= RAM_SIZE then
+      for i in 0 to 3 loop
+        dma_rdata_s(i * 8 + 7 downto i * 8)
+          <= ram_mem.read_byte(to_integer(a(27 downto 0)) + i);
+      end loop;
+    end if;
+  end process;
 
   -- Display scanout read port (DECISIONS #25): combinational byte
   -- read from physical RAM, behavioural multiport in simulation;
@@ -841,6 +874,15 @@ begin
             end loop;
             ram_version_r <= ram_version_r + 1;
           end if;
+        end if;
+        if dma_req_s = '1' and dma_we_s = '1'
+           and unsigned(dma_addr_s) + 4 <= RAM_SIZE then
+          for i in 0 to 3 loop
+            ram_mem.write_byte(
+              to_integer(unsigned(dma_addr_s(27 downto 0))) + i,
+              dma_wdata_s(i * 8 + 7 downto i * 8));
+          end loop;
+          ram_version_r <= ram_version_r + 1;
         end if;
         if dmem_re = '1' and a = UART_DATA and rx_idx_r < rx_count_r then
           rx_idx_r <= rx_idx_r + 1;                  -- consume RX byte

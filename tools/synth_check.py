@@ -79,7 +79,9 @@ def main():
     ok = True
     for top, files in (
         ("f64_core", ["rtl/f64_bootrom_pkg.vhd", "rtl/f64_core.vhd"]),
-        ("f64_soc", ["rtl/f64_bootrom_pkg.vhd", "rtl/f64_soc.vhd"]),
+        ("f64_soc", ["rtl/f64_bootrom_pkg.vhd",
+                     "rtl/inference/f64_inference.vhd",
+                     "rtl/blitter/f64_blitter.vhd", "rtl/f64_soc.vhd"]),
     ):
         netlist = out / f"{top}.v"
         r = run([ghdl, "--synth", "--std=08",

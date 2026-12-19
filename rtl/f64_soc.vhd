@@ -64,6 +64,28 @@
 --              clock out aud_* (valid+data+len), silence+underrun
 --              counter on empty, done/underrun/error W1C, PLIC
 --              source 8 = low|done|underrun|error enabled.
+--   0x1000C000 inference accelerator (DECISIONS #35): int8 matmul
+--              engine (rtl/inference) as a DMA master; device regs
+--              A/B/C/M/K/N/CFG below +0x80, common accel tail at
+--              +0x80 (CAPS/RING_BASE/RING_SIZE/RING_HEAD/
+--              RING_TAIL doorbell/COMPLETED/ERRORS), 64-byte
+--              command-ring descriptors in RAM, PLIC source 9 =
+--              irq_enable & (done|error) stickies W1C.
+--   0x1000D000 blitter (DECISIONS #35): XRGB8888 fill/copy/alpha
+--              engine (rtl/blitter), same tail/ring pattern, PLIC
+--              source 10.  Both engines + both ring fetchers share
+--              one 32-bit DMA word port (dma_*) through a
+--              round-robin arbiter, grant held to ack; DMA is
+--              physical RAM, not D-cache coherent (software
+--              CACHE-cleans inputs/descriptors, invalidates
+--              outputs/completions, as for scanout #25).  Jobs are
+--              validated whole before any DMA write; invalid
+--              direct starts and descriptors error-complete with
+--              a code in STATUS[15:8] / completion word, ring
+--              advances.  Golden model completes functionally at
+--              the start/doorbell store, so BUSY/head-while-running
+--              are timing-dependent (SD contract #19); completion
+--              state, counters, writeback and RAM results exact.
 --   0x20000000 boot ROM (moved #24; Stage 6f #26): generated image
 --              (rtl/f64_bootrom_pkg.vhd, identical bytes to the
 --              golden model), reset vector at base, header v2 at
@@ -154,7 +176,19 @@ entity f64_soc is
     -- codec are FPGA-stage; TB peer captures exact bytes)
     aud_data  : out std_logic_vector(31 downto 0);
     aud_valid : out std_logic;
-    aud_len   : out std_logic_vector(2 downto 0)
+    aud_len   : out std_logic_vector(2 downto 0);
+    -- Accelerator DMA word port (DECISIONS #35): one granted
+    -- 32-bit physical-RAM transfer at a time; dma_rdata is the
+    -- combinational word at dma_addr, dma_ack is the registered
+    -- dma_req from the RAM side (TB multiport in simulation,
+    -- arbitrated DDR channel on FPGA).  Writes land on the ack
+    -- edge (and idempotently on any earlier req edge).
+    dma_addr  : out std_logic_vector(63 downto 0);
+    dma_wdata : out std_logic_vector(31 downto 0);
+    dma_we    : out std_logic;
+    dma_req   : out std_logic;
+    dma_rdata : in  std_logic_vector(31 downto 0);
+    dma_ack   : in  std_logic
   );
 end entity f64_soc;
 
@@ -178,6 +212,8 @@ architecture rtl of f64_soc is
   constant DISP_BASE    : u64 := x"0000000010008000";
   constant ETH_BASE     : u64 := x"0000000010009000";
   constant AUDIO_BASE   : u64 := x"000000001000B000";
+  constant INF_BASE   : u64 := x"000000001000C000";
+  constant BLIT_BASE  : u64 := x"000000001000D000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
@@ -327,6 +363,116 @@ architecture rtl of f64_soc is
   signal aud_data_r  : unsigned(31 downto 0) := (others => '0');
   signal aud_valid_r : std_logic := '0';
   signal aud_len_r   : unsigned(2 downto 0) := (others => '0');
+
+  -- Stage 8a/8b accelerators (DECISIONS #35): device 0 = inference,
+  -- 1 = blitter.  Shadow MMIO registers here; the standalone engine
+  -- entities are loaded from staging registers per job (direct regs
+  -- or a fetched ring descriptor), so one sequencer shape serves
+  -- both and the engines stay shared with rtl/quad unchanged.
+  type acc_state_t is (ACC_IDLE, ACC_FETCH, ACC_DECODE, ACC_LOAD,
+                       ACC_START, ACC_RUN, ACC_COMPLETE);
+  type acc_state_arr is array (0 to 1) of acc_state_t;
+  type u64_arr2 is array (0 to 1) of u64;
+  type u32_arr2 is array (0 to 1) of u32;
+  type u8_arr2 is array (0 to 1) of unsigned(7 downto 0);
+  type nat_arr2 is array (0 to 1) of natural;
+  type acc_regs_t is array (0 to 1, 0 to 15) of u64;
+  type acc_desc_t is array (0 to 1, 0 to 7) of u64;
+  signal acc_state_r : acc_state_arr := (others => ACC_IDLE);
+  signal acc_ctrl_r  : u32_arr2 := (others => (others => '0'));
+  signal acc_done_r  : std_logic_vector(1 downto 0) := "00";
+  signal acc_error_r : std_logic_vector(1 downto 0) := "00";
+  signal acc_err_r   : u8_arr2 := (others => (others => '0'));
+  signal acc_regs_r  : acc_regs_t := (others => (others => (others => '0')));
+  signal acc_stage_r : acc_regs_t := (others => (others => (others => '0')));
+  signal acc_desc_r  : acc_desc_t := (others => (others => (others => '0')));
+  signal acc_ring_base_r : u64_arr2 := (others => (others => '0'));
+  signal acc_ring_size_r : u32_arr2 := (others => (others => '0'));
+  signal acc_head_r  : u32_arr2 := (others => (others => '0'));
+  signal acc_tail_r  : u32_arr2 := (others => (others => '0'));
+  signal acc_completed_r : u64_arr2 := (others => (others => '0'));
+  signal acc_errors_r    : u64_arr2 := (others => (others => '0'));
+  signal acc_kick_r  : std_logic_vector(1 downto 0) := "00";
+  signal acc_job_ring_r : std_logic_vector(1 downto 0) := "00";
+  signal acc_job_err_r  : u8_arr2 := (others => (others => '0'));
+  signal acc_idx_r   : nat_arr2 := (others => 0);
+  -- Engine register buses + DMA client signals (client i = engine i,
+  -- client 2+i = ring fetcher/completion writer of device i).
+  signal eng_reg_addr_r  : u32_arr2 := (others => (others => '0'));
+  signal eng_reg_wdata_r : u64_arr2 := (others => (others => '0'));
+  signal eng_reg_we_r    : std_logic_vector(1 downto 0) := "00";
+  signal eng_reg_rdata   : u64_arr2;
+  signal eng_mem_addr    : u32_arr2;
+  signal eng_mem_wdata   : u32_arr2;
+  signal eng_mem_req     : std_logic_vector(1 downto 0);
+  signal eng_mem_we      : std_logic_vector(1 downto 0);
+  signal eng_irq         : std_logic_vector(1 downto 0);
+  signal eng_busy        : std_logic_vector(1 downto 0);
+  signal eng_done        : std_logic_vector(1 downto 0);
+  signal ring_req_r      : std_logic_vector(1 downto 0) := "00";
+  signal ring_we_r       : std_logic_vector(1 downto 0) := "00";
+  signal ring_addr_r     : u64_arr2 := (others => (others => '0'));
+  signal ring_wdata_r    : u32_arr2 := (others => (others => '0'));
+  -- DMA arbiter: round-robin over 4 clients, grant held to ack.
+  signal dma_grant_r : integer range -1 to 3 := -1;
+  signal dma_last_r  : integer range 0 to 3 := 3;
+  signal dma_client_req : std_logic_vector(3 downto 0);
+  signal eng_mem_ack    : std_logic_vector(1 downto 0);
+  signal ring_ack       : std_logic_vector(1 downto 0);
+
+  -- Whole-job validation (DECISIONS #35), mirrored in the golden
+  -- model _accel_validate: 0 ok, 1 dims/mode/shift, 2 addr range/
+  -- align, 5 stride.  (3 = bad descriptor op, 4 = ring config,
+  -- decided by the sequencer.)
+  function inf_err(a, b, c : u64; m, k, n, shift : natural;
+                   ram : natural) return natural is
+  begin
+    if m = 0 or k = 0 or n = 0 or shift > 31 then return 1; end if;
+    if c(1 downto 0) /= "00"
+       or a + resize(to_unsigned(m, 64) * to_unsigned(k, 64), 64)
+            > to_unsigned(ram, 64)
+       or b + resize(to_unsigned(k, 64) * to_unsigned(n, 64), 64)
+            > to_unsigned(ram, 64)
+       or c + resize(to_unsigned(m, 64) * to_unsigned(n, 64) * 4, 64)
+            > to_unsigned(ram, 64) then
+      return 2;
+    end if;
+    return 0;
+  end function;
+  function blit_err(src, dst : u64; sstride, dstride, w, h, mode
+                    : natural; ram : natural) return natural is
+    variable dst_len, src_len : u64;
+  begin
+    if mode > 2 or w = 0 or h = 0 then return 1; end if;
+    if dstride < w or (mode /= 0 and sstride < w) then
+      return 5;
+    end if;
+    dst_len := resize((to_unsigned(h - 1, 64)
+                       * to_unsigned(dstride, 64)
+                       + to_unsigned(w, 64)) * 4, 64);
+    if dst(1 downto 0) /= "00"
+       or dst + dst_len > to_unsigned(ram, 64) then
+      return 2;
+    end if;
+    if mode /= 0 then
+      src_len := resize((to_unsigned(h - 1, 64)
+                         * to_unsigned(sstride, 64)
+                         + to_unsigned(w, 64)) * 4, 64);
+      if src(1 downto 0) /= "00"
+         or src + src_len > to_unsigned(ram, 64) then
+        return 2;
+      end if;
+    end if;
+    return 0;
+  end function;
+  function ring_cfg_ok(base : u64; size : u32; ram : natural)
+    return boolean is
+  begin
+    return (size = 2 or size = 4 or size = 8 or size = 16
+            or size = 32 or size = 64 or size = 128 or size = 256)
+       and base(5 downto 0) = "000000"
+       and base + resize(size * 64, 64) <= to_unsigned(ram, 64);
+  end function;
 
   -- SD command CRC7 (poly x^7+x^3+1) over the 5 command bytes.
   function sd_crc7(cmd : unsigned(7 downto 0); arg : u32)
@@ -493,6 +639,56 @@ begin
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
 
+  -- Accelerator engines (DECISIONS #35): standalone entities,
+  -- register-loaded per job by the sequencer below; their DMA word
+  -- ports are clients 0/1 of the shared arbiter, ring fetchers 2/3.
+  inf_engine : entity work.f64_inference
+    port map (
+      clk => clk, rst => rst,
+      reg_addr => eng_reg_addr_r(0)(5 downto 0),
+      reg_wdata => eng_reg_wdata_r(0), reg_we => eng_reg_we_r(0),
+      reg_rdata => eng_reg_rdata(0),
+      mem_addr => eng_mem_addr(0), mem_req => eng_mem_req(0),
+      mem_we => eng_mem_we(0), mem_wdata => eng_mem_wdata(0),
+      mem_rdata => unsigned(dma_rdata), mem_ack => eng_mem_ack(0),
+      irq => eng_irq(0), busy_o => eng_busy(0), done_o => eng_done(0));
+  blit_engine : entity work.f64_blitter
+    port map (
+      clk => clk, rst => rst,
+      reg_addr => eng_reg_addr_r(1)(5 downto 0),
+      reg_wdata => eng_reg_wdata_r(1), reg_we => eng_reg_we_r(1),
+      reg_rdata => eng_reg_rdata(1),
+      mem_addr => eng_mem_addr(1), mem_req => eng_mem_req(1),
+      mem_we => eng_mem_we(1), mem_wdata => eng_mem_wdata(1),
+      mem_rdata => unsigned(dma_rdata), mem_ack => eng_mem_ack(1),
+      irq => eng_irq(1), busy_o => eng_busy(1), done_o => eng_done(1));
+
+  dma_client_req <= ring_req_r(1) & ring_req_r(0)
+                    & eng_mem_req(1) & eng_mem_req(0);
+  eng_mem_ack(0) <= dma_ack when dma_grant_r = 0 else '0';
+  eng_mem_ack(1) <= dma_ack when dma_grant_r = 1 else '0';
+  ring_ack(0) <= dma_ack when dma_grant_r = 2 else '0';
+  ring_ack(1) <= dma_ack when dma_grant_r = 3 else '0';
+  dma_mux : process(all)
+  begin
+    dma_req <= '0'; dma_we <= '0';
+    dma_addr <= (others => '0'); dma_wdata <= (others => '0');
+    case dma_grant_r is
+      when 0 | 1 =>
+        dma_req <= eng_mem_req(dma_grant_r);
+        dma_we <= eng_mem_we(dma_grant_r);
+        dma_addr <= std_logic_vector(
+          resize(eng_mem_addr(dma_grant_r), 64));
+        dma_wdata <= std_logic_vector(eng_mem_wdata(dma_grant_r));
+      when 2 | 3 =>
+        dma_req <= ring_req_r(dma_grant_r - 2);
+        dma_we <= ring_we_r(dma_grant_r - 2);
+        dma_addr <= std_logic_vector(ring_addr_r(dma_grant_r - 2));
+        dma_wdata <= std_logic_vector(ring_wdata_r(dma_grant_r - 2));
+      when others => null;
+    end case;
+  end process dma_mux;
+
   -- Boot-ROM fetch port (#26): 4 bytes at the fetch address.
   rom_fetch : process(all)
     variable off : integer;
@@ -522,6 +718,9 @@ begin
     variable disp_status_v : u32;
     variable eth_status_v : u32;
     variable aud_status_v : u32;
+    variable acc_dev_v : integer;
+    variable acc_off_v : integer;
+    variable acc_st_v  : u32;
   begin
     addr := unsigned(bus_addr);
     pins_v := (gpio_out_r and gpio_oe_r)
@@ -566,6 +765,16 @@ begin
         or (aud_irq_en_r(3) = '1' and aud_error_r = '1'))
        and claimed_r(8) = -1 then
       pending_v(8) := '1';
+    end if;
+    if acc_ctrl_r(0)(0) = '1'
+       and (acc_done_r(0) = '1' or acc_error_r(0) = '1')
+       and claimed_r(9) = -1 then
+      pending_v(9) := '1';               -- inference (#35)
+    end if;
+    if acc_ctrl_r(1)(0) = '1'
+       and (acc_done_r(1) = '1' or acc_error_r(1) = '1')
+       and claimed_r(10) = -1 then
+      pending_v(10) := '1';              -- blitter (#35)
     end if;
 
     -- Claim candidate per context: highest priority above threshold
@@ -787,6 +996,39 @@ begin
           rdata_v(i * 8 + 7 downto i * 8) := aud_buf_r(ctx_v + i);
         end if;
       end loop;
+    elsif (reg_slot(addr, INF_BASE, 0, 16#40#)
+           or reg_slot(addr, INF_BASE + 16#80#, 0, 16#30#)
+           or reg_slot(addr, BLIT_BASE, 0, 16#48#)
+           or reg_slot(addr, BLIT_BASE + 16#80#, 0, 16#30#)) then
+      -- Accelerators (#35): device regs + common tail.
+      if addr >= BLIT_BASE then
+        acc_dev_v := 1; acc_off_v := to_integer(addr - BLIT_BASE);
+      else
+        acc_dev_v := 0; acc_off_v := to_integer(addr - INF_BASE);
+      end if;
+      acc_st_v := (others => '0');
+      acc_st_v(0) := acc_done_r(acc_dev_v);
+      if acc_state_r(acc_dev_v) /= ACC_IDLE then
+        acc_st_v(1) := '1';              -- busy
+      end if;
+      acc_st_v(2) := acc_error_r(acc_dev_v);
+      if acc_head_r(acc_dev_v) /= acc_tail_r(acc_dev_v) then
+        acc_st_v(3) := '1';              -- ring nonempty
+      end if;
+      acc_st_v(15 downto 8) := acc_err_r(acc_dev_v);
+      case acc_off_v is
+        when 16#00# => rdata_v := resize(acc_ctrl_r(acc_dev_v), 64);
+        when 16#08# => rdata_v := resize(acc_st_v, 64);
+        when 16#80# => rdata_v := x"0100004000010001";  -- CAPS
+        when 16#88# => rdata_v := acc_ring_base_r(acc_dev_v);
+        when 16#90# => rdata_v := resize(acc_ring_size_r(acc_dev_v), 64);
+        when 16#98# => rdata_v := resize(acc_head_r(acc_dev_v), 64);
+        when 16#A0# => rdata_v := resize(acc_tail_r(acc_dev_v), 64);
+        when 16#A8# => rdata_v := acc_completed_r(acc_dev_v);
+        when 16#B0# => rdata_v := acc_errors_r(acc_dev_v);
+        when others =>
+          rdata_v := acc_regs_r(acc_dev_v, acc_off_v / 8);
+      end case;
     else
       hit_v := false;
     end if;
@@ -794,6 +1036,403 @@ begin
     bus_rdata <= std_logic_vector(rdata_v);
     if hit_v then bus_hit <= '1'; else bus_hit <= '0'; end if;
   end process comb;
+
+  -- Accelerator sequencer + DMA arbiter (DECISIONS #35).  Owns the
+  -- accel shadow registers/ring state (the main seq process never
+  -- drives them); bus writes apply first, then FSM completion, so
+  -- a same-cycle W1C loses to a finishing job.  Config/ring-config
+  -- writes while a job runs are ignored (golden model is never
+  -- busy; software waits for done/head, SD contract #19).
+  acc_seq : process(clk)
+    variable addr    : u64;
+    variable wdata   : u64;
+    variable size    : natural;
+    variable dev_v   : integer;
+    variable off_v   : integer;
+    variable err_v   : natural;
+    variable new_ctrl_v : u32;
+    variable tail_v  : u32;
+    variable started_v : std_logic_vector(1 downto 0);
+    variable kick_set_v : std_logic_vector(1 downto 0);
+    variable last_v  : natural;
+  begin
+    if rising_edge(clk) then
+      if rst = '1' then
+        acc_state_r <= (others => ACC_IDLE);
+        acc_ctrl_r <= (others => (others => '0'));
+        acc_done_r <= "00"; acc_error_r <= "00";
+        acc_err_r <= (others => (others => '0'));
+        acc_regs_r <= (others => (others => (others => '0')));
+        acc_ring_base_r <= (others => (others => '0'));
+        acc_ring_size_r <= (others => (others => '0'));
+        acc_head_r <= (others => (others => '0'));
+        acc_tail_r <= (others => (others => '0'));
+        acc_completed_r <= (others => (others => '0'));
+        acc_errors_r <= (others => (others => '0'));
+        acc_kick_r <= "00"; acc_job_ring_r <= "00";
+        acc_job_err_r <= (others => (others => '0'));
+        acc_idx_r <= (others => 0);
+        eng_reg_we_r <= "00";
+        ring_req_r <= "00"; ring_we_r <= "00";
+        dma_grant_r <= -1; dma_last_r <= 3;
+      else
+        -- DMA arbiter: round-robin, grant held until ack (or the
+        -- client withdraws req, e.g. engine req still asserted in
+        -- its DONE cycle after the final ack -- holding the grant
+        -- then would deadlock: dma_req low, ack never comes).
+        if dma_grant_r /= -1 then
+          if dma_ack = '1'
+             or dma_client_req(dma_grant_r) = '0' then
+            dma_last_r <= dma_grant_r;
+            dma_grant_r <= -1;
+          end if;
+        else
+          for d in 1 to 4 loop
+            if dma_client_req((dma_last_r + d) mod 4) = '1' then
+              dma_grant_r <= (dma_last_r + d) mod 4;
+              exit;
+            end if;
+          end loop;
+        end if;
+        eng_reg_we_r <= "00";
+        started_v := "00";
+        kick_set_v := "00";
+
+        -- Bus writes to the accelerator pages.
+        addr := unsigned(bus_addr);
+        wdata := unsigned(bus_wdata);
+        size := to_integer(unsigned(bus_size));
+        if bus_we = '1'
+           and ((addr >= INF_BASE and addr < INF_BASE + 16#1000#)
+                or (addr >= BLIT_BASE
+                    and addr < BLIT_BASE + 16#1000#)) then
+          if addr >= BLIT_BASE then
+            dev_v := 1; off_v := to_integer(addr - BLIT_BASE);
+          else
+            dev_v := 0; off_v := to_integer(addr - INF_BASE);
+          end if;
+          case off_v is
+            when 16#00# =>              -- CTRL
+              new_ctrl_v := merge32(acc_ctrl_r(dev_v), wdata, size)
+                            and x"00000005";  -- irq_en | ring_en
+              if acc_state_r(dev_v) /= ACC_IDLE then
+                new_ctrl_v(2) := acc_ctrl_r(dev_v)(2);
+              end if;
+              acc_ctrl_r(dev_v) <= new_ctrl_v;
+              if acc_state_r(dev_v) = ACC_IDLE then
+                if acc_ctrl_r(dev_v)(2) = '1'
+                   and new_ctrl_v(2) = '0' then
+                  acc_head_r(dev_v) <= (others => '0');
+                  acc_tail_r(dev_v) <= (others => '0');
+                  acc_kick_r(dev_v) <= '0';
+                elsif acc_ctrl_r(dev_v)(2) = '0'
+                      and new_ctrl_v(2) = '1' then
+                  acc_kick_r(dev_v) <= '1';
+                  kick_set_v(dev_v) := '1';
+                end if;
+                if masked64(wdata, size)(1) = '1' then  -- start
+                  if dev_v = 0 then
+                    err_v := inf_err(
+                      acc_regs_r(0, 2), acc_regs_r(0, 3),
+                      acc_regs_r(0, 4),
+                      to_integer(acc_regs_r(0, 5)(15 downto 0)),
+                      to_integer(acc_regs_r(0, 6)(15 downto 0)),
+                      to_integer(acc_regs_r(0, 7)(15 downto 0)),
+                      to_integer(acc_regs_r(0, 8)(7 downto 0)),
+                      RAM_SIZE_BYTES);
+                  else
+                    err_v := blit_err(
+                      acc_regs_r(1, 2), acc_regs_r(1, 3),
+                      to_integer(acc_regs_r(1, 4)(15 downto 0)),
+                      to_integer(acc_regs_r(1, 5)(15 downto 0)),
+                      to_integer(acc_regs_r(1, 6)(15 downto 0)),
+                      to_integer(acc_regs_r(1, 7)(15 downto 0)),
+                      to_integer(acc_regs_r(1, 8)(1 downto 0)),
+                      RAM_SIZE_BYTES);
+                  end if;
+                  if err_v /= 0 then
+                    acc_done_r(dev_v) <= '1';
+                    acc_error_r(dev_v) <= '1';
+                    acc_err_r(dev_v) <= to_unsigned(err_v, 8);
+                    acc_completed_r(dev_v)
+                      <= acc_completed_r(dev_v) + 1;
+                    acc_errors_r(dev_v) <= acc_errors_r(dev_v) + 1;
+                  else
+                    for i in 2 to 9 loop
+                      acc_stage_r(dev_v, i)
+                        <= acc_regs_r(dev_v, i);
+                    end loop;
+                    acc_job_ring_r(dev_v) <= '0';
+                    acc_idx_r(dev_v) <= 2;
+                    acc_state_r(dev_v) <= ACC_LOAD;
+                    started_v(dev_v) := '1';
+                  end if;
+                end if;
+              end if;
+            when 16#08# =>              -- STATUS W1C
+              if masked64(wdata, size)(0) = '1' then
+                acc_done_r(dev_v) <= '0';
+              end if;
+              if masked64(wdata, size)(2) = '1' then
+                acc_error_r(dev_v) <= '0';
+                acc_err_r(dev_v) <= (others => '0');
+              end if;
+            when 16#88# =>              -- RING_BASE
+              if acc_state_r(dev_v) = ACC_IDLE then
+                acc_ring_base_r(dev_v)
+                  <= merge64(acc_ring_base_r(dev_v), wdata, size);
+              end if;
+            when 16#90# =>              -- RING_SIZE
+              if acc_state_r(dev_v) = ACC_IDLE then
+                acc_ring_size_r(dev_v)
+                  <= merge32(acc_ring_size_r(dev_v), wdata, size);
+              end if;
+            when 16#A0# =>              -- RING_TAIL (doorbell)
+              tail_v := merge32(acc_tail_r(dev_v), wdata, size);
+              if acc_ring_size_r(dev_v) /= 0
+                 and tail_v >= acc_ring_size_r(dev_v) then
+                acc_done_r(dev_v) <= '1';
+                acc_error_r(dev_v) <= '1';
+                acc_err_r(dev_v) <= to_unsigned(4, 8);
+                acc_errors_r(dev_v) <= acc_errors_r(dev_v) + 1;
+              else
+                acc_tail_r(dev_v) <= tail_v;
+                acc_kick_r(dev_v) <= '1';
+                kick_set_v(dev_v) := '1';
+              end if;
+            when 16#10# | 16#18# | 16#20# | 16#28# | 16#30#
+               | 16#38# | 16#40# | 16#48# =>
+              -- Device register (0x48 blitter colour only; the
+              -- core faults it on inference, so it never lands).
+              if acc_state_r(dev_v) = ACC_IDLE
+                 and (dev_v = 1 or off_v /= 16#48#) then
+                if (dev_v = 0 and (off_v = 16#28#
+                                   or off_v = 16#30#
+                                   or off_v = 16#38#))
+                   or (dev_v = 1 and (off_v = 16#20#
+                                      or off_v = 16#28#
+                                      or off_v = 16#30#
+                                      or off_v = 16#38#)) then
+                  acc_regs_r(dev_v, off_v / 8)
+                    <= merge64(acc_regs_r(dev_v, off_v / 8),
+                               wdata, size)
+                       and x"000000000000FFFF";
+                else
+                  acc_regs_r(dev_v, off_v / 8)
+                    <= merge64(acc_regs_r(dev_v, off_v / 8),
+                               wdata, size)
+                       and x"00000000FFFFFFFF";
+                end if;
+              end if;
+            when others => null;
+          end case;
+        end if;
+
+        -- Per-device sequencer.
+        for dev in 0 to 1 loop
+          case acc_state_r(dev) is
+            when ACC_IDLE =>
+              ring_req_r(dev) <= '0';
+              ring_we_r(dev) <= '0';
+              if started_v(dev) = '0'
+                 and acc_kick_r(dev) = '1'
+                 and acc_ctrl_r(dev)(2) = '1'
+                 and acc_head_r(dev) /= acc_tail_r(dev) then
+                if not ring_cfg_ok(acc_ring_base_r(dev),
+                                   acc_ring_size_r(dev),
+                                   RAM_SIZE_BYTES) then
+                  acc_done_r(dev) <= '1';
+                  acc_error_r(dev) <= '1';
+                  acc_err_r(dev) <= to_unsigned(4, 8);
+                  acc_errors_r(dev) <= acc_errors_r(dev) + 1;
+                  acc_kick_r(dev) <= '0';
+                else
+                  acc_job_ring_r(dev) <= '1';
+                  acc_idx_r(dev) <= 0;
+                  ring_addr_r(dev) <= acc_ring_base_r(dev)
+                    + resize(acc_head_r(dev) * 64, 64);
+                  ring_we_r(dev) <= '0';
+                  ring_req_r(dev) <= '1';
+                  acc_state_r(dev) <= ACC_FETCH;
+                end if;
+              elsif acc_head_r(dev) = acc_tail_r(dev)
+                    and kick_set_v(dev) = '0' then
+                -- (A doorbell/enable kick latched by a bus write
+                -- this same cycle sees old head=tail here; clearing
+                -- would clobber it and the ring would never drain.)
+                acc_kick_r(dev) <= '0';
+              end if;
+
+            when ACC_FETCH =>
+              if ring_ack(dev) = '1' then
+                if acc_idx_r(dev) mod 2 = 0 then
+                  acc_desc_r(dev, acc_idx_r(dev) / 2)(31 downto 0)
+                    <= unsigned(dma_rdata);
+                else
+                  acc_desc_r(dev, acc_idx_r(dev) / 2)(63 downto 32)
+                    <= unsigned(dma_rdata);
+                end if;
+                if acc_idx_r(dev) = 15 then
+                  ring_req_r(dev) <= '0';
+                  acc_state_r(dev) <= ACC_DECODE;
+                else
+                  acc_idx_r(dev) <= acc_idx_r(dev) + 1;
+                  ring_addr_r(dev) <= acc_ring_base_r(dev)
+                    + resize(acc_head_r(dev) * 64, 64)
+                    + to_unsigned((acc_idx_r(dev) + 1) * 4, 64);
+                  ring_req_r(dev) <= '1';
+                end if;
+              end if;
+
+            when ACC_DECODE =>
+              err_v := 0;
+              if acc_desc_r(dev, 0)(7 downto 0) /= 1 then
+                err_v := 3;             -- bad op
+              elsif dev = 0 then
+                if acc_desc_r(0, 1)(63 downto 32) /= 0
+                   or acc_desc_r(0, 2)(63 downto 32) /= 0
+                   or acc_desc_r(0, 3)(63 downto 32) /= 0 then
+                  err_v := 2;
+                else
+                  err_v := inf_err(
+                    acc_desc_r(0, 1), acc_desc_r(0, 2),
+                    acc_desc_r(0, 3),
+                    to_integer(acc_desc_r(0, 4)(15 downto 0)),
+                    to_integer(acc_desc_r(0, 4)(31 downto 16)),
+                    to_integer(acc_desc_r(0, 4)(47 downto 32)),
+                    to_integer(acc_desc_r(0, 4)(55 downto 48)),
+                    RAM_SIZE_BYTES);
+                end if;
+                acc_stage_r(0, 2) <= acc_desc_r(0, 1);
+                acc_stage_r(0, 3) <= acc_desc_r(0, 2);
+                acc_stage_r(0, 4) <= acc_desc_r(0, 3);
+                acc_stage_r(0, 5) <= resize(
+                  acc_desc_r(0, 4)(15 downto 0), 64);
+                acc_stage_r(0, 6) <= resize(
+                  acc_desc_r(0, 4)(31 downto 16), 64);
+                acc_stage_r(0, 7) <= resize(
+                  acc_desc_r(0, 4)(47 downto 32), 64);
+                acc_stage_r(0, 8) <= resize(
+                  acc_desc_r(0, 4)(55 downto 48), 64)
+                  or (resize(acc_desc_r(0, 4)(56 downto 56), 64)
+                      sll 8);
+              else
+                if acc_desc_r(1, 1)(63 downto 32) /= 0
+                   or acc_desc_r(1, 2)(63 downto 32) /= 0 then
+                  err_v := 2;
+                else
+                  err_v := blit_err(
+                    acc_desc_r(1, 1), acc_desc_r(1, 2),
+                    to_integer(acc_desc_r(1, 3)(15 downto 0)),
+                    to_integer(acc_desc_r(1, 3)(31 downto 16)),
+                    to_integer(acc_desc_r(1, 3)(47 downto 32)),
+                    to_integer(acc_desc_r(1, 3)(63 downto 48)),
+                    to_integer(acc_desc_r(1, 4)(7 downto 0)),
+                    RAM_SIZE_BYTES);
+                end if;
+                acc_stage_r(1, 2) <= acc_desc_r(1, 1);
+                acc_stage_r(1, 3) <= acc_desc_r(1, 2);
+                acc_stage_r(1, 4) <= resize(
+                  acc_desc_r(1, 3)(15 downto 0), 64);
+                acc_stage_r(1, 5) <= resize(
+                  acc_desc_r(1, 3)(31 downto 16), 64);
+                acc_stage_r(1, 6) <= resize(
+                  acc_desc_r(1, 3)(47 downto 32), 64);
+                acc_stage_r(1, 7) <= resize(
+                  acc_desc_r(1, 3)(63 downto 48), 64);
+                acc_stage_r(1, 8) <= resize(
+                  acc_desc_r(1, 4)(15 downto 0), 64);
+                acc_stage_r(1, 9) <= resize(
+                  acc_desc_r(1, 4)(63 downto 32), 64);
+              end if;
+              acc_job_err_r(dev) <= to_unsigned(err_v, 8);
+              if err_v /= 0 then
+                acc_idx_r(dev) <= 0;
+                ring_addr_r(dev) <= acc_ring_base_r(dev)
+                  + resize(acc_head_r(dev) * 64, 64) + 48;
+                ring_wdata_r(dev)
+                  <= to_unsigned(1 + err_v * 256, 32);
+                ring_we_r(dev) <= '1';
+                ring_req_r(dev) <= '1';
+                acc_state_r(dev) <= ACC_COMPLETE;
+              else
+                acc_idx_r(dev) <= 2;
+                acc_state_r(dev) <= ACC_LOAD;
+              end if;
+
+            when ACC_LOAD =>
+              eng_reg_addr_r(dev)
+                <= to_unsigned(acc_idx_r(dev), 32);
+              eng_reg_wdata_r(dev)
+                <= acc_stage_r(dev, acc_idx_r(dev));
+              eng_reg_we_r(dev) <= '1';
+              if dev = 0 then last_v := 8; else last_v := 9; end if;
+              if acc_idx_r(dev) = last_v then
+                acc_state_r(dev) <= ACC_START;
+              else
+                acc_idx_r(dev) <= acc_idx_r(dev) + 1;
+              end if;
+
+            when ACC_START =>
+              eng_reg_addr_r(dev) <= (others => '0');
+              eng_reg_wdata_r(dev) <= to_unsigned(3, 64);
+              eng_reg_we_r(dev) <= '1';
+              acc_state_r(dev) <= ACC_RUN;
+
+            when ACC_RUN =>
+              if eng_done(dev) = '1' then
+                if acc_job_ring_r(dev) = '1' then
+                  acc_job_err_r(dev) <= (others => '0');
+                  acc_idx_r(dev) <= 0;
+                  ring_addr_r(dev) <= acc_ring_base_r(dev)
+                    + resize(acc_head_r(dev) * 64, 64) + 48;
+                  ring_wdata_r(dev) <= to_unsigned(1, 32);
+                  ring_we_r(dev) <= '1';
+                  ring_req_r(dev) <= '1';
+                  acc_state_r(dev) <= ACC_COMPLETE;
+                else
+                  acc_done_r(dev) <= '1';
+                  acc_completed_r(dev)
+                    <= acc_completed_r(dev) + 1;
+                  acc_state_r(dev) <= ACC_IDLE;
+                end if;
+              end if;
+
+            when ACC_COMPLETE =>
+              if ring_ack(dev) = '1' then
+                if acc_idx_r(dev) = 0 then
+                  acc_idx_r(dev) <= 1;
+                  ring_addr_r(dev) <= acc_ring_base_r(dev)
+                    + resize(acc_head_r(dev) * 64, 64) + 52;
+                  ring_wdata_r(dev)
+                    <= acc_desc_r(dev, 0)(63 downto 32);
+                  ring_we_r(dev) <= '1';
+                  ring_req_r(dev) <= '1';
+                else
+                  ring_req_r(dev) <= '0';
+                  ring_we_r(dev) <= '0';
+                  acc_done_r(dev) <= '1';
+                  acc_completed_r(dev)
+                    <= acc_completed_r(dev) + 1;
+                  if acc_job_err_r(dev) /= 0 then
+                    acc_error_r(dev) <= '1';
+                    acc_err_r(dev) <= acc_job_err_r(dev);
+                    acc_errors_r(dev) <= acc_errors_r(dev) + 1;
+                  end if;
+                  if acc_head_r(dev) + 1
+                       >= acc_ring_size_r(dev) then
+                    acc_head_r(dev) <= (others => '0');
+                  else
+                    acc_head_r(dev) <= acc_head_r(dev) + 1;
+                  end if;
+                  acc_state_r(dev) <= ACC_IDLE;
+                end if;
+              end if;
+          end case;
+        end loop;
+      end if;
+    end if;
+  end process acc_seq;
 
   -- Synchronous state: mtime tick, register writes, claim gateway,
   -- SD command sequencer + SPI byte engine.

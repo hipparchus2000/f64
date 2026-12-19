@@ -6,11 +6,11 @@ architecture sim of tb_inference is
  signal reg_wdata:unsigned(63 downto 0):=(others=>'0');
  signal reg_we:std_logic:='0'; signal reg_rdata:unsigned(63 downto 0);
  signal mem_addr,mem_wdata,mem_rdata:unsigned(31 downto 0);
- signal mem_req,mem_we,mem_ack,irq:std_logic;
+ signal mem_req,mem_we,mem_ack,irq,busy_o,done_o:std_logic;
  type mem_t is array(0 to 255) of unsigned(7 downto 0);
  signal mem:mem_t:=(0=>x"01",1=>x"FE",2=>x"03",3=>x"04",4=>x"05",5=>x"FA",16=>x"07",17=>x"08",18=>x"F7",19=>x"0A",20=>x"0B",21=>x"F4",others=>(others=>'0'));
 begin
- dut:entity work.f64_inference port map(clk,rst,reg_addr,reg_wdata,reg_we,reg_rdata,mem_addr,mem_req,mem_we,mem_wdata,mem_rdata,mem_ack,irq);
+ dut:entity work.f64_inference port map(clk,rst,reg_addr,reg_wdata,reg_we,reg_rdata,mem_addr,mem_req,mem_we,mem_wdata,mem_rdata,mem_ack,irq,busy_o,done_o);
  clk<=not clk after 5 ns;
  process(clk) begin if rising_edge(clk) then mem_ack<=mem_req; end if; end process;
  mem_rdata<=unsigned(std_logic_vector(mem(to_integer(mem_addr(7 downto 2)&"00")+3))&std_logic_vector(mem(to_integer(mem_addr(7 downto 2)&"00")+2))&std_logic_vector(mem(to_integer(mem_addr(7 downto 2)&"00")+1))&std_logic_vector(mem(to_integer(mem_addr(7 downto 2)&"00"))));

@@ -196,6 +196,9 @@ f64_wfi:
 f64_cache_clean:
     cache clean, 0(a0)
     ret
+f64_cache_flush:
+    cache flush, 0(a0)
+    ret
 f64_ecall:
     ecall
     ret

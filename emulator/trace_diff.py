@@ -57,6 +57,11 @@ def py_state(cpu, result, trap):
     lines.append(f"disp {cpu.disp_ctrl} {cpu.disp_fb_base:x} {cpu.disp_width:x} "
                  f"{cpu.disp_height:x} {cpu.disp_stride} {cpu.disp_format} "
                  f"{cpu.disp_frame_count} {cpu.disp_frame_hash}")
+    for a in cpu.accel:
+        lines.append(f"accel {a['ctrl']} {int(a['done'])} "
+                     f"{int(a['error'])} {a['err']} {a['ring_base']:x} "
+                     f"{a['ring_size']} {a['ring_head']} "
+                     f"{a['ring_tail']} {a['completed']} {a['errors']}")
     return lines
 
 
@@ -177,11 +182,13 @@ def random_program(rng):
     soc_rw = [0x2000, 0x2008, 0x2018, 0x3008, 0x3010, 0x4000, 0x4008,
               0x5010, 0x5018, 0x5028, 0x6018, 0x6118, 0x8010, 0x8018,
               0x8020, 0x8028, 0x8030, 0x8038, 0x9010, 0x9028, 0xB010,
-              0xB040]
+              0xB040, 0xC008, 0xC010, 0xC028, 0xC088, 0xC090, 0xC0A0,
+              0xD008, 0xD010, 0xD048, 0xD088, 0xD090, 0xD0A0]
     soc_ro = [0x0008, 0x1008, 0x2010, 0x2020, 0x3100, 0x5008, 0x5020,
               0x6008, 0x6010, 0x6108, 0x6110, 0x7000, 0x7008, 0x7010,
               0x8008, 0x8040, 0x8048, 0x8050, 0x9008, 0x9038, 0x9048,
-              0x9050, 0xB008, 0xB038, 0xB048]
+              0x9050, 0xB008, 0xB038, 0xB048, 0xC000, 0xC080, 0xC098,
+              0xC0A8, 0xD000, 0xD080, 0xD0B0]
     R = lambda: rng.randrange(1, 28)          # noqa: E731
     V = lambda: rng.randrange(0, 24)          # noqa: E731
     for _ in range(300):

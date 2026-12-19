@@ -6,11 +6,11 @@ architecture sim of tb_blitter is
  signal reg_wdata:unsigned(63 downto 0):=(others=>'0');
  signal reg_we:std_logic:='0'; signal reg_rdata:unsigned(63 downto 0);
  signal mem_addr,mem_wdata,mem_rdata:unsigned(31 downto 0);
- signal mem_req,mem_we,mem_ack,irq:std_logic;
+ signal mem_req,mem_we,mem_ack,irq,busy_o,done_o:std_logic;
  type mem_t is array(0 to 255) of unsigned(31 downto 0);
  signal mem:mem_t:=(0=>x"FF804020",16=>x"FF102030",others=>(others=>'0'));
 begin
- dut:entity work.f64_blitter port map(clk,rst,reg_addr,reg_wdata,reg_we,reg_rdata,mem_addr,mem_req,mem_we,mem_wdata,mem_rdata,mem_ack,irq);
+ dut:entity work.f64_blitter port map(clk,rst,reg_addr,reg_wdata,reg_we,reg_rdata,mem_addr,mem_req,mem_we,mem_wdata,mem_rdata,mem_ack,irq,busy_o,done_o);
  clk<=not clk after 5 ns;
  process(clk) begin if rising_edge(clk) then mem_ack<=mem_req; end if; end process;
  mem_rdata<=mem(to_integer(mem_addr(9 downto 2)));

@@ -325,6 +325,13 @@ fn state_dump(cpu: &Cpu, result: &str, trap: Option<f64_emu::Trap>) -> String {
         cpu.disp_frame_count,
         cpu.disp_frame_hash
     ));
+    for a in &cpu.accel {
+        s.push_str(&format!(
+            "accel {} {} {} {} {:x} {} {} {} {} {}\n",
+            a.ctrl, a.done as u64, a.error as u64, a.err, a.ring_base,
+            a.ring_size, a.ring_head, a.ring_tail, a.completed, a.errors
+        ));
+    }
     s
 }
 

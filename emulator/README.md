@@ -53,9 +53,11 @@ The full golden-model surface: integer/R3 ALU, loads/stores, branches,
 S/U modes, PMP, Sv39-style paging + TLBs, scalar FP (exact rounding,
 all modes, FTZ, canonical NaN), 128-bit SIMD + mask registers,
 LR/SC/AMO atomics, CSR file, and the Stage 6 SoC — UART, timer/RTC,
-GPIO, PLIC sources 1–8, SD-over-SPI, PS/2 keyboard/mouse, DDR
+GPIO, PLIC sources 1–10, SD-over-SPI, PS/2 keyboard/mouse, DDR
 discovery (256 MiB), HDMI framebuffer scanout/hash, boot ROM,
-Ethernet MAC, audio PCM. Timing-dependent behaviour (mtime, BUSY
+Ethernet MAC, audio PCM, inference accelerator + blitter with
+command rings (DECISIONS #35; jobs complete at the doorbell
+store, BUSY never observed). Timing-dependent behaviour (mtime, BUSY
 durations, streaming counters) matches the golden model's contracts,
 including WFI fast-forward.
 

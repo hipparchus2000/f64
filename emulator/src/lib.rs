@@ -46,6 +46,9 @@ pub const ETH_TX_BUF: u64 = ETH_BASE + 0x800;
 pub const ETH_RX_BUF: u64 = ETH_BASE + 0x1000;
 pub const AUDIO_BASE: u64 = 0x1000_B000;
 pub const AUDIO_BUF: u64 = AUDIO_BASE + 0x800;
+pub const INF_BASE: u64 = 0x1000_C000;
+pub const BLIT_BASE: u64 = 0x1000_D000;
+pub const ACCEL_CAPS_VALUE: u64 = 1 | (1 << 16) | (64 << 32) | (256 << 48);
 pub const BOOT_IMAGE_LBA: u64 = 64;
 pub const BOOT_IMAGE_LOAD_DEFAULT: u64 = 0x1000;
 
@@ -903,6 +906,19 @@ fn soc_register(pa: u64) -> Option<(bool, bool)> {
     if in_win(pa, AUDIO_BUF, 2048) {
         return rw;
     }
+    // Accelerators (#35): device regs + common tail at +0x80.
+    for (base, dev_last) in [(INF_BASE, 0x40u64), (BLIT_BASE, 0x48u64)] {
+        let off = pa.wrapping_sub(base);
+        if pa >= base && off <= dev_last && off % 8 == 0 {
+            return rw;
+        }
+        if pa >= base && matches!(off, 0x88 | 0x90 | 0xA0) {
+            return rw;
+        }
+        if pa >= base && matches!(off, 0x80 | 0x98 | 0xA8 | 0xB0) {
+            return ro;
+        }
+    }
     // Timer
     if pa == MTIME {
         return rw;
@@ -1169,6 +1185,24 @@ pub struct Cpu {
     audio_errors: u64,
     pub audio_out: Vec<u8>,
     audio_latched: Option<AudioLatched>,
+    pub accel: [Accel; 2],
+}
+
+/// Accelerator register/ring state (DECISIONS #35); [inference,
+/// blitter].  `regs` is indexed by register offset / 8.
+#[derive(Clone, Copy, Default)]
+pub struct Accel {
+    pub ctrl: u64,
+    pub done: bool,
+    pub error: bool,
+    pub err: u64,
+    pub ring_base: u64,
+    pub ring_size: u64,
+    pub ring_head: u64,
+    pub ring_tail: u64,
+    pub completed: u64,
+    pub errors: u64,
+    pub regs: [u64; 16],
 }
 
 pub struct Config {
@@ -1340,6 +1374,7 @@ impl Cpu {
             audio_errors: 0,
             audio_out: Vec::new(),
             audio_latched: None,
+            accel: [Accel::default(); 2],
         };
         for &b in &cfg.ps2_kbd_in {
             cpu.ps2_rx(0, b);
@@ -1724,6 +1759,205 @@ impl Cpu {
         }
     }
 
+    // -- Stage 8a/8b inference + blitter (DECISIONS #35) -------------
+    // Mirror of golden _accel_*: jobs complete functionally at the
+    // start/doorbell store (BUSY never observed), validated whole
+    // before any DMA write, exact RTL raster order so overlapping
+    // buffers match.  Error codes: 1 dims/mode/shift, 2 addr, 3 bad
+    // descriptor op, 4 ring config, 5 stride.
+    fn accel_status(&self, i: usize) -> u64 {
+        let a = &self.accel[i];
+        let mut st = 0u64;
+        if a.done {
+            st |= 1;
+        }
+        if a.error {
+            st |= 4;
+        }
+        if a.ring_head != a.ring_tail {
+            st |= 8;
+        }
+        st | ((a.err & 0xFF) << 8)
+    }
+    fn accel_range_ok(&self, addr: u64, len: u128) -> bool {
+        addr as u128 + len <= self.mem_size as u128
+    }
+    fn inf_validate(&self, a: u64, b: u64, c: u64, m: u64, k: u64, n: u64, shift: u64) -> u64 {
+        if m == 0 || k == 0 || n == 0 || shift > 31 {
+            return 1;
+        }
+        if c & 3 != 0
+            || !self.accel_range_ok(a, m as u128 * k as u128)
+            || !self.accel_range_ok(b, k as u128 * n as u128)
+            || !self.accel_range_ok(c, m as u128 * n as u128 * 4)
+        {
+            return 2;
+        }
+        0
+    }
+    fn blit_validate(
+        &self, src: u64, dst: u64, sstride: u64, dstride: u64, w: u64, h: u64, mode: u64,
+    ) -> u64 {
+        if mode > 2 || w == 0 || h == 0 {
+            return 1;
+        }
+        if dstride < w || (mode != 0 && sstride < w) {
+            return 5;
+        }
+        let dst_len = ((h as u128 - 1) * dstride as u128 + w as u128) * 4;
+        if dst & 3 != 0 || !self.accel_range_ok(dst, dst_len) {
+            return 2;
+        }
+        if mode != 0 {
+            let src_len = ((h as u128 - 1) * sstride as u128 + w as u128) * 4;
+            if src & 3 != 0 || !self.accel_range_ok(src, src_len) {
+                return 2;
+            }
+        }
+        0
+    }
+    fn inf_execute(&mut self, a: u64, b: u64, c: u64, m: u64, k: u64, n: u64, shift: u64, relu: bool) {
+        for r in 0..m {
+            for col in 0..n {
+                let mut acc: i64 = 0;
+                for kk in 0..k {
+                    let av = self.mem[(a + r * k + kk) as usize] as i8 as i64;
+                    let bv = self.mem[(b + kk * n + col) as usize] as i8 as i64;
+                    acc += av * bv;
+                }
+                let mut v = acc >> shift;
+                if relu && v < 0 {
+                    v = 0;
+                }
+                let off = (c + (r * n + col) * 4) as usize;
+                self.mem[off..off + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            }
+        }
+    }
+    fn blit_execute(
+        &mut self, src: u64, dst: u64, sstride: u64, dstride: u64, w: u64, h: u64, mode: u64,
+        alpha: u64, colour: u64,
+    ) {
+        for y in 0..h {
+            for x in 0..w {
+                let doff = (dst + (y * dstride + x) * 4) as usize;
+                let px: u32 = if mode == 0 {
+                    colour as u32
+                } else {
+                    let soff = (src + (y * sstride + x) * 4) as usize;
+                    let spx = u32::from_le_bytes(self.mem[soff..soff + 4].try_into().unwrap());
+                    if mode == 2 {
+                        let dpx =
+                            u32::from_le_bytes(self.mem[doff..doff + 4].try_into().unwrap());
+                        let mut out = 0xFF00_0000u32;
+                        for ch in 0..3 {
+                            let v = (((spx >> (ch * 8)) & 0xFF) as u64 * alpha
+                                + ((dpx >> (ch * 8)) & 0xFF) as u64 * (255 - alpha))
+                                >> 8;
+                            out |= (v as u32) << (ch * 8);
+                        }
+                        out
+                    } else {
+                        spx
+                    }
+                };
+                self.mem[doff..doff + 4].copy_from_slice(&px.to_le_bytes());
+            }
+        }
+    }
+    fn accel_finish(&mut self, i: usize, err: u64) {
+        let a = &mut self.accel[i];
+        a.done = true;
+        a.completed = a.completed.wrapping_add(1);
+        if err != 0 {
+            a.error = true;
+            a.err = err;
+            a.errors = a.errors.wrapping_add(1);
+        }
+    }
+    fn accel_direct_start(&mut self, i: usize) {
+        let r = self.accel[i].regs;
+        let err = if i == 0 {
+            let e = self.inf_validate(r[2], r[3], r[4], r[5], r[6], r[7], r[8] & 0xFF);
+            if e == 0 {
+                self.inf_execute(r[2], r[3], r[4], r[5], r[6], r[7], r[8] & 0xFF, r[8] & 0x100 != 0);
+            }
+            e
+        } else {
+            let e = self.blit_validate(r[2], r[3], r[4], r[5], r[6], r[7], r[8] & 3);
+            if e == 0 {
+                self.blit_execute(
+                    r[2], r[3], r[4], r[5], r[6], r[7], r[8] & 3, (r[8] >> 8) & 0xFF, r[9],
+                );
+            }
+            e
+        };
+        self.accel_finish(i, err);
+    }
+    fn accel_ring_config_ok(&self, i: usize) -> bool {
+        let a = &self.accel[i];
+        (2..=256).contains(&a.ring_size)
+            && a.ring_size & (a.ring_size - 1) == 0
+            && a.ring_base & 63 == 0
+            && self.accel_range_ok(a.ring_base, a.ring_size as u128 * 64)
+    }
+    fn accel_drain_ring(&mut self, i: usize) {
+        if self.accel[i].ctrl & 4 == 0 || self.accel[i].ring_head == self.accel[i].ring_tail {
+            return;
+        }
+        if !self.accel_ring_config_ok(i) {
+            let a = &mut self.accel[i];
+            a.done = true;
+            a.error = true;
+            a.err = 4;
+            a.errors = a.errors.wrapping_add(1);
+            return;
+        }
+        while self.accel[i].ring_head != self.accel[i].ring_tail {
+            let base = (self.accel[i].ring_base + self.accel[i].ring_head * 64) as usize;
+            let mut w = [0u64; 8];
+            for (j, word) in w.iter_mut().enumerate() {
+                *word = u64::from_le_bytes(
+                    self.mem[base + 8 * j..base + 8 * j + 8].try_into().unwrap(),
+                );
+            }
+            let seq = (w[0] >> 32) & 0xFFFF_FFFF;
+            let err = if w[0] & 0xFF != 1 {
+                3
+            } else if i == 0 {
+                if w[1] >> 32 != 0 || w[2] >> 32 != 0 || w[3] >> 32 != 0 {
+                    2
+                } else {
+                    let (m, k, n) = (w[4] & 0xFFFF, (w[4] >> 16) & 0xFFFF, (w[4] >> 32) & 0xFFFF);
+                    let shift = (w[4] >> 48) & 0xFF;
+                    let e = self.inf_validate(w[1], w[2], w[3], m, k, n, shift);
+                    if e == 0 {
+                        self.inf_execute(w[1], w[2], w[3], m, k, n, shift, w[4] >> 56 & 1 != 0);
+                    }
+                    e
+                }
+            } else if w[1] >> 32 != 0 || w[2] >> 32 != 0 {
+                2
+            } else {
+                let (ss, ds) = (w[3] & 0xFFFF, (w[3] >> 16) & 0xFFFF);
+                let (wd, ht) = ((w[3] >> 32) & 0xFFFF, (w[3] >> 48) & 0xFFFF);
+                let mode = w[4] & 0xFF;
+                let e = self.blit_validate(w[1], w[2], ss, ds, wd, ht, mode);
+                if e == 0 {
+                    self.blit_execute(
+                        w[1], w[2], ss, ds, wd, ht, mode, (w[4] >> 8) & 0xFF, w[4] >> 32,
+                    );
+                }
+                e
+            };
+            let comp = 1 | (err << 8) | (seq << 32);
+            self.mem[base + 48..base + 56].copy_from_slice(&comp.to_le_bytes());
+            let size = self.accel[i].ring_size;
+            self.accel[i].ring_head = (self.accel[i].ring_head + 1) % size;
+            self.accel_finish(i, err);
+        }
+    }
+
     // -- PLIC -----------------------------------------------------------------
     fn plic_source_level(&self, src: usize) -> bool {
         match src {
@@ -1744,13 +1978,17 @@ impl Cpu {
                     || (self.audio_irq_enable & 4 != 0 && self.audio_underrun)
                     || (self.audio_irq_enable & 8 != 0 && self.audio_error)
             }
+            9 | 10 => {
+                let a = &self.accel[src - 9];
+                a.ctrl & 1 != 0 && (a.done || a.error)
+            }
             _ => false,
         }
     }
     fn plic_pending_bits(&self) -> u64 {
         let mut bits = 0u64;
-        for src in 1..=8 {
-            // Sources 9..31 never pend (no device wired).
+        for src in 1..=10 {
+            // Sources 11..31 never pend (no device wired).
             if self.plic_claimed_by[src].is_none() && self.plic_source_level(src) {
                 bits |= 1 << src;
             }
@@ -1761,7 +1999,7 @@ impl Cpu {
         let mut best = 0usize;
         let mut best_pri = self.plic_threshold[ctx];
         let pending = self.plic_pending_bits();
-        for src in 1..=8 {
+        for src in 1..=10 {
             if pending >> src & 1 == 0 {
                 continue;
             }
@@ -2013,6 +2251,23 @@ impl Cpu {
             }
             if pa == base + 0x20 {
                 return self.ps2_enable[i];
+            }
+        }
+        for (i, base) in [INF_BASE, BLIT_BASE].iter().enumerate() {
+            if pa >= *base && pa < base + 0x1000 {
+                let a = &self.accel[i];
+                return match pa - base {
+                    0x00 => a.ctrl & !2,
+                    0x08 => self.accel_status(i),
+                    0x80 => ACCEL_CAPS_VALUE,
+                    0x88 => a.ring_base,
+                    0x90 => a.ring_size,
+                    0x98 => a.ring_head,
+                    0xA0 => a.ring_tail,
+                    0xA8 => a.completed,
+                    0xB0 => a.errors,
+                    off => a.regs[(off / 8) as usize],
+                };
             }
         }
         unreachable!("soc_read undecodable {pa:#x}")
@@ -2296,6 +2551,70 @@ impl Cpu {
         if in_win(pa, AUDIO_BUF, 2048) {
             buf_assign(&mut self.audio_buf, (pa - AUDIO_BUF) as usize, &bytes[..size as usize]);
             return;
+        }
+        for (i, base) in [INF_BASE, BLIT_BASE].iter().enumerate() {
+            if pa >= *base && pa < base + 0x1000 {
+                let off = pa - base;
+                match off {
+                    0x00 => {
+                        let old = self.accel[i].ctrl;
+                        let new = merge(old) & 5; // irq_en | ring_en
+                        self.accel[i].ctrl = new;
+                        if old & 4 != 0 && new & 4 == 0 {
+                            self.accel[i].ring_head = 0;
+                            self.accel[i].ring_tail = 0;
+                        }
+                        if value & 2 != 0 {
+                            self.accel_direct_start(i);
+                        }
+                        if new & 4 != 0 && old & 4 == 0 {
+                            self.accel_drain_ring(i);
+                        }
+                    }
+                    0x08 => {
+                        if value & 1 != 0 {
+                            self.accel[i].done = false;
+                        }
+                        if value & 4 != 0 {
+                            self.accel[i].error = false;
+                            self.accel[i].err = 0;
+                        }
+                    }
+                    0x88 => self.accel[i].ring_base = merge(self.accel[i].ring_base),
+                    0x90 => {
+                        self.accel[i].ring_size =
+                            merge(self.accel[i].ring_size) & 0xFFFF_FFFF
+                    }
+                    0xA0 => {
+                        let tail = merge(self.accel[i].ring_tail) & 0xFFFF_FFFF;
+                        if self.accel[i].ring_size != 0
+                            && tail >= self.accel[i].ring_size
+                        {
+                            let a = &mut self.accel[i];
+                            a.done = true;
+                            a.error = true;
+                            a.err = 4;
+                            a.errors = a.errors.wrapping_add(1);
+                        } else {
+                            self.accel[i].ring_tail = tail;
+                            self.accel_drain_ring(i);
+                        }
+                    }
+                    _ => {
+                        let width = if (i == 0 && matches!(off, 0x28 | 0x30 | 0x38))
+                            || (i == 1 && matches!(off, 0x20 | 0x28 | 0x30 | 0x38))
+                        {
+                            0xFFFF
+                        } else {
+                            0xFFFF_FFFF
+                        };
+                        let idx = (off / 8) as usize;
+                        self.accel[i].regs[idx] =
+                            merge(self.accel[i].regs[idx]) & width;
+                    }
+                }
+                return;
+            }
         }
         unreachable!("soc_write undecodable {pa:#x}")
     }

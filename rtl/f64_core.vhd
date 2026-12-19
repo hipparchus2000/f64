@@ -164,6 +164,8 @@ architecture rtl of f64_core is
   constant DISP_BASE  : u64 := x"0000000010008000";
   constant ETH_BASE   : u64 := x"0000000010009000";
   constant AUDIO_BASE : u64 := x"000000001000B000";
+  constant INF_BASE   : u64 := x"000000001000C000";  -- inference (#35)
+  constant BLIT_BASE  : u64 := x"000000001000D000";  -- blitter (#35)
   constant BOOTROM_BASE : u64 := x"0000000020000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
@@ -197,6 +199,10 @@ architecture rtl of f64_core is
           and addr /= AUDIO_BASE + 16#30#)                 -- COMMIT WO
       or (addr >= AUDIO_BASE + 16#800#                     -- audio buf
           and addr < AUDIO_BASE + 16#1000#)
+      or reg_slot(addr, INF_BASE, 16#00#, 16#40#)          -- inf dev (#35)
+      or reg_slot(addr, BLIT_BASE, 16#00#, 16#48#)         -- blit dev
+      or reg_slot(addr, INF_BASE + 16#80#, 0, 16#30#)      -- accel tail
+      or reg_slot(addr, BLIT_BASE + 16#80#, 0, 16#30#)
       or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
       or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)        -- msip[0..3]
       or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)        -- mtimecmp
@@ -244,6 +250,12 @@ architecture rtl of f64_core is
       or addr = AUDIO_BASE + 16#30# or addr = AUDIO_BASE + 16#40#
       or (addr >= AUDIO_BASE + 16#800#                     -- audio buf
           and addr < AUDIO_BASE + 16#1000#)
+      or reg_slot(addr, INF_BASE, 16#00#, 16#40#)          -- inf dev (#35)
+      or reg_slot(addr, BLIT_BASE, 16#00#, 16#48#)         -- blit dev
+      or addr = INF_BASE + 16#88# or addr = INF_BASE + 16#90#
+      or addr = INF_BASE + 16#A0#                          -- ring tail
+      or addr = BLIT_BASE + 16#88# or addr = BLIT_BASE + 16#90#
+      or addr = BLIT_BASE + 16#A0#
       or addr = SD_BASE                                    -- SD control
       or addr = SD_BASE + 16#08#                           -- SD status W1C
       or addr = SD_BASE + 16#10#                           -- SD lba
@@ -2319,6 +2331,13 @@ begin
     -- serialised MMIO access in flight (port driven last cycle,
     -- captured and committed at this edge)
     variable mmio_inflight_v : boolean := false;
+    -- Which client the dmem port was driven for last cycle
+    -- (0 none, 1 MMIO, 2 writeback, 3 D-fill): a fill/writeback
+    -- beat may only advance if the port actually carried it.
+    -- MMIO has port priority, and a load miss can start a fill
+    -- in the same cycle an MMIO access is inflight; without this
+    -- the fill's beat 0 sampled the MMIO read data.
+    variable port_owner_v : natural := 0;
     variable mmio_addr_v  : u64 := (others => '0');
     variable mmio_wdata_v : u64 := (others => '0');
     variable mmio_we_v    : boolean := false;
@@ -3988,6 +4007,7 @@ begin
         pht_v := (others => 2);
         ghr_v := 0;
         mmio_inflight_v := false;
+        port_owner_v := 0;
         itlb_v := (others => TLB_EMPTY);
         dtlb_v := (others => TLB_EMPTY);
         itlb_rr_v := 0; dtlb_rr_v := 0;
@@ -4040,7 +4060,7 @@ begin
           else
             beat_v := beat_v + 1;
           end if;
-        elsif cstate_v = C_DFILL then
+        elsif cstate_v = C_DFILL and port_owner_v = 3 then
           line_v := fill_line_v;
           for i in 0 to 7 loop
             line_v(beat_v * 64 + i * 8 + 7 downto beat_v * 64 + i * 8)
@@ -4058,14 +4078,14 @@ begin
           else
             beat_v := beat_v + 1;
           end if;
-        elsif cstate_v = C_DWB then
+        elsif cstate_v = C_DWB and port_owner_v = 2 then
           -- beat written by the SoC at this edge
           if beat_v = 3 then
             cstate_v := C_DFILL; beat_v := 0;
           else
             beat_v := beat_v + 1;
           end if;
-        elsif cstate_v = C_CWB then
+        elsif cstate_v = C_CWB and port_owner_v = 2 then
           if beat_v = 3 then
             dc_dirty_v(fsm_set_v, fsm_way_v) := false;
             if cwb_op_v = 3 then          -- flush: clean+invalidate
@@ -4780,6 +4800,7 @@ begin
           end loop;
         end if;
         if mmio_inflight_v then
+          port_owner_v := 1;
           dmem_addr_r <= std_logic_vector(mmio_addr_v);
           dmem_wdata_r <= std_logic_vector(mmio_wdata_v);
           dmem_size_r <= std_logic_vector(to_unsigned(mmio_size_v, 4));
@@ -4789,16 +4810,19 @@ begin
             dmem_we_r <= '0'; dmem_re_r <= '1';
           end if;
         elsif cstate_v = C_DWB or cstate_v = C_CWB then
+          port_owner_v := 2;
           dmem_addr_r <= std_logic_vector(
             wb_addr_v + to_unsigned(beat_v * 8, 64));
           dmem_wdata_r <= chunk_v;
           dmem_we_r <= '1'; dmem_re_r <= '0'; dmem_size_r <= x"8";
         elsif cstate_v = C_DFILL then
+          port_owner_v := 3;
           dmem_addr_r <= std_logic_vector(
             fsm_addr_v + to_unsigned(beat_v * 8, 64));
           dmem_wdata_r <= (others => '0');
           dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";
         else
+          port_owner_v := 0;
           dmem_addr_r <= (others => '0');
           dmem_wdata_r <= (others => '0');
           dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";

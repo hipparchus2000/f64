@@ -70,6 +70,12 @@ from f64_model import (  # noqa: E402
     BOOTROM_VERSION, BOOT_IMAGE_LBA, make_sd_image,
     UART_DATA,
     SD_STATUS, SYS_FUNCT, TIMER_BASE, UNARY_ALU, Trap,
+    INF_BASE, BLIT_BASE, ACCEL_CAPS, ACCEL_CAPS_VALUE, ACCEL_COMPLETED,
+    ACCEL_CTRL, ACCEL_ERRORS, ACCEL_RING_BASE, ACCEL_RING_HEAD,
+    ACCEL_RING_SIZE, ACCEL_RING_TAIL, ACCEL_STATUS,
+    INF_A, INF_B, INF_C, INF_CFG, INF_K, INF_M, INF_N,
+    BLIT_CFG, BLIT_COLOUR, BLIT_DST, BLIT_DSTRIDE, BLIT_HEIGHT,
+    BLIT_SRC, BLIT_SSTRIDE, BLIT_WIDTH,
     sd_pattern_byte,
     enc_alu_r, enc_b, enc_fp_mv, enc_fp_r, enc_fp_r3, enc_i, enc_j,
     enc_r, enc_s, enc_u, enc_v, enc_vbcast, enc_vi, enc_vld,
@@ -101,7 +107,10 @@ class Ghdl:
         for cmd in (
             [ghdl, "-a", "--std=08", f"--workdir={self.build}",
              str(ROOT / "rtl/f64_bootrom_pkg.vhd"),
-             str(ROOT / "rtl/f64_core.vhd"), str(ROOT / "rtl/f64_soc.vhd"),
+             str(ROOT / "rtl/f64_core.vhd"),
+             str(ROOT / "rtl/inference/f64_inference.vhd"),
+             str(ROOT / "rtl/blitter/f64_blitter.vhd"),
+             str(ROOT / "rtl/f64_soc.vhd"),
              str(ROOT / "rtl/tb_f64.vhd")],
             [ghdl, "-e", "--std=08", f"--workdir={self.build}", "tb_f64"],
         ):
@@ -3384,14 +3393,14 @@ def directed_programs():
     p = Prog()
     p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
     lui_base(p, 18, AUDIO_BASE)
-    emit_li(p, 19, AUDIO_BUF)
+    emit_li(p, 19, AUDIO_BASE + 0x7F8)  # undefined (past-buf = INF)
     p.emit(enc_s("SD", 5, 18, AUDIO_LEVEL - AUDIO_BASE))     # RO: 7
     p.emit(enc_i("ADDI", 22, 22, 1))
     p.emit(enc_i("LD", 3, 18, AUDIO_COMMIT - AUDIO_BASE))    # WO: 5
     p.emit(enc_i("ADDI", 22, 22, 2))
     p.emit(enc_i("LD", 3, 18, 0x78))                         # undef: 5
     p.emit(enc_i("ADDI", 22, 22, 4))
-    p.emit(enc_i("LD", 3, 19, 2048))                         # past: 5
+    p.emit(enc_i("LD", 3, 19, 0))                            # undef: 5
     p.emit(enc_i("ADDI", 22, 22, 8))
     p.emit(enc_s("SD", 5, 18, AUDIO_CAPS - AUDIO_BASE))      # RO: 7
     p.emit(enc_i("ADDI", 22, 22, 16))
@@ -3403,6 +3412,290 @@ def directed_programs():
         trace_dispatch=True,
         expected={"halted": 1, "cause": 3, "audio_tx_frames": 0,
                   "regs": {4: 48000, 20: 6, 21: 3, 22: 31}}))
+
+    # ---- Stage 8a/8b accelerators in SoC (DECISIONS #35) ----
+    def acc_wr(p, reg, off, value):
+        emit_li(p, 5, value)
+        return p.emit(enc_s("SD", 5, reg, off))
+
+    def acc_cache(p, addr, length, sel):
+        # CACHE clean (0) / invalidate (1) each 32-byte line: DMA is
+        # not D-cache coherent (#35, scanout precedent #25).
+        for line in range(addr & ~31, addr + length, 32):
+            p.li20(29, line).emit(cache_op(sel, 29))
+        return p
+
+    def acc_settle(p):
+        # WFI timer settle (SD contract #19): BUSY/head-while-
+        # running are timing-dependent and never observed; the
+        # golden model has already completed the job functionally.
+        lui_base(p, 30, TIMER_BASE)
+        return emit_sd_settle(p)
+
+    def acc_poke(p, addr, value):
+        return emit_poke64(p, addr, value)
+
+    _a_bytes = bytes([1, 254, 3, 4, 5, 250])
+    _b_bytes = bytes([7, 8, 247, 10, 11, 244])
+    _a_word = int.from_bytes(_a_bytes.ljust(8, b"\0"), "little")
+    _b_word = int.from_bytes(_b_bytes.ljust(8, b"\0"), "little")
+
+    # 94. Direct inference + blitter: matmul exact, PLIC 9 claim,
+    # alpha + fill exact, invalid direct start error-completes.
+    p = Prog()
+    acc_poke(p, 0x8000, _a_word)
+    acc_poke(p, 0x8010, _b_word)
+    acc_poke(p, 0x8100, 0xFF804020)
+    acc_poke(p, 0x8140, 0xFF102030)
+    acc_cache(p, 0x8000, 0x200, 0)
+    lui_base(p, 10, INF_BASE)
+    lui_base(p, 11, BLIT_BASE)
+    lui_base(p, 12, PLIC_BASE)
+    p.emit(enc_i("LD", 1, 10, ACCEL_CAPS))              # caps
+    p.emit(enc_i("LD", 2, 10, ACCEL_STATUS))            # 0
+    for off, v in ((INF_A, 0x8000), (INF_B, 0x8010),
+                   (INF_C, 0x8040), (INF_M, 2), (INF_K, 3),
+                   (INF_N, 2), (INF_CFG, 0x101)):
+        acc_wr(p, 10, off, v)
+    acc_wr(p, 12, PLIC_PRIORITY[9] - PLIC_BASE, 5)
+    acc_wr(p, 12, PLIC_ENABLE[0] - PLIC_BASE, 1 << 9)
+    acc_wr(p, 10, ACCEL_CTRL, 3)                        # irq+start
+    acc_settle(p)
+    acc_cache(p, 0x8040, 16, 1)
+    p.li20(29, 0x8040)
+    for rd, i in ((3, 0), (4, 1), (22, 2), (23, 3)):
+        p.emit(enc_i("LW", rd, 29, 4 * i))              # 29,0,0,77
+    p.emit(enc_i("LD", 7, 10, ACCEL_STATUS))            # done
+    p.emit(enc_i("LD", 8, 10, ACCEL_COMPLETED))         # 1
+    p.emit(enc_i("LD", 9, 12, PLIC_PENDING - PLIC_BASE))
+    p.emit(enc_i("LD", 13, 12, PLIC_CLAIM[0] - PLIC_BASE))  # 9
+    p.emit(enc_s("SD", 13, 12, PLIC_CLAIM[0] - PLIC_BASE))
+    acc_wr(p, 10, ACCEL_STATUS, 1)                      # W1C done
+    p.emit(enc_i("LD", 14, 12, PLIC_PENDING - PLIC_BASE))  # 0
+    for off, v in ((BLIT_SRC, 0x8100), (BLIT_DST, 0x8140),
+                   (BLIT_SSTRIDE, 1), (BLIT_DSTRIDE, 1),
+                   (BLIT_WIDTH, 1), (BLIT_HEIGHT, 1),
+                   (BLIT_CFG, 128 * 256 + 2)):
+        acc_wr(p, 11, off, v)
+    acc_wr(p, 11, ACCEL_CTRL, 2)                        # start
+    acc_settle(p)
+    acc_cache(p, 0x8140, 4, 1)
+    p.li20(29, 0x8140).emit(enc_i("LW", 15, 29, 0))     # blend
+    p.emit(enc_i("LD", 24, 11, ACCEL_STATUS))           # done
+    for off, v in ((BLIT_DST, 0x8180), (BLIT_DSTRIDE, 4),
+                   (BLIT_WIDTH, 2), (BLIT_HEIGHT, 2),
+                   (BLIT_CFG, 0), (BLIT_COLOUR, 0xFF112233)):
+        acc_wr(p, 11, off, v)
+    acc_wr(p, 11, ACCEL_CTRL, 2)
+    acc_settle(p)
+    acc_cache(p, 0x8180, 32, 1)
+    p.li20(29, 0x8180)
+    p.emit(enc_i("LW", 17, 29, 0)).emit(enc_i("LW", 18, 29, 20))
+    acc_wr(p, 10, INF_C, 0x8042)                        # misaligned
+    acc_wr(p, 10, ACCEL_CTRL, 3)
+    p.emit(enc_i("LD", 19, 10, ACCEL_STATUS))           # 0x205
+    p.emit(enc_i("LD", 20, 10, ACCEL_ERRORS))           # 1
+    p.emit(enc_i("LD", 21, 10, ACCEL_COMPLETED))        # 2
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_accel_direct", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: ACCEL_CAPS_VALUE, 2: 0, 3: 29, 4: 0,
+                           22: 0, 23: 77, 7: 1, 8: 1, 9: 1 << 9,
+                           13: 9, 14: 0,
+                           15: 0xFF472F27 | (~0xFFFFFFFF & MASK64),
+                           24: 1,
+                           17: 0xFF112233 | (~0xFFFFFFFF & MASK64),
+                           18: 0xFF112233 | (~0xFFFFFFFF & MASK64),
+                           19: 0x205, 20: 1, 21: 2}}))
+
+    # 95. Inference command ring: two descriptors (bad op second),
+    # completion writeback, wrap with two more (shift error last).
+    p = Prog()
+    acc_poke(p, 0x8000, _a_word)
+    acc_poke(p, 0x8010, _b_word)
+    _ring = 0x8200
+    for idx, words in enumerate((
+            [1 | (7 << 32), 0x8000, 0x8010, 0x8080,
+             2 | (3 << 16) | (2 << 32) | (1 << 48) | (1 << 56),
+             0, 0, 0],
+            [9 | (8 << 32), 0, 0, 0, 0, 0, 0, 0])):
+        for j, w in enumerate(words):
+            acc_poke(p, _ring + idx * 64 + j * 8, w)
+    acc_cache(p, 0x8000, 0x300, 0)
+    lui_base(p, 10, INF_BASE)
+    lui_base(p, 12, PLIC_BASE)
+    acc_wr(p, 10, ACCEL_RING_BASE, _ring)
+    acc_wr(p, 10, ACCEL_RING_SIZE, 4)
+    acc_wr(p, 12, PLIC_PRIORITY[9] - PLIC_BASE, 5)
+    acc_wr(p, 12, PLIC_ENABLE[0] - PLIC_BASE, 1 << 9)
+    acc_wr(p, 10, ACCEL_CTRL, 5)                        # irq+ring
+    acc_wr(p, 10, ACCEL_RING_TAIL, 2)                   # doorbell
+    acc_settle(p)
+    acc_cache(p, 0x8080, 16, 1)
+    acc_cache(p, _ring, 128, 1)
+    p.emit(enc_i("LD", 1, 10, ACCEL_RING_HEAD))         # 2
+    p.emit(enc_i("LD", 2, 10, ACCEL_COMPLETED))         # 2
+    p.emit(enc_i("LD", 3, 10, ACCEL_ERRORS))            # 1
+    p.emit(enc_i("LD", 4, 10, ACCEL_STATUS))            # 0x305
+    p.li20(29, _ring)
+    p.emit(enc_i("LD", 25, 29, 48))                     # comp0
+    p.emit(enc_i("LD", 6, 29, 64 + 48))                 # comp1 err
+    p.li20(29, 0x8080)
+    p.emit(enc_i("LW", 7, 29, 0)).emit(enc_i("LW", 8, 29, 12))
+    p.emit(enc_i("LD", 9, 12, PLIC_CLAIM[0] - PLIC_BASE))  # 9
+    p.emit(enc_s("SD", 9, 12, PLIC_CLAIM[0] - PLIC_BASE))
+    acc_wr(p, 10, ACCEL_STATUS, 5)                      # W1C both
+    for idx, words in ((2, [1 | (9 << 32), 0x8000, 0x8010, 0x80C0,
+                            1 | (3 << 16) | (1 << 32), 0, 0, 0]),
+                       (3, [1 | (10 << 32), 0x8000, 0x8010, 0x80C4,
+                            1 | (3 << 16) | (1 << 32) | (32 << 48),
+                            0, 0, 0])):
+        for j, w in enumerate(words):
+            acc_poke(p, _ring + idx * 64 + j * 8, w)
+    acc_cache(p, _ring, 256, 0)
+    acc_wr(p, 10, ACCEL_RING_TAIL, 1)                   # wraps
+    acc_settle(p)
+    acc_cache(p, _ring, 256, 1)
+    acc_cache(p, 0x80C0, 8, 1)
+    p.emit(enc_i("LD", 24, 10, ACCEL_RING_HEAD))        # 1
+    p.li20(29, _ring)
+    p.emit(enc_i("LD", 11, 29, 3 * 64 + 48))            # comp3 err
+    p.li20(29, 0x80C0).emit(enc_i("LW", 12, 29, 0))     # -36
+    p.emit(enc_i("LD", 13, 10, ACCEL_COMPLETED))        # 5
+    # Start + ring-enable in one CTRL write: direct job runs,
+    # then the queued descriptor drains (kick latched).
+    acc_wr(p, 10, ACCEL_CTRL, 1)                        # ring off
+    for j, w in enumerate([1 | (11 << 32), 0x8000, 0x8010, 0x80D4,
+                           1 | (3 << 16) | (1 << 32), 0, 0, 0]):
+        acc_poke(p, _ring + j * 8, w)
+    acc_cache(p, _ring, 64, 0)
+    acc_wr(p, 10, ACCEL_RING_TAIL, 1)                   # queued, off
+    for off, v in ((INF_A, 0x8000), (INF_B, 0x8010),
+                   (INF_C, 0x80D0), (INF_M, 1), (INF_K, 3),
+                   (INF_N, 1), (INF_CFG, 0)):
+        acc_wr(p, 10, off, v)
+    acc_wr(p, 10, ACCEL_CTRL, 7)                        # irq+start+ring
+    acc_settle(p)
+    acc_cache(p, _ring, 64, 1)
+    acc_cache(p, 0x80D0, 8, 1)
+    p.emit(enc_i("LD", 14, 10, ACCEL_RING_HEAD))        # 1
+    p.emit(enc_i("LD", 15, 10, ACCEL_COMPLETED))        # 7
+    p.li20(29, _ring).emit(enc_i("LD", 16, 29, 48))     # comp11
+    p.li20(29, 0x80D0)
+    p.emit(enc_i("LW", 17, 29, 0)).emit(enc_i("LW", 18, 29, 4))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_accel_ring", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 2, 2: 2, 3: 1, 4: 0x305,
+                           25: 1 | (7 << 32),
+                           6: 1 | (3 << 8) | (8 << 32),
+                           7: 29, 8: 77, 9: 9, 24: 1,
+                           11: 1 | (1 << 8) | (10 << 32),
+                           12: (-36) & MASK64, 13: 5, 14: 1, 15: 7,
+                           16: 1 | (11 << 32), 17: (-36) & MASK64,
+                           18: (-36) & MASK64}}))
+
+    # 96. Both rings doorbelled back to back: engines run
+    # concurrently over the shared DMA arbiter; blitter copy 4x4
+    # and inference matmul both land exact, PLIC 9+10 pending.
+    p = Prog()
+    acc_poke(p, 0x8000, _a_word)
+    acc_poke(p, 0x8010, _b_word)
+    for i in range(8):
+        acc_poke(p, 0x8300 + 8 * i,
+                 (0xFF000000 | (i * 2 + 1)) |
+                 ((0xFF000000 | (i * 2 + 2)) << 32))
+    _iring, _bring = 0x8400, 0x8500
+    for j, w in enumerate([1 | (21 << 32), 0x8000, 0x8010, 0x8080,
+                           2 | (3 << 16) | (2 << 32) | (1 << 48)
+                           | (1 << 56), 0, 0, 0]):
+        acc_poke(p, _iring + j * 8, w)
+    for j, w in enumerate([1 | (22 << 32), 0x8300, 0x8380,
+                           4 | (4 << 16) | (4 << 32) | (4 << 48),
+                           1, 0, 0, 0]):
+        acc_poke(p, _bring + j * 8, w)
+    acc_cache(p, 0x8000, 0x600, 0)
+    lui_base(p, 10, INF_BASE)
+    lui_base(p, 11, BLIT_BASE)
+    lui_base(p, 12, PLIC_BASE)
+    acc_wr(p, 10, ACCEL_RING_BASE, _iring)
+    acc_wr(p, 10, ACCEL_RING_SIZE, 2)
+    acc_wr(p, 11, ACCEL_RING_BASE, _bring)
+    acc_wr(p, 11, ACCEL_RING_SIZE, 2)
+    acc_wr(p, 10, ACCEL_CTRL, 5)
+    acc_wr(p, 11, ACCEL_CTRL, 5)
+    acc_wr(p, 10, ACCEL_RING_TAIL, 1)
+    acc_wr(p, 11, ACCEL_RING_TAIL, 1)
+    acc_settle(p)
+    acc_cache(p, 0x8080, 16, 1)
+    acc_cache(p, 0x8380, 64, 1)
+    acc_cache(p, _iring, 64, 1)
+    acc_cache(p, _bring, 64, 1)
+    p.emit(enc_i("LD", 1, 10, ACCEL_RING_HEAD))         # 1
+    p.emit(enc_i("LD", 2, 11, ACCEL_RING_HEAD))         # 1
+    p.li20(29, 0x8080).emit(enc_i("LW", 3, 29, 0))      # 29
+    p.li20(29, 0x8380)
+    p.emit(enc_i("LW", 4, 29, 0))                       # px0
+    p.emit(enc_i("LW", 5, 29, 60))                      # px15
+    p.li20(29, _iring).emit(enc_i("LD", 6, 29, 48))     # comp
+    p.li20(29, _bring).emit(enc_i("LD", 7, 29, 48))     # comp
+    p.emit(enc_i("LD", 8, 12, PLIC_PENDING - PLIC_BASE))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_accel_concurrent", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 1, 2: 1, 3: 29,
+                           4: 0xFF000001 | (~0xFFFFFFFF & MASK64),
+                           5: 0xFF000010 | (~0xFFFFFFFF & MASK64),
+                           6: 1 | (21 << 32),
+                           7: 1 | (22 << 32),
+                           8: (1 << 9) | (1 << 10)}}))
+
+    # 97. Accel MMIO faults precise + ring-config errors (no trap):
+    # RO caps/head stores, reserved offsets, vector MMIO; tail >=
+    # size and bad ring config error-complete via STATUS.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 160).emit(csrrw(0, "sstatus", 2))         # FS+VS
+    lui_base(p, 10, INF_BASE)
+    lui_base(p, 11, BLIT_BASE)
+    p.emit(enc_s("SD", 5, 10, ACCEL_CAPS))              # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_s("SD", 5, 11, ACCEL_RING_HEAD))         # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.emit(enc_i("LD", 3, 10, 0x48))                    # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    p.emit(enc_i("LD", 3, 11, 0x50))                    # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 8))
+    p.emit(enc_vld(1, 10, 0))                           # vector: 5
+    p.emit(enc_i("ADDI", 22, 22, 16))
+    acc_wr(p, 10, ACCEL_RING_SIZE, 4)
+    acc_wr(p, 10, ACCEL_RING_TAIL, 4)                   # >= size
+    p.emit(enc_i("LD", 4, 10, ACCEL_STATUS))            # 0x405
+    p.emit(enc_i("LD", 23, 10, ACCEL_RING_TAIL))        # still 0
+    acc_wr(p, 10, ACCEL_STATUS, 5)                      # W1C
+    acc_wr(p, 10, ACCEL_RING_BASE, 0x8004)              # misaligned
+    acc_wr(p, 10, ACCEL_CTRL, 4)                        # ring_en
+    acc_wr(p, 10, ACCEL_RING_TAIL, 1)                   # doorbell
+    acc_settle(p)
+    p.emit(enc_i("LD", 25, 10, ACCEL_STATUS))           # 0x40d
+    p.emit(enc_i("LD", 7, 10, ACCEL_RING_HEAD))         # 0
+    p.emit(enc_i("LD", 8, 10, ACCEL_ERRORS))            # 2
+    p.emit(enc_i("LD", 9, 11, ACCEL_CAPS))              # caps
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_accel_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {4: 0x405, 23: 0, 25: 0x40d, 7: 0, 8: 2,
+                           9: ACCEL_CAPS_VALUE, 20: 6, 21: 3,
+                           22: 31}}))
 
     return progs
 
@@ -3850,13 +4143,13 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
         elif kind < 0.29:                     # PLIC config
             sub = rng.random()
             if sub < 0.4:
-                src = rng.randint(1, 8)
+                src = rng.randint(1, 10)
                 p.li20(16, rng.randint(0, 7))
                 p.emit(enc_s("SD", 16, 29,
                              PLIC_PRIORITY[src] - PLIC_BASE))
             elif sub < 0.7:
                 ctx = rng.randint(0, 1)
-                p.li20(16, rng.randint(0, 0b111111110))
+                p.li20(16, rng.randint(0, 0b11111111110))
                 p.emit(enc_s("SD", 16, 29, PLIC_ENABLE[ctx] - PLIC_BASE))
             else:
                 ctx = rng.randint(0, 1)
@@ -4006,6 +4299,39 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
                      AUDIO_LEVEL, AUDIO_WATERMARK, AUDIO_CAPS,
                      AUDIO_PLAYED, AUDIO_UNDERRUNS, AUDIO_ERRORS,
                      AUDIO_HEAD, AUDIO_TAIL]) - AUDIO_BASE))
+        elif kind < 0.735:                    # accel regs (#35)
+            # Config only: never start, never ring_enable, so no
+            # DMA job runs and every read is exact (tail writes
+            # store or reject, head stays 0, counters exact).
+            dev = rng.choice([INF_BASE, BLIT_BASE])
+            p.emit(enc_u("LUI", 17, dev >> 12))
+            sub = rng.random()
+            if sub < 0.35:
+                off = rng.choice([0x10, 0x18, 0x20, 0x28, 0x30,
+                                  0x38, 0x40]
+                                 + ([0x48] if dev == BLIT_BASE
+                                    else []))
+                emit_li(p, 16, rng.choice(
+                    [0, 1, 2, 3, 16, 0x8000, 0x12345678]))
+                p.emit(enc_s(rng.choice(["SB", "SH", "SW", "SD"]),
+                             16, 17, off))
+            elif sub < 0.5:
+                p.li20(16, rng.choice([0, 1]))  # irq_en only
+                p.emit(enc_s("SD", 16, 17, ACCEL_CTRL))
+            elif sub < 0.6:
+                p.li20(16, rng.choice([0, 1, 4, 5]))  # W1C
+                p.emit(enc_s("SD", 16, 17, ACCEL_STATUS))
+            elif sub < 0.8:
+                off, vals = rng.choice([
+                    (ACCEL_RING_BASE, [0, 0x8000, 0x8004]),
+                    (ACCEL_RING_SIZE, [0, 2, 3, 4, 256, 512]),
+                    (ACCEL_RING_TAIL, [0, 1, 2, 4, 255])])
+                emit_li(p, 16, rng.choice(vals))
+                p.emit(enc_s("SD", 16, 17, off))
+            p.emit(enc_i("LD", rd, 17, rng.choice(
+                [ACCEL_CTRL, ACCEL_STATUS, 0x10, 0x28, ACCEL_CAPS,
+                 ACCEL_RING_BASE, ACCEL_RING_SIZE, ACCEL_RING_HEAD,
+                 ACCEL_RING_TAIL, ACCEL_COMPLETED, ACCEL_ERRORS])))
         elif kind < 0.74:                     # ALU / RAM scratch
             if rng.random() < 0.5:
                 name = rng.choice(list(FUNCT_ALU))

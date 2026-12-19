@@ -12,7 +12,8 @@ entity f64_blitter is
   mem_addr:out unsigned(31 downto 0):=(others=>'0'); mem_req:out std_logic;
   mem_we:out std_logic; mem_wdata:out unsigned(31 downto 0):=(others=>'0');
   mem_rdata:in unsigned(31 downto 0); mem_ack:in std_logic;
-  irq:out std_logic);
+  irq:out std_logic;
+  busy_o:out std_logic; done_o:out std_logic);
 end entity;
 architecture rtl of f64_blitter is
  type state_t is (IDLE,FETCH_SRC,FETCH_DST,WRITE_PX,DONE_S);
@@ -38,9 +39,11 @@ architecture rtl of f64_blitter is
 begin
  busy_r<='0' when st=IDLE else '1';
  irq<=done_r and irq_en;
- process(reg_addr,st,done_r,src,dst,sstride,dstride,width,height,mode,alpha,colour)
+ busy_o<=busy_r; done_o<=done_r;
+ process(reg_addr,st,done_r,irq_en,src,dst,sstride,dstride,width,height,mode,alpha,colour)
  begin
   case to_integer(reg_addr) is
+   when 0=>reg_rdata<=(0=>irq_en,others=>'0');
    when 1=>reg_rdata<=(0=>done_r,1=>busy_r,others=>'0');
    when 2=>reg_rdata<=resize(src,64); when 3=>reg_rdata<=resize(dst,64);
    when 4=>reg_rdata<=resize(sstride,64); when 5=>reg_rdata<=resize(dstride,64);
@@ -54,7 +57,7 @@ begin
  begin
   if rising_edge(clk) then
    mem_req<='0'; mem_we<='0';
-   if rst='1' then st<=IDLE; done_r<='0';
+   if rst='1' then st<=IDLE; done_r<='0'; irq_en<='0';
    else
     if reg_we='1' and st=IDLE then
      case to_integer(reg_addr) is

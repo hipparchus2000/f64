@@ -4,7 +4,9 @@
 //! (SD-over-SPI), #20 (PS/2), #21 (atomics), #24 (256 MiB DDR RAM
 //! + discovery stub), #25 (HDMI framebuffer display), #26 (boot
 //! ROM: reset vector, SD kernel image), #27 (Ethernet MAC, PIO
-//! packet windows), #28 (audio I2S/PCM, circular PIO buffer).
+//! packet windows), #28 (audio I2S/PCM, circular PIO buffer),
+//! #35 (inference accelerator + blitter: DMA command rings,
+//! PLIC sources 9/10).
 //! Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
@@ -52,6 +54,8 @@ pub mod memmap {
     pub const DISP_BASE: usize = 0x1000_8000;
     pub const ETH_BASE: usize = 0x1000_9000; // span 0x1800 (#27)
     pub const AUDIO_BASE: usize = 0x1000_B000; // span 0x1000 (#28)
+    pub const INF_BASE: usize = 0x1000_C000; // inference (#35)
+    pub const BLIT_BASE: usize = 0x1000_D000; // blitter (#35)
     pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24, image #26
     pub const BOOTROM_SIZE: usize = 0x1_0000;
 }
@@ -105,6 +109,7 @@ extern "C" {
     fn f64_csr_read_instret() -> u64;
     fn f64_wfi();
     fn f64_cache_clean(addr: usize);
+    fn f64_cache_flush(addr: usize);
     fn f64_ecall();
     fn f64_read_gp() -> u64;
     fn f64_read_tp() -> u64;
@@ -150,6 +155,17 @@ pub fn cache_clean_range(addr: usize, len: usize) {
     let mut a = addr & !31;
     while a < addr + len {
         cache_clean(a);
+        a += 32;
+    }
+}
+/// Clean+invalidate one 32-byte D-cache line (DMA output coherency:
+/// drop any stale/dirty line so RAM written by a DMA master is what
+/// the next load sees).
+pub fn cache_flush(addr: usize) { unsafe { f64_cache_flush(addr) } }
+pub fn cache_flush_range(addr: usize, len: usize) {
+    let mut a = addr & !31;
+    while a < addr + len {
+        cache_flush(a);
         a += 32;
     }
 }
@@ -252,6 +268,8 @@ pub mod plic {
     pub const SRC_DISPLAY: u32 = 6;
     pub const SRC_ETH: u32 = 7;
     pub const SRC_AUDIO: u32 = 8;
+    pub const SRC_INFERENCE: u32 = 9;
+    pub const SRC_BLITTER: u32 = 10;
 
     const CTX0: usize = PLIC_BASE + 0x1000;
 
@@ -903,9 +921,376 @@ pub mod audio {
     }
 }
 
+// ------------------------------------------------------- Accelerators
+pub mod accel {
+    //! Shared command-ring pattern for the inference accelerator
+    //! and blitter (DECISIONS #35).  Each device has device
+    //! registers below +0x80 and this common tail: CAPS +0x80,
+    //! RING_BASE +0x88, RING_SIZE +0x90, RING_HEAD +0x98,
+    //! RING_TAIL +0xA0 (doorbell), COMPLETED +0xA8, ERRORS +0xB0.
+    //! CTRL +0x00: irq_enable bit0, start bit1 (write-1),
+    //! ring_enable bit2.  STATUS +0x08: done bit0 / busy bit1 /
+    //! error bit2 / ring_nonempty bit3, error code [15:8]; done
+    //! and error are sticky W1C and drive the PLIC level with
+    //! irq_enable.  DMA is physical RAM, not D-cache coherent:
+    //! clean inputs + descriptors before the doorbell, flush
+    //! outputs + completion words after done (the drivers below
+    //! do this; raw register users must too).
+    use super::{cache_clean_range, cache_flush_range, mmio_read32,
+                mmio_read64, mmio_write32, mmio_write64};
+
+    pub const CTRL: usize = 0x00;
+    pub const STATUS: usize = 0x08;
+    pub const CAPS: usize = 0x80;
+    pub const RING_BASE: usize = 0x88;
+    pub const RING_SIZE: usize = 0x90;
+    pub const RING_HEAD: usize = 0x98;
+    pub const RING_TAIL: usize = 0xA0;
+    pub const COMPLETED: usize = 0xA8;
+    pub const ERRORS: usize = 0xB0;
+    pub const CTRL_IRQ: u32 = 1;
+    pub const CTRL_START: u32 = 2;
+    pub const CTRL_RING: u32 = 4;
+    pub const ST_DONE: u32 = 1;
+    pub const ST_BUSY: u32 = 2;
+    pub const ST_ERROR: u32 = 4;
+    pub const ST_RING: u32 = 8;
+    pub const ERR_DIMS: u32 = 1;
+    pub const ERR_ADDR: u32 = 2;
+    pub const ERR_OP: u32 = 3;
+    pub const ERR_RING: u32 = 4;
+    pub const ERR_STRIDE: u32 = 5;
+    pub const DESC_BYTES: usize = 64;
+    pub const RING_MAX: u32 = 256;
+
+    pub fn caps(base: usize) -> u64 { unsafe { mmio_read64(base + CAPS) } }
+    pub fn status(base: usize) -> u32 {
+        unsafe { mmio_read32(base + STATUS) }
+    }
+    pub fn busy(base: usize) -> bool { status(base) & ST_BUSY != 0 }
+    pub fn error_code(base: usize) -> u32 { (status(base) >> 8) & 0xFF }
+    pub fn clear_done(base: usize) {
+        unsafe { mmio_write32(base + STATUS, ST_DONE) }
+    }
+    pub fn clear_error(base: usize) {
+        unsafe { mmio_write32(base + STATUS, ST_ERROR) }
+    }
+    pub fn completed(base: usize) -> u64 {
+        unsafe { mmio_read64(base + COMPLETED) }
+    }
+    pub fn errors(base: usize) -> u64 {
+        unsafe { mmio_read64(base + ERRORS) }
+    }
+    pub fn ring_head(base: usize) -> u32 {
+        unsafe { mmio_read32(base + RING_HEAD) }
+    }
+    /// Quiesce: irq off, ring disabled (head/tail reset when idle).
+    pub fn quiesce(base: usize) {
+        unsafe { mmio_write32(base + CTRL, 0) }
+    }
+    /// Poll for done; Ok on clean completion, Err(error_code) on
+    /// error completion or spin exhaustion (code 0 = timeout).
+    /// Clears the done/error stickies it consumed.
+    pub fn wait_done(base: usize, spins: u32) -> Result<(), u32> {
+        for _ in 0..spins {
+            let st = status(base);
+            if st & ST_DONE != 0 {
+                let code = if st & ST_ERROR != 0 {
+                    error_code(base)
+                } else {
+                    0
+                };
+                clear_done(base);
+                if st & ST_ERROR != 0 {
+                    clear_error(base);
+                    return Err(code);
+                }
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(0)
+    }
+
+    /// One 64-byte command-ring descriptor.  Word 6 is the
+    /// hardware completion word: status[7:0]=1 done, err[15:8],
+    /// seq echo[63:32]; zero it before submitting.
+    #[derive(Clone, Copy, Debug, Default)]
+    #[repr(C, align(64))]
+    pub struct Descriptor {
+        pub words: [u64; 8],
+    }
+    impl Descriptor {
+        pub fn completion(&self) -> u64 {
+            // The caller flushes the descriptor line first (Ring
+            // does); volatile so the compiler cannot cache it.
+            unsafe {
+                core::ptr::read_volatile(&self.words[6] as *const u64)
+            }
+        }
+        pub fn done(&self) -> bool { self.completion() & 0xFF == 1 }
+        pub fn error_code(&self) -> u32 {
+            ((self.completion() >> 8) & 0xFF) as u32
+        }
+        pub fn seq(&self) -> u32 { (self.completion() >> 32) as u32 }
+    }
+
+    /// Software producer side of one device ring.  The descriptor
+    /// array is caller-owned RAM (64-aligned, power-of-two count
+    /// 2..=256); size-1 descriptors can be outstanding.
+    pub struct Ring {
+        dev: usize,
+        descs: *mut Descriptor,
+        size: u32,
+        tail: u32,
+    }
+    impl Ring {
+        /// Program RING_BASE/SIZE and enable the ring (irq per
+        /// `irq`).  Device must be idle with the ring disabled or
+        /// empty.  Err(()) on a bad size/alignment.
+        pub fn new(dev: usize, descs: &mut [Descriptor], irq: bool)
+            -> Result<Ring, ()>
+        {
+            let size = descs.len() as u32;
+            let addr = descs.as_mut_ptr() as usize;
+            if !(2..=RING_MAX).contains(&size)
+                || size & (size - 1) != 0
+                || addr & (DESC_BYTES - 1) != 0
+            {
+                return Err(());
+            }
+            unsafe {
+                mmio_write64(dev + RING_BASE, addr as u64);
+                mmio_write32(dev + RING_SIZE, size);
+                mmio_write32(dev + CTRL,
+                             CTRL_RING | if irq { CTRL_IRQ } else { 0 });
+            }
+            Ok(Ring { dev, descs: descs.as_mut_ptr(), size, tail: 0 })
+        }
+        pub fn size(&self) -> u32 { self.size }
+        pub fn head(&self) -> u32 { ring_head(self.dev) }
+        pub fn tail(&self) -> u32 { self.tail }
+        /// Outstanding descriptors (submitted, not yet consumed).
+        pub fn outstanding(&self) -> u32 {
+            (self.tail + self.size - self.head()) % self.size
+        }
+        /// Write `desc` at the tail, clean it to RAM and ring the
+        /// doorbell.  Err(()) when the ring is full (size-1 out).
+        pub fn submit(&mut self, desc: Descriptor) -> Result<u32, ()> {
+            if self.outstanding() + 1 >= self.size {
+                return Err(());
+            }
+            let idx = self.tail;
+            unsafe {
+                core::ptr::write_volatile(self.descs.add(idx as usize),
+                                          desc);
+            }
+            cache_clean_range(
+                self.descs as usize + idx as usize * DESC_BYTES,
+                DESC_BYTES);
+            self.tail = (self.tail + 1) % self.size;
+            unsafe { mmio_write32(self.dev + RING_TAIL, self.tail) }
+            Ok(idx)
+        }
+        /// Flush and read descriptor `idx`'s completion word.
+        pub fn completion(&self, idx: u32) -> u64 {
+            let addr = self.descs as usize + idx as usize * DESC_BYTES;
+            cache_flush_range(addr, DESC_BYTES);
+            unsafe {
+                core::ptr::read_volatile(
+                    (addr + 48) as *const u64)
+            }
+        }
+        /// Poll descriptor `idx` to completion; Err(code) as in
+        /// `wait_done` (0 = timeout).
+        pub fn wait(&self, idx: u32, spins: u32) -> Result<(), u32> {
+            for _ in 0..spins {
+                let comp = self.completion(idx);
+                if comp & 0xFF == 1 {
+                    let code = ((comp >> 8) & 0xFF) as u32;
+                    return if code == 0 { Ok(()) } else { Err(code) };
+                }
+                core::hint::spin_loop();
+            }
+            Err(0)
+        }
+    }
+}
+
+pub mod inference {
+    //! Int8 matmul accelerator (DECISIONS #35): C[MxN] (i32) =
+    //! requantise(A[MxK] . B[KxN]) with arithmetic shift and
+    //! optional ReLU, PLIC source 9.  Direct registers A/B/C/M/K/N/
+    //! CFG at +0x10..+0x40, or command-ring descriptors via
+    //! `accel::Ring`.  1 MAC/cycle in this slice (CAPS lanes=1);
+    //! VDOT/software fallback is the caller's policy when the
+    //! device is absent, busy or errored.
+    use super::accel::{self, Descriptor};
+    use super::memmap::INF_BASE;
+    use super::{cache_clean_range, cache_flush_range, mmio_write32,
+                mmio_write64};
+
+    pub const BASE: usize = INF_BASE;
+    const A: usize = BASE + 0x10;
+    const B: usize = BASE + 0x18;
+    const C: usize = BASE + 0x20;
+    const M: usize = BASE + 0x28;
+    const K: usize = BASE + 0x30;
+    const N: usize = BASE + 0x38;
+    const CFG: usize = BASE + 0x40;
+
+    pub fn caps() -> u64 { accel::caps(BASE) }
+    pub fn status() -> u32 { accel::status(BASE) }
+    pub fn clear_done() { accel::clear_done(BASE) }
+    pub fn clear_error() { accel::clear_error(BASE) }
+
+    /// Ring descriptor for one matmul (`seq` echoed in the
+    /// completion word).
+    #[allow(clippy::too_many_arguments)]
+    pub fn descriptor(seq: u32, a: usize, b: usize, c: usize,
+                      m: u16, k: u16, n: u16, shift: u8, relu: bool)
+        -> Descriptor
+    {
+        Descriptor { words: [
+            1 | ((seq as u64) << 32),
+            a as u64, b as u64, c as u64,
+            (m as u64) | ((k as u64) << 16) | ((n as u64) << 32)
+                | ((shift as u64) << 48)
+                | if relu { 1 << 56 } else { 0 },
+            0, 0, 0,
+        ] }
+    }
+
+    /// Direct-register matmul, polled.  Cleans A/B, flushes C
+    /// around the DMA.  Err(code) as in `accel::wait_done`;
+    /// Err(0) also when the device is busy / ring nonempty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_poll(a: usize, b: usize, c: usize, m: u16, k: u16,
+                       n: u16, shift: u8, relu: bool, spins: u32)
+        -> Result<(), u32>
+    {
+        if accel::busy(BASE)
+            || accel::status(BASE) & accel::ST_RING != 0
+        {
+            return Err(0);
+        }
+        cache_clean_range(a, m as usize * k as usize);
+        cache_clean_range(b, k as usize * n as usize);
+        cache_flush_range(c, m as usize * n as usize * 4);
+        unsafe {
+            mmio_write64(A, a as u64);
+            mmio_write64(B, b as u64);
+            mmio_write64(C, c as u64);
+            mmio_write32(M, m as u32);
+            mmio_write32(K, k as u32);
+            mmio_write32(N, n as u32);
+            mmio_write32(CFG, shift as u32
+                         | if relu { 0x100 } else { 0 });
+            let ctrl = super::mmio_read32(BASE + accel::CTRL);
+            mmio_write32(BASE + accel::CTRL,
+                         ctrl | accel::CTRL_START);
+        }
+        let r = accel::wait_done(BASE, spins);
+        cache_flush_range(c, m as usize * n as usize * 4);
+        r
+    }
+}
+
+pub mod blitter {
+    //! XRGB8888 blitter (DECISIONS #35): fill / copy / alpha-blend,
+    //! strides in pixels, PLIC source 10.  Direct registers SRC/
+    //! DST/SSTRIDE/DSTRIDE/WIDTH/HEIGHT/CFG/COLOUR at
+    //! +0x10..+0x48, or command-ring descriptors via `accel::Ring`.
+    //! Bit-exact with the software blend in the golden model.
+    use super::accel::{self, Descriptor};
+    use super::memmap::BLIT_BASE;
+    use super::{cache_clean_range, cache_flush_range, mmio_write32,
+                mmio_write64};
+
+    pub const BASE: usize = BLIT_BASE;
+    const SRC: usize = BASE + 0x10;
+    const DST: usize = BASE + 0x18;
+    const SSTRIDE: usize = BASE + 0x20;
+    const DSTRIDE: usize = BASE + 0x28;
+    const WIDTH: usize = BASE + 0x30;
+    const HEIGHT: usize = BASE + 0x38;
+    const CFG: usize = BASE + 0x40;
+    const COLOUR: usize = BASE + 0x48;
+    pub const MODE_FILL: u32 = 0;
+    pub const MODE_COPY: u32 = 1;
+    pub const MODE_ALPHA: u32 = 2;
+
+    pub fn caps() -> u64 { accel::caps(BASE) }
+    pub fn status() -> u32 { accel::status(BASE) }
+    pub fn clear_done() { accel::clear_done(BASE) }
+    pub fn clear_error() { accel::clear_error(BASE) }
+
+    /// Ring descriptor for one blit (`seq` echoed on completion).
+    #[allow(clippy::too_many_arguments)]
+    pub fn descriptor(seq: u32, src: usize, dst: usize,
+                      sstride: u16, dstride: u16, w: u16, h: u16,
+                      mode: u32, alpha: u8, colour: u32)
+        -> Descriptor
+    {
+        Descriptor { words: [
+            1 | ((seq as u64) << 32),
+            src as u64, dst as u64,
+            (sstride as u64) | ((dstride as u64) << 16)
+                | ((w as u64) << 32) | ((h as u64) << 48),
+            (mode as u64) | ((alpha as u64) << 8)
+                | ((colour as u64) << 32),
+            0, 0, 0,
+        ] }
+    }
+
+    /// Direct-register blit, polled.  Cleans SRC (copy/alpha),
+    /// flushes DST around the DMA.  Err(code) as in
+    /// `accel::wait_done`; Err(0) also when busy / ring nonempty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_poll(src: usize, dst: usize, sstride: u16,
+                     dstride: u16, w: u16, h: u16, mode: u32,
+                     alpha: u8, colour: u32, spins: u32)
+        -> Result<(), u32>
+    {
+        if accel::busy(BASE)
+            || accel::status(BASE) & accel::ST_RING != 0
+        {
+            return Err(0);
+        }
+        let dst_bytes = if h == 0 {
+            0
+        } else {
+            ((h as usize - 1) * dstride as usize + w as usize) * 4
+        };
+        if mode != MODE_FILL && h != 0 {
+            cache_clean_range(
+                src, ((h as usize - 1) * sstride as usize
+                      + w as usize) * 4);
+        }
+        cache_flush_range(dst, dst_bytes);
+        unsafe {
+            mmio_write64(SRC, src as u64);
+            mmio_write64(DST, dst as u64);
+            mmio_write32(SSTRIDE, sstride as u32);
+            mmio_write32(DSTRIDE, dstride as u32);
+            mmio_write32(WIDTH, w as u32);
+            mmio_write32(HEIGHT, h as u32);
+            mmio_write32(CFG, mode | ((alpha as u32) << 8));
+            mmio_write32(COLOUR, colour);
+            let ctrl = super::mmio_read32(BASE + accel::CTRL);
+            mmio_write32(BASE + accel::CTRL,
+                         ctrl | accel::CTRL_START);
+        }
+        let r = accel::wait_done(BASE, spins);
+        cache_flush_range(dst, dst_bytes);
+        r
+    }
+}
+
 // ------------------------------------------------------------ Trap core
 pub mod trap {
-    use super::{audio, csr, display, eth, gpio, plic, ps2, sd, timer, uart};
+    use super::{audio, blitter, csr, display, eth, gpio, inference,
+                plic, ps2, sd, timer, uart};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -959,6 +1344,8 @@ pub mod trap {
     pub static VSYNC_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static ETH_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static AUDIO_IRQS: AtomicUsize = AtomicUsize::new(0);
+    pub static INFERENCE_IRQS: AtomicUsize = AtomicUsize::new(0);
+    pub static BLITTER_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static SOFTWARE_IRQS: AtomicUsize = AtomicUsize::new(0);
     /// PLIC claim order of the most recent external dispatch(es),
     /// for bring-up verification; wraps at 16.
@@ -1036,6 +1423,16 @@ pub mod trap {
                         audio::set_irq_enable(
                             audio::irq_enable() & !audio::IRQ_LOW);
                     }
+                }
+                plic::SRC_INFERENCE => {
+                    INFERENCE_IRQS.fetch_add(1, Ordering::Relaxed);
+                    inference::clear_done();
+                    inference::clear_error();
+                }
+                plic::SRC_BLITTER => {
+                    BLITTER_IRQS.fetch_add(1, Ordering::Relaxed);
+                    blitter::clear_done();
+                    blitter::clear_error();
                 }
                 _ => {}
             }
@@ -1235,6 +1632,8 @@ pub fn init() {
     display::disable();
     audio::stop();
     audio::set_irq_enable(0);
+    accel::quiesce(memmap::INF_BASE);
+    accel::quiesce(memmap::BLIT_BASE);
 }
 
 // Keep fmt linked for Uart users that only use uprintln!.

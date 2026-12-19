@@ -110,17 +110,29 @@ relocation set is the minimum that needs patching at link/load time:
 | Name | Meaning | Patch |
 |---|---|---|
 | `Abs64` | 64-bit absolute address of symbol + addend | 8-byte field in data |
-| `AuipcPair` | `AUIPC rd, hi` + `ADDI/LD/JALR rd, lo(rd)` | hi = bits [31:12] of (S + A − P) adjusted for lo sign; lo = signed imm15 low part |
+| `AuipcPair` | `AUIPC rd, hi` + `ADDI/LD/JALR rd, lo(rd)` | delta = S + A − P; hi = (delta + 0x800) >> 12; lo = delta − (hi << 12) in −2048…2047 |
 | `CallFar` | far call: `AUIPC t, hi` + `JALR ra, lo(t)` | same split as `AuipcPair`, P = AUIPC pc |
 | `Branch` / `Jal` | PC-relative imm15<<2 / imm20<<2 | resolved at emit time, no relocation record unless cross-section |
 
 The imm15 split is **not** RISC-V's imm12 split: lo is a signed
-15-bit field (−16384…16383), so hi/lo decomposition must round
-accordingly (`hi = (delta + 0x4000) >> 12` style adjustment with
-imm15 range check, not the imm12 `+0x800` form). This is the single
+15-bit field (−16384…16383), but `AUIPC` still shifts hi by 12, so
+the golden assembler's decomposition is the byte-exact contract:
+`hi = (delta + 0x800) >> 12`, `lo = delta − (hi << 12)`, giving
+lo in −2048…2047 (a subset of imm15) with hi range-checked to
+signed imm20. Corrected 19 Dec 2026: an earlier draft's
+`+0x4000` adjustment also reaches the right address but emits
+different bytes, so it must not be used. This is the single
 easiest place to silently emit wrong addresses; the slice-1 gate
 (fib + UART hello byte-exact vs assembler) must include a far call
 and a global access beyond imm15 range to prove it.
+
+Slice 1b gate passed 19 Dec 2026: CLIF fib(20)=6765 + UART hello
+on the golden model, far call to putc at 0x400000 (CallFar),
+colocated msg at 0x401000 (AuipcPair), non-colocated counter
+(Abs64); byte-exact per-instruction vs assembler in emit/encode
+unit tests (whole-program byte-exact is not claimed: regalloc and
+prologue differ). Backend fork local commits: wasmtime 2580137,
+target-lexicon 4bd7365, gate harness in f64-toolchain/gate/.
 
 No GOT, no PLT, no TLS relocations. **UNFROZEN:** ELF `e_machine`
 value and `R_F64_*` numbering — needed only when ELF output lands;

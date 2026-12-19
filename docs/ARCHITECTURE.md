@@ -27,5 +27,6 @@ Honest limits: multiply/divide, FP and SIMD combinational in
 execute; one blocking cache fill/writeback FSM, no miss-under-miss;
 serialising instructions drain at the commit head; atomics/crypto
 trap illegal. Dashed boxes are the masterplan spine, not built:
-P2 blitter, P3 inference accelerator, P4 four cores later,
+P2 inference accelerator, P3 blitter (order swapped by Jeff,
+19 Dec 2026), P4 four cores later,
 Stage 6 SoC. See `F64-ISA.md`, `DECISIONS.md`, `F64-MASTERPLAN.md`.

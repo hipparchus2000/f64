@@ -1,6 +1,7 @@
 # f64 masterplan — from dual-issue core to LenaOS on Jeff's own silicon
 
-*18 December 2026. Written at Jeff's request: "in the roadmap for F64
+*18 December 2026, updated 19 December 2026 (Jeff: inference
+accelerator before blitter — see DECISIONS #18). Written at Jeff's request: "in the roadmap for F64
 maybe we think multicore and GPU bits and bobs what do you think?
 put together a masterplan". This document supersedes the staging in
 `docs/PROPOSAL.md` where they differ, and extends it with multicore
@@ -29,15 +30,16 @@ Jeff asked what I think. Here it is, before the detail:
    afford and LenaOS does not need them. UI/browser on the big
    core, inference/network/background on the little ones. Symmetric
    4×OOO is an ASIC-era question, not an FPGA one.
-2. **GPU: a blitter first, a compute array second, a shader GPU
-   never** (on this project, at this scale). LenaOS does not need
-   programmable shaders; it needs cheap compositing, fast rectangle
-   fills and blits for the desktop and browser, and int8 matrix
-   multiplication for inference. A 2D blitter/compositor is a few
-   thousand LUTs and pays for itself immediately. A tile-based
-   matmul accelerator built from the same VDOT lanes as the SIMD
-   unit is the honest "GPU bits and bobs" — it doubles as the
-   inference engine. A real shader GPU means a second compiler,
+2. **GPU: an inference compute array first, a blitter second, a
+   shader GPU never** (on this project, at this scale; order swapped
+   by Jeff, 19 Dec 2026 — inference is more important). LenaOS does
+   not need programmable shaders; it needs int8 matrix
+   multiplication for inference, and cheap compositing, fast
+   rectangle fills and blits for the desktop and browser. A
+   tile-based matmul accelerator built from the same VDOT lanes as
+   the SIMD unit is the honest "GPU bits and bobs" — it doubles as
+   the inference engine. A 2D blitter/compositor is a few thousand
+   LUTs, still wanted, and follows it. A real shader GPU means a second compiler,
    a second ISA, a driver stack and a verification mountain, to
    accelerate workloads LenaOS barely has. Deliberately not built.
 3. **Memory, not core width, is the bottleneck.** At FPGA clocks
@@ -54,7 +56,8 @@ Jeff asked what I think. Here it is, before the detail:
 5. **Sequence is sacred:** LenaOS 1.0 beta and f00 Tang bring-up
    first (both are Jeff-gated and nearly there), f64 stages in the
    2-hourly background stream, then Jeff's spine (§1.1): single-core
-   OOO proven → blitter → inference accelerator → four cores later.
+   OOO proven → inference accelerator → blitter → four cores later
+   (inference/blitter order swapped by Jeff, 19 Dec 2026).
    A multicore GPU SoC that never boots an OS is a sculpture. One
    core booting LenaOS is a computer.
 
@@ -62,17 +65,21 @@ Jeff asked what I think. Here it is, before the detail:
 
 Jeff, 18 Dec 2026: *"so we do single core OOO first, try that
 maybe. Add in blitter etc. Try the Inference accelerator. Then four
-core later? something like that?"*
+core later? something like that?"* Jeff, 19 Dec 2026: *"inference
+probably more important than blitter so switch them around in the
+list please"* — so P2/P3 below are swapped from the original spine:
+inference accelerator first, blitter after, both still behind the
+P1 boot gate, four cores still later.
 
-Yes — something exactly like that. This is adopted as the
+Yes — something exactly like that, with that one swap. This is adopted as the
 masterplan's recommended spine, with the supporting stages slotted
 between the four headline phases:
 
 | Phase | Headline | What slots in around it | "Try that" exit criterion (measurable proof) |
 |---|---|---|---|
 | **P1** | **Single-core OOO, prove it** (Stage 3) | Cranelift backend in parallel; FP/SIMD/VDOT + atomics (Stage 4); paging/TLB + SMP-shaped interrupt controller (Stage 5); SoC/DDR/UART/SD/HDMI/Ethernet/PS2 + boot ROM (Stage 6); LenaOS milestones 1–5 | Constrained-random commit-trace identical to golden model over millions of instructions; IPC×Fmax measured vs Stage 2 on same memory system; LenaOS desktop/browser booting on FPGA single-core. No blitter, no accelerator, no second core until this is true |
-| **P2** | **Blitter / 2D acceleration** (Stage 8a) | LenaOS compositor driver, bit-exact software fallback | Desktop/browser scrolling measurably smoother and CPU utilisation measurably lower at same resolution, bit-exact pixels vs software path, scanout+blitter bandwidth accounted |
-| **P3** | **Inference accelerator** (Stage 8b int8 matmul block; design may start earlier per §8.4.1) | LenaOS inference dispatch, descriptor validation, VDOT fallback | Measured time-to-first-token and tokens/second vs in-core VDOT and vs Pi 5, published honestly; fallback path still passes tolerance tests with accelerator absent/disabled |
+| **P2** | **Inference accelerator** (Stage 8a int8 matmul block; design may start earlier per §8.3.1) | LenaOS inference dispatch, descriptor validation, VDOT fallback | Measured time-to-first-token and tokens/second vs in-core VDOT and vs Pi 5, published honestly; fallback path still passes tolerance tests with accelerator absent/disabled |
+| **P3** | **Blitter / 2D acceleration** (Stage 8b) | LenaOS compositor driver, bit-exact software fallback | Desktop/browser scrolling measurably smoother and CPU utilisation measurably lower at same resolution, bit-exact pixels vs software path, scanout+blitter bandwidth accounted |
 | **P4** | **Four-core multicore, later** (Stage 7 grown up) | Coherence (snooping MESI), IPIs, TLB shootdown, LenaOS threading/affinity | TSO litmus tests pass; lock/queue stress on FPGA; inference/background off UI core with measured UI latency improvement; deterministic boot of all cores |
 
 **Testing Jeff's sequence honestly — where it holds, where it
@@ -80,10 +87,12 @@ needs help:**
 
 - **It holds on ordering.** OOO first is right: it is the core
   everything else attaches to, and proving it single-core keeps the
-  bug space one-dimensional. Blitter before inference accelerator
-  is right: smaller, bit-exact, immediately visible in the desktop,
-  and it teaches the DMA/command-ring/completion-interrupt pattern
-  the inference block then reuses. Multicore last is right:
+  bug space one-dimensional. Inference accelerator before blitter
+  is Jeff's call (19 Dec 2026): inference is the more important
+  LenaOS workload, so the tensor block goes first and teaches the
+  DMA/command-ring/completion-interrupt pattern the blitter then
+  reuses; the blitter is still wanted, immediately after, for the
+  desktop. Multicore last is right:
   coherence bugs on top of an unproven core/SoC would be
   undebuggable, and by P4 the DMA discipline, interrupt controller
   and LenaOS dispatch patterns already exist.
@@ -113,17 +122,17 @@ needs help:**
   - *Cache/bus architecture that does not paint multicore into a
     corner:* private L1s + shared L2 as coherence point from the
     first SoC build, even with one core attached; DMA masters
-    (blitter P2, inference P3) arbitrated through L2 with the same
+    (inference P2, blitter P3) arbitrated through L2 with the same
     descriptor-validation discipline P4 coherence will assume;
     cache line size, `CACHE` ops and TSO semantics frozen before
     P2, because P2/P3 DMA and P4 coherence both build on them.
   - *Atomics in P1* (Stage 4, single-core verified): LR/SC/AMO
     semantics and forward-progress guarantee proven before
     contention exists.
-  - *Accelerator interface designed in P1* (§8.4.1 Option C):
+  - *Accelerator interface designed in P1* (§8.3.1 Option C):
     command ring, descriptor format, capability register and
-    permission model specified while VDOT is fresh, even if P3
-    RTL lands later — Jeff's "part of it earlier" absorbed into
+    permission model specified while VDOT is fresh, even if P2
+    RTL lands after the P1 gate — Jeff's "part of it earlier" absorbed into
     the spine without breaking it.
   - *Cranelift in parallel with P1* (§6.3): the spine's headline
     phases are RTL; the compiler is the long pole running beside
@@ -139,9 +148,9 @@ needs help:**
   Flagged, not assumed (§12).
 - **Resource budget per phase (estimates, §9):** P1 OOO+FP/SIMD+SoC
   is already most of an Arty 100T — parameterise (ROB 96, L2
-  256 KiB) and accept per-demonstration configurations. P2 blitter
-  +2–5k LUTs, line-buffer BRAM. P3 tensor block DSP-bound,
-  32 MAC/cycle first, sized to leftovers. P4 three little cores
+  256 KiB) and accept per-demonstration configurations. P2 tensor
+  block DSP-bound, 32 MAC/cycle first, sized to leftovers. P3
+  blitter +2–5k LUTs, line-buffer BRAM. P4 three little cores
   +24–45k LUTs (estimate) — the phase most likely to force a
   bigger board, a shrunk configuration, or the ASIC conversation.
   Each phase gate includes a fit/timing report; a phase that does
@@ -368,7 +377,7 @@ bring-up):
   measurements say otherwise; (b) a dedicated scanout buffer in
   BRAM is impossible at these sizes (a 720p frame is 3.7 MB; the
   whole 100T has ~0.6 MB of BRAM), so scanout *will* contend with
-  the CPU; (c) the Stage 8 blitter must be bandwidth-aware, because
+  the CPU; (c) the Stage 8b blitter must be bandwidth-aware, because
   compositing reads and writes the same memory scanout is draining.
 - **Inference is weight-streaming.** A 0.5B-parameter Q4 model is
   ~300 MB of weights; generating one token reads essentially all of
@@ -407,7 +416,7 @@ memory system is still blocking, the answer is no.
 4. **SD (SPI mode first, SDIO later if ever)** — LenaOS filesystem,
    model weights, OTA images. SPI mode is slow and sufficient;
    the f00 SD SPI controller experience transfers directly.
-5. **HDMI framebuffer** — scanout + the Stage 8 blitter interface.
+5. **HDMI framebuffer** — scanout + the Stage 8b blitter interface.
    Text console first, LenaOS desktop second. (Tang f00 HDMI text
    work proves the TMDS path; f64 needs a real framebuffer.)
 6. **Ethernet** — RMII PHY on Arty; MAC is a known quantity, DMA
@@ -653,7 +662,7 @@ compute loads are:
   shaders.
 - **Inference:** int8/Q4 matrix multiplication, overwhelmingly
   matrix-vector during token decode, matrix-matrix during prefill.
-  This is a compute load, not a graphics load, and §8.4 treats it
+  This is a compute load, not a graphics load, and §8.3 treats it
   separately at Jeff's direction.
 
 Nothing on that list needs a vertex shader, a fragment shader, a
@@ -668,46 +677,18 @@ verification — for workloads we do not have.
 
 | Option | What it is | LUT/DSP cost (estimate) | Effort (estimate) | LenaOS value | Verdict |
 |---|---|---|---|---|---|
-| (a) 2D blitter/compositor | DMA engine: fill, copy, alpha-blend, scale, glyph blit, dirty-rectangle lists, command ring in RAM | 2–5k LUTs, line buffers in BRAM, no DSP to speak of | 5–10 sessions incl. LenaOS driver | Desktop + browser paint offloaded; CPU freed; smooth scrolling | **Build first (Stage 8a)** |
+| (a) 2D blitter/compositor | DMA engine: fill, copy, alpha-blend, scale, glyph blit, dirty-rectangle lists, command ring in RAM | 2–5k LUTs, line buffers in BRAM, no DSP to speak of | 5–10 sessions incl. LenaOS driver | Desktop + browser paint offloaded; CPU freed; smooth scrolling | **Build second (Stage 8b)** |
 | (b) Tile-based rasteriser | (a) plus per-tile binning, deferred blending, bandwidth saving on overdraw | 5–12k LUTs, tile BRAM | 10–20 sessions | Saves DDR bandwidth on complex scenes; LenaOS scenes are simple | Only if measured overdraw/bandwidth demands it; probably skip |
-| (c) Compute array / tensor block | Grid of int8 MAC lanes (VDOT-style), tile SRAM, DMA weight/activation streaming, matmul + activation epilogue | DSP-bound: see §8.4 | 10–25 sessions incl. LenaOS dispatch | Inference prefill + batched decode; media kernels secondarily | **Build second (Stage 8b); sequencing §8.4.1** |
+| (c) Compute array / tensor block | Grid of int8 MAC lanes (VDOT-style), tile SRAM, DMA weight/activation streaming, matmul + activation epilogue | DSP-bound: see §8.3 | 10–25 sessions incl. LenaOS dispatch | Inference prefill + batched decode; media kernels secondarily | **Build first (Stage 8a); sequencing §8.3.1** |
 | (d) Shader GPU | Programmable vertex/fragment/compute, texture units, graphics API | 30k+ LUTs, large BRAM/DSP, second compiler + driver | 40+ sessions, open-ended | Accelerates workloads LenaOS does not have | **Deliberately not built** (§11) |
 | (e) Fixed-function video | VP8 motion-comp/IDCT assist, colour conversion | 3–8k LUTs | 5–15 sessions | Smooth WebM on little core | Optional Stage 8c, only if media on f64 matters to Jeff |
 
-### 8.3 Stage 8a: the blitter/compositor
-
-- **Command ring** in RAM, doorbell MMIO, completion interrupt.
-  Commands: fill rect, copy rect, alpha-blend rect, scaled copy,
-  glyph run from a font atlas in RAM/BRAM, sync/fence. Source/
-  destination surfaces are just framebuffer-format buffers in DDR;
-  LenaOS's compositor already thinks in dirty rectangles — the
-  blitter is that model with a DMA engine attached.
-- **Bandwidth discipline is the design.** Scanout already drains
-  ~220 MB/s at 720p60 (estimate, §6.1); the blitter arbitrates
-  through L2 with scanout priority, reads each source pixel once,
-  writes each destination pixel once, and never does
-  read-modify-write except alpha blending where it must. A blitter
-  that doubles memory traffic to save CPU cycles is a net loss on
-  this SoC and will be measured as such.
-- **Coherence:** blitter is a DMA master; CPU writes to a surface
-  are `CACHE clean`ed before the doorbell, blitter writes are
-  invalidated before CPU reads, or surfaces live in L2-coherent
-  space if Stage 7 has landed. Documented in the BSP, tested with
-  deliberate stale-cache traps.
-- **Fallback:** LenaOS keeps the software compositor; `sarch`-style
-  discovery (a SoC capability register) tells it whether the
-  blitter exists. Same pixels either way — bit-exact blit semantics
-  specified so screenshots do not depend on which path ran.
-- **Gate:** desktop + browser scrolling measurably smoother and CPU
-  utilisation measurably lower than software compositing at the
-  same resolution, or it does not ship. Numbers, not vibes.
-
-### 8.4 Stage 8b: GPU-style acceleration for the inference engine
+### 8.3 Stage 8a: GPU-style acceleration for the inference engine
 
 *Jeff, 18 Dec 2026: "Long term though, lets add some GPU style
 acceleration for the Inference Engine in LenaOS" — followed
 immediately by "or It could be part of it earlier". So this is not
-parked as purely long-term: §8.4.1 presents sequencing options,
+parked as purely long-term: §8.3.1 presents sequencing options,
 including an earlier path alongside Stage 4 SIMD, costed in
 sessions, with a recommendation flagged as Jeff's decision point
 (§12). Near-term software GPU acceleration for LenaOS on x86/Pi via
@@ -797,7 +778,7 @@ DSPs and DDR, not by ambition.**
   tile boundaries, little core supervises. If Stage 7 has not
   landed, the single core submits and sleeps on WFI.
 
-#### 8.4.1 Sequencing options — earlier vs later (Jeff's decision)
+#### 8.3.1 Sequencing options — earlier vs later (Jeff's decision)
 
 Jeff's instinct deserves a fair costing, because there is a real
 argument for earlier: the tensor block reuses Stage 4's VDOT lanes,
@@ -824,8 +805,8 @@ when the BSP exists.
   bare-metal test harness 2–3 sessions; LenaOS dispatch later
   3–5 sessions. Total ~13–23 sessions, of which ~10–18 land early.
 - *Resource contention:* claims DSPs and BRAM tile SRAM before the
-  OOO core + FP/SIMD + blitter budgets are proven on the board.
-  Risk: the accelerator fits, then Stage 3/8a does not, and
+  OOO core + FP/SIMD budgets are proven on the board.
+  Risk: the accelerator fits, then Stage 3 does not, and
   something gets ripped out. Mitigation: size it at 32 MAC/cycle
   first (modest DSP claim), parameterise lane count, shrink if the
   board demands.
@@ -846,10 +827,11 @@ when the BSP exists.
   lanes, not the OOO core. Parallelism is the honest way to afford
   Option A.
 
-**Option B — Late, as Stage 8b after multicore/blitter.** As
-originally drafted: VDOT in-core first, measure real prefill/decode
-split on FPGA with LenaOS running, then a tensor block sized to the
-DSP budget *actually left* after FP/SIMD, blitter and second core.
+**Option B — At P2, as Stage 8a after the P1 boot gate.** Jeff's
+19 Dec 2026 ordering: VDOT in-core first through P1, LenaOS
+booting, measure real prefill/decode split on FPGA, then the
+tensor block before the blitter (P3) and before multicore, sized
+to the DSP budget *actually left* after FP/SIMD and the SoC.
 
 - *Cost (estimate):* RTL + DMA + epilogue 10–20 sessions (cold
   restart premium); LenaOS dispatch/validation/fallback 5–10.
@@ -873,7 +855,7 @@ accelerator interface (command ring, descriptor format, capability
 register, quantisation contract) during Stage 4, reserve the DSP/
 BRAM budget in the SoC floorplan, stub it in the golden model and
 LenaOS dispatch (fallback path exercised from day one), but build
-the RTL at Stage 8b.
+the RTL at Stage 8a (P2).
 
 - *Cost (estimate):* specification + model stub + dispatch skeleton
   2–4 sessions early; RTL later as Option B minus the cold-restart
@@ -898,6 +880,34 @@ vectors; the shader array reuses nothing but the DSPs.
 **Gate, whichever option:** measured time-to-first-token and
 tokens/second, array vs VDOT vs Pi 5, published honestly in the
 book whether flattering or not.
+
+### 8.4 Stage 8b: the blitter/compositor
+
+- **Command ring** in RAM, doorbell MMIO, completion interrupt.
+  Commands: fill rect, copy rect, alpha-blend rect, scaled copy,
+  glyph run from a font atlas in RAM/BRAM, sync/fence. Source/
+  destination surfaces are just framebuffer-format buffers in DDR;
+  LenaOS's compositor already thinks in dirty rectangles — the
+  blitter is that model with a DMA engine attached.
+- **Bandwidth discipline is the design.** Scanout already drains
+  ~220 MB/s at 720p60 (estimate, §6.1); the blitter arbitrates
+  through L2 with scanout priority, reads each source pixel once,
+  writes each destination pixel once, and never does
+  read-modify-write except alpha blending where it must. A blitter
+  that doubles memory traffic to save CPU cycles is a net loss on
+  this SoC and will be measured as such.
+- **Coherence:** blitter is a DMA master; CPU writes to a surface
+  are `CACHE clean`ed before the doorbell, blitter writes are
+  invalidated before CPU reads, or surfaces live in L2-coherent
+  space if Stage 7 has landed. Documented in the BSP, tested with
+  deliberate stale-cache traps.
+- **Fallback:** LenaOS keeps the software compositor; `sarch`-style
+  discovery (a SoC capability register) tells it whether the
+  blitter exists. Same pixels either way — bit-exact blit semantics
+  specified so screenshots do not depend on which path ran.
+- **Gate:** desktop + browser scrolling measurably smoother and CPU
+  utilisation measurably lower than software compositing at the
+  same resolution, or it does not ship. Numbers, not vibes.
 
 ### 8.5 What "GPU" will not mean here
 
@@ -936,8 +946,8 @@ ECP5 LUT4 counts run higher for the same logic):
 | Stage 4 FP + 128-bit SIMD | +15–30k | vector regfile | FMA/VDOT lanes |
 | Shared L2 256 KiB–1 MiB | 2–5k | 2–8 Mbit — **exceeds BRAM at 1 MiB; 256 KiB is the realistic BRAM L2** | — |
 | DDR controller + bridge | 3–8k (MIG/LiteDRAM) | FIFOs | — |
-| HDMI scanout + blitter (8a) | 2–5k | line buffers | scale |
-| Tensor block 32–128 MAC/cycle (8b) | 3–10k | tile SRAM 64–256 KiB | 32–128 MAC lanes — the DSP claimant |
+| HDMI scanout + blitter (8b) | 2–5k | line buffers | scale |
+| Tensor block 32–128 MAC/cycle (8a) | 3–10k | tile SRAM 64–256 KiB | 32–128 MAC lanes — the DSP claimant |
 | Second (little) core (Stage 7) | +8–15k | own L1s | mul/div |
 | Peripherals (UART/SD/Eth/PS2/timers) | 3–8k | FIFOs | — |
 
@@ -961,7 +971,7 @@ at maximum everything. The levers, in order of preference:
 4. **ASIC** removes the LUT ceiling and replaces it with a money
    ceiling (§10).
 
-This is also why §7 recommends asymmetric multicore and §8.4.1
+This is also why §7 recommends asymmetric multicore and §8.3.1
 recommends designing the tensor block early but building it sized
 to measured leftovers: resource contention is the project's real
 budget, and sessions are the other one.
@@ -1054,7 +1064,7 @@ justified.
 **Honest performance expectation, restated:** LenaOS on f64/FPGA
 will feel like an early-2000s desktop in the browser, fine in
 office/games, inference a demonstration (seconds-scale prefill,
-single-digit tokens/second decode for 0.5B, estimates §8.4). The
+single-digit tokens/second decode for 0.5B, estimates §8.3). The
 Pi 5 remains the practical appliance. f64 is the cathedral: the
 one machine where ISA, CPU, compiler backend and OS are all Jeff's.
 That is the value; tokens/second against bought silicon is not.
@@ -1070,9 +1080,10 @@ Flagged clearly, none pre-decided by this document:
    Needed before Stage 6 hardware work; simulation stages are
    board-agnostic. *Recommendation: Arty, unless open flow wins
    on principle — it is a legitimate principle.*
-2. **Inference acceleration sequencing (§8.4.1):** Option A early
+2. **Inference acceleration sequencing (§8.3.1):** Option A early
    (Stage 4.5, ~10–18 sessions early, parallel slice), Option B
-   late (Stage 8b), Option C design-early/build-late.
+   at P2 (Stage 8a, before the blitter per Jeff 19 Dec 2026),
+   Option C design-early/build-at-P2.
    *Recommendation: C; A if Jeff wants the early bare-metal
    inference demo and accepts parallel-slice discipline.*
 3. **Multicore shape (§7.2):** 1×OOO + 1×little (recommended) vs
@@ -1133,14 +1144,14 @@ Jeff's spine (§1.1) as phases, stages slotted between:
 |---|---|---|---|
 | done | Stages 1–2: in-order + caches + dual issue | — | — |
 | **P1** | Stage 3 OOO + non-blocking caches + predictor; Cranelift in parallel; Stage 4 FP/SIMD/VDOT + atomics; Stage 5 paging/TLB + SMP-shaped interrupt controller; Stage 6 SoC/DDR/peripherals/boot ROM; LenaOS milestones 1–5 | 65–130 across tracks (OOO 20–40, Cranelift 10–20, FP/SIMD 10–20, paging 5–10, SoC/BSP 20–40) | Random commit-trace vs model; IPC×Fmax vs Stage 2; TestFloat; LenaOS desktop/browser on FPGA single-core |
-| **P2** | Stage 8a 2D blitter/compositor + LenaOS driver | 5–10 | Smoother desktop, lower CPU, bit-exact, bandwidth accounted |
-| **P3** | Stage 8b tensor/NPU inference block (design/interface may start in P1, §8.4.1; early RTL Option A = Stage 4.5, 10–18 early) | 13–30 by option | Time-to-first-token + tokens/s vs VDOT vs Pi 5; fallback verified |
+| **P2** | Stage 8a tensor/NPU inference block (design/interface may start in P1, §8.3.1; early RTL Option A = Stage 4.5, 10–18 early) | 13–30 by option | Time-to-first-token + tokens/s vs VDOT vs Pi 5; fallback verified |
+| **P3** | Stage 8b 2D blitter/compositor + LenaOS driver | 5–10 | Smoother desktop, lower CPU, bit-exact, bandwidth accounted |
 | **P4** | Four cores later: prove coherence 1×OOO + 1×little (MESI snooping, IPI, shootdown), then replicate to 1+3 | 15–30 (1+1: 10–20; replication + threading 5–10) | Litmus tests; FPGA lock/queue stress; measured UI latency with inference/background offloaded |
 | 8c? | Fixed-function video assist | 5–15 | Only if Jeff wants media on f64 |
 
 - **Stopping points are respectable:** after P1, Jeff has a
   computer of his own design booting his own OS. After P2 it
-  composites in hardware, after P3 it infers with dedicated
+  infers with dedicated hardware, after P3 it composites in
   hardware, after P4 it multitasks across four cores. Every phase
   gate is a place the project can pause with a working machine,
   and the plan is written so gravy never blocks dinner.

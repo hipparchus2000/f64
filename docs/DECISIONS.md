@@ -564,3 +564,14 @@ driver work start, not a frozen board ABI.*
   programs commit-trace-exact against the model (deterministic
   subset: no `mtime` reads, interrupts masked, `mtimecmp[0]` only
   expired/never). Full-suite counts in `README.md`.
+
+## 18. Inference accelerator before blitter (Jeff, 19 Dec 2026)
+
+Jeff: *"inference probably more important than blitter so switch
+them around in the list please"*. The masterplan spine is now
+P1 single-core OOO proven (Stage 6 SoC → Cranelift → BSP LenaOS
+boot gate unchanged) → **P2 inference accelerator (Stage 8a)** →
+**P3 blitter (Stage 8b)** → P4 four cores later. The blitter is
+still wanted, immediately after inference; only the order
+changed. Stage 8 sections renumbered accordingly (§8.3 inference,
+§8.4 blitter) in `F64-MASTERPLAN.md`.

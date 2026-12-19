@@ -82,6 +82,18 @@ between the four headline phases:
 | **P3** | **Blitter / 2D acceleration** (Stage 8b) | LenaOS compositor driver, bit-exact software fallback | Desktop/browser scrolling measurably smoother and CPU utilisation measurably lower at same resolution, bit-exact pixels vs software path, scanout+blitter bandwidth accounted |
 | **P4** | **Four-core multicore, later** (Stage 7 grown up) | Coherence (snooping MESI), IPIs, TLB shootdown, LenaOS threading/affinity | TSO litmus tests pass; lock/queue stress on FPGA; inference/background off UI core with measured UI latency improvement; deterministic boot of all cores |
 
+**Rust emulator (Jeff, 19 Dec 2026).** After LenaOS compiles for
+f64, port the Python golden model to Rust as a fast functional
+emulator — a QEMU-like machine definition with the DECISIONS-map
+devices and a framebuffer window once HDMI lands — so LenaOS-on-f64
+boots in a window on a PC before FPGA hardware exists. Sequence:
+BSP → Stage 6 remainder → LenaOS compiling → **Rust emulator** →
+pause before the inference accelerator (unchanged). Packaging is a
+LenaOS release variant shipping its own emulator; project home is
+Jeff's to settle when built ("i don't mind which project it is
+in") — suggested split: emulator core in this repo, packaging in
+the LenaOS release. See DECISIONS #23.
+
 **Testing Jeff's sequence honestly — where it holds, where it
 needs help:**
 

@@ -1598,3 +1598,27 @@ cheaper finished 85K-LUT-class board with SDRAM/HDMI/SD routed
 (his stated want). No hardware purchased. SoC simulation
 assumes 256 MiB DDR (#24); a hardware config will be smaller
 and discovered via BootInfo.*
+
+## 34. Pause lifted: inference, blitter, quad arbiter (Jeff, 19 Dec 2026)
+
+Jeff lifted the pause before the inference accelerator. Folder
+split per #31, sequencing inference (8a) → blitter (8b) → quad
+(P4, one shared accelerator):
+
+- `rtl/inference/f64_inference.vhd` — int8 matmul
+  C[MxN]=requantise(A[MxK]·B[KxN]), arithmetic shift + optional
+  ReLU, register bus + DMA word port, MMIO page `0x1000C000`,
+  PLIC source 9 on SoC integration. Golden model
+  `golden/f64_accel.py`; TB vector diffed against it
+  (C=[[29,0],[0,77]]), GHDL sim + `--synth` pass.
+- `rtl/blitter/f64_blitter.vhd` — XRGB8888 fill/copy/alpha,
+  MMIO `0x1000D000`, PLIC source 10. Golden blend/fill diffed
+  in TB (0xFF472F27), GHDL sim + `--synth` pass.
+- `rtl/quad/f64_quad_arbiter.vhd` — round-robin arbiter, four
+  cores → ONE shared inference accelerator (#31), grant held
+  to job release. TB fairness + `--synth` pass.
+
+Next: SoC integration (MMIO decode, PLIC 9/10, DMA arbitration
+through L2), descriptor/command-ring, 32-MAC/cycle lane widening,
+BSP drivers, LenaOS dispatch with VDOT/software fallback, then
+quad core replication + coherence. No board decision changed.

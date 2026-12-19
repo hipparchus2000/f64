@@ -10,10 +10,11 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**Stage 6b SD-over-SPI simulation slice on the Stage 6a SoC +
+**Stage 6c PS/2 keyboard/mouse + 6b SD-over-SPI on the Stage 6a SoC +
 Stage 5 paging/TLB + Stage 4b SIMD + Stage 3 single-core
 out-of-order core, implemented and verified in simulation
-(19 Dec 2026).** SD controller at `0x10005000`
+(19 Dec 2026).** PS/2 keyboard/mouse at `0x10006000` (16-byte RX FIFOs,
+PLIC sources 4/5, DECISIONS #20) and SD controller at `0x10005000`
 (control/status/LBA/IRQ-enable/capacity/clock-divider plus a
 512-byte sector buffer window; INIT = CMD0/8/55/41/58/16,
 READ = CMD17, WRITE = CMD24 on real SPI pins against a
@@ -23,9 +24,9 @@ Stage 6a timer/RTC (`mtime`/`mtimecmp`/`msip` per hart, hart 0
 wired), GPIO (out/oe/in/IRQ/set/clear), multicore-shaped
 PLIC-like external interrupt controller (priorities,
 per-context enable/threshold, claim/complete; four contexts
-shaped, context 0 wired; sources UART RX + GPIO + SD ready),
+shaped, context 0 wired; sources UART RX + GPIO + SD ready + PS/2 kbd/mouse),
 the existing UART and a read-only boot-ROM header stub — MMIO
-map in DECISIONS #17/#19, flagged for Jeff, simulation only
+map in DECISIONS #17/#19/#20, flagged for Jeff, simulation only
 (no DDR/HDMI/Ethernet, Cranelift or LenaOS port in this
 slice). Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
@@ -59,10 +60,11 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-562 checks, assembler 97, instruction suite 255 checks, 70
+575 checks, assembler 99, instruction suite 255 checks, 74
 directed GHDL programs (including 5 FP-specific, 6 SIMD-specific,
-10 paging-specific and 19 SoC-specific: the 9 Stage 6a programs
-plus 10 SD programs — INIT/CMD17 pattern read, CMD24
+10 paging-specific and 23 SoC-specific: the 9 Stage 6a programs
+plus 10 SD programs plus 4 PS/2 programs (kbd/mouse pop+TX,
+overflow/W1C/reset, PLIC sources 4/5, MMIO faults) — INIT/CMD17 pattern read, CMD24
 write/readback, error paths, empty slot, PLIC source-3
 interrupt, poll/BUSY, wrong-path MMIO, paging-mapped MMIO,
 MMIO faults, buffer widths),
@@ -71,7 +73,7 @@ compared register-exact **and commit-trace-exact** (PC/rd/value per
 commit, v writes as rd = 32+vd with the 128-bit value, mask writes
 as rd = 64+kd, fcsr read back): 24 programs /
 6,933 commits in the standard suite, plus 8 randomised paging
-programs / 4,604 commits and 8 randomised SoC programs / 3,730
+programs / 4,604 commits and 8 randomised SoC programs / 4,160
 commits commit-trace-exact (SoC random subset is deterministic:
 no `mtime` reads, interrupts masked, SD commands followed by a
 timer/WFI settle so BUSY duration is never observed).
@@ -105,8 +107,11 @@ docs/DECISIONS.md, flagged for Jeff's review.
        19 Dec 2026 (DECISIONS #17).
    6b. SD-over-SPI (INIT/CMD17/CMD24, buffer window, PLIC
        source 3) in simulation — done 19 Dec 2026
-       (DECISIONS #19). DDR/HDMI/Ethernet and the LenaOS BSP
-       remain.
+       (DECISIONS #19).
+   6c. PS/2 keyboard + mouse (16-byte FIFOs, PLIC sources
+       4/5) in simulation — done 19 Dec 2026
+       (DECISIONS #20). DDR/HDMI/Ethernet, Cranelift and
+       the LenaOS BSP remain.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
 
 FPGA first (Arty A7-100T class). ASIC — in Jeff's usage,

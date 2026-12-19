@@ -660,3 +660,53 @@ inference-before-blitter spine swap, same day.)*
   widths) and the 8 randomised SoC programs extended with SD
   registers/buffer/commands, commit-trace-exact against the
   model (3,730 commits). Full-suite counts in `README.md`.
+
+## #20 Stage 6c PS/2 keyboard + mouse (19 Dec 2026, flagged for Jeff)
+
+Next Stage 6 slice toward the BSP/LenaOS boot gate (masterplan
+§6.2 bring-up order: PS/2 before USB HID): desktop input ahead of
+HDMI scanout/Ethernet/DDR, which are larger. Simulation slice;
+the PS/2 wire protocol (clock/data pins, start/parity/stop, ACK,
+host inhibit) is FPGA-stage work — here bytes are injected into
+the SoC on `rx_valid`/`rx_data` pins by the testbench/device
+model and host TX bytes leave on `tx_valid`/`tx_data`.
+
+- **Map.** One 4 KiB page at `0x10006000`: keyboard port at
+  `+0x000`, mouse at `+0x100`, each `data`/`status`/`count`/
+  `irq_enable`/`control` in 8-byte slots (exact-register-base
+  rule as #17). `data` load pops one received byte (0 when
+  empty), `data` store transmits one host-to-device byte
+  (keyboard LED/reset, mouse enable — device command semantics
+  are the device's, not the controller's). `count` is read-only
+  FIFO occupancy; undefined offsets and vector accesses fault
+  precisely, stores to `count` fault.
+- **FIFO.** 16 bytes per port. Bytes arriving at a full FIFO are
+  dropped (head kept) and set sticky `status` OVERFLOW (bit2),
+  write-1-to-clear via `status` store. `status` bit0 RX-ready,
+  bit1 TX-ready (always 1 in simulation; a real wire TX is
+  ~1 ms/byte and will need a busy bit or TX FIFO on FPGA).
+  *Flagged: depth 16, drop-newest vs drop-oldest, TX-ready
+  fiction.*
+- **Interrupts.** PLIC source **4** = keyboard
+  `irq_enable & RX-ready`, source **5** = mouse likewise
+  (level, claim/complete as #17; handler drains FIFO then
+  completes). Sources 6..31 remain reserved.
+- **Control.** Bit0 enable (reset 1; disabling clears the FIFO
+  and drops further RX), bit1 write-1 resets FIFO + overflow.
+  Reads return enable only. *Flagged: enable/reset shape vs an
+  8042-style command register — deliberately not 8042-compatible;
+  LenaOS driver is ours.*
+- **Assembler.** Predefined symbols `ps2_base`,
+  `ps2_kbd_data/status/count/irq_enable/control`,
+  `ps2_mouse_data/status/count/irq_enable/control`.
+- **Verification (19 Dec 2026).** Golden model self-test 575
+  checks, assembler 99; 4 directed GHDL PS/2 programs
+  (kbd/mouse pop+TX, overflow/W1C/reset, PLIC sources 4/5
+  claim order, MMIO faults) commit-trace-exact, randomised SoC
+  programs extended with PS/2 ops + injected scancode/mouse
+  bytes. Full-suite counts in `README.md`.
+- **Still open in Stage 6:** HDMI framebuffer scanout, Ethernet
+  MAC, DDR model/controller, boot ROM contents/reset vector,
+  Cranelift backend + LenaOS BSP (see masterplan §6.3/§6.4;
+  Cranelift assessment: proper `f64-unknown-none` triple,
+  flat-binary first, atomics before `alloc`).

@@ -121,6 +121,7 @@ architecture rtl of f64_core is
   constant GPIO_BASE  : u64 := x"0000000010002000";
   constant PLIC_BASE  : u64 := x"0000000010003000";
   constant SD_BASE    : u64 := x"0000000010005000";
+  constant PS2_BASE   : u64 := x"0000000010006000";
   constant BOOTROM_BASE : u64 := x"000000000F000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
@@ -151,6 +152,8 @@ architecture rtl of f64_core is
                or addr(5 downto 0) = "001000"              -- threshold
                or addr(5 downto 0) = "010000"))            -- claim
       or reg_slot(addr, SD_BASE, 16#08#, 16#28#)           -- SD regs
+      or reg_slot(addr, PS2_BASE, 16#00#, 16#20#)          -- PS/2 kbd
+      or reg_slot(addr, PS2_BASE + 16#100#, 16#00#, 16#20#) -- PS/2 mouse
       or (addr >= SD_BASE + 16#200#                        -- SD buffer
           and addr < SD_BASE + 16#400#);
   end function;
@@ -178,7 +181,11 @@ architecture rtl of f64_core is
       or addr = SD_BASE + 16#18#                           -- SD irq_enable
       or addr = SD_BASE + 16#28#                           -- SD clk_div
       or (addr >= SD_BASE + 16#200#                        -- SD buffer
-          and addr < SD_BASE + 16#400#);
+          and addr < SD_BASE + 16#400#)
+      or addr = PS2_BASE or addr = PS2_BASE + 8            -- PS/2 kbd
+      or addr = PS2_BASE + 16#18# or addr = PS2_BASE + 16#20#
+      or addr = PS2_BASE + 16#100# or addr = PS2_BASE + 16#108#
+      or addr = PS2_BASE + 16#118# or addr = PS2_BASE + 16#120#;
   end function;
 
   constant ROB_N : natural := 96;

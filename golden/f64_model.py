@@ -255,6 +255,8 @@ PLIC_CLAIM = [base + 0x10 for base in PLIC_CTX]      # load claim/store complete
 PLIC_SRC_UART = 1
 PLIC_SRC_GPIO = 2
 PLIC_SRC_SD = 3
+PLIC_SRC_PS2_KBD = 4
+PLIC_SRC_PS2_MOUSE = 5
 # Stage 6b SD-over-SPI controller (DECISIONS #19, flagged for Jeff):
 # one 4 KiB page after the PLIC's two.  CONTROL is write-only (store
 # a command: 0 nop, 1 INIT, 2 READ/CMD17, 3 WRITE/CMD24, anything
@@ -286,6 +288,28 @@ SD_ERR_NONE, SD_ERR_TIMEOUT, SD_ERR_NOT_INIT = 0, 1, 2
 SD_ERR_BAD_LBA, SD_ERR_BAD_CMD = 3, 4
 SD_ERR_DATA_TOKEN, SD_ERR_CRC, SD_ERR_WRITE_REJECT = 5, 6, 7
 SD_ERR_BUSY_TIMEOUT, SD_ERR_R1 = 8, 9
+# Stage 6c PS/2 keyboard + mouse (DECISIONS #20, flagged for Jeff):
+# one 4 KiB page, keyboard port at +0x000, mouse at +0x100, each
+# DATA/STATUS/COUNT/IRQ_ENABLE/CONTROL in 8-byte slots.  DATA load
+# pops one received byte (0 when empty), DATA store transmits one
+# byte (host-to-device command, e.g. keyboard LED/reset, mouse
+# enable).  16-byte RX FIFO per port; bytes arriving at a full FIFO
+# are dropped and set sticky OVERFLOW in STATUS (W1C via STATUS
+# store).  STATUS: bit0 RX-ready, bit1 TX-ready (always 1),
+# bit2 OVERFLOW.  COUNT = FIFO occupancy.  IRQ_ENABLE bit0 gates
+# PLIC source 4 (keyboard) / 5 (mouse) = RX-ready level.
+# CONTROL: bit0 enable (reset 1; 0 drops RX and clears FIFO),
+# bit1 write-1 reset FIFO + overflow.  Wire protocol (clock/data
+# pins, parity, ACK) is FPGA-stage; simulation injects bytes.
+PS2_BASE = 0x10006000
+PS2_KBD_BASE = PS2_BASE
+PS2_MOUSE_BASE = PS2_BASE + 0x100
+PS2_FIFO_DEPTH = 16
+PS2_ST_RX_READY, PS2_ST_TX_READY, PS2_ST_OVERFLOW = 1, 2, 4
+def _ps2_regs(base):
+    return {"data": base, "status": base+8, "count": base+0x10,
+            "irq_enable": base+0x18, "control": base+0x20}
+PS2_PORTS = [_ps2_regs(PS2_KBD_BASE), _ps2_regs(PS2_MOUSE_BASE)]
 
 
 def sd_pattern_byte(lba, offset):
@@ -355,6 +379,15 @@ def soc_register(pa):
         return ("sd_ro", True, False)
     if SD_BUFFER <= pa < SD_BUFFER + SD_BLOCK_SIZE:
         return ("sd_buffer", True, True)
+    for port in PS2_PORTS:
+        if pa == port["data"]:
+            return ("ps2_data", True, True)
+        if pa == port["status"]:
+            return ("ps2_status", True, True)
+        if pa == port["count"]:
+            return ("ps2_ro", True, False)
+        if pa in (port["irq_enable"], port["control"]):
+            return ("ps2_rw", True, True)
     return None
 
 # sstatus bits.  NOTE Stage 1 SPP encoding: SPP=1 means the previous mode
@@ -955,7 +988,7 @@ class F64:
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
                  dispatch_traps=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=SD_DEFAULT_BLOCKS,
-                 sd_card=None):
+                 sd_card=None, ps2_kbd_in=b"", ps2_mouse_in=b""):
         self.mem = bytearray(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
@@ -1041,6 +1074,17 @@ class F64:
         self.sd_err = SD_ERR_NONE
         self.sd_r1 = 0xFF
         self.sd_last_cmd = 0
+        # Stage 6c PS/2 ports (DECISIONS #20): injected RX bytes
+        # fill the 16-byte FIFO at construction (overflow drops +
+        # sticky bit, as RTL); TX bytes captured per port.
+        self.ps2_fifo = [[], []]
+        self.ps2_overflow = [False, False]
+        self.ps2_irq_enable = [0, 0]
+        self.ps2_enable = [1, 1]
+        self.ps2_out = [bytearray(), bytearray()]
+        for i, data in enumerate((ps2_kbd_in, ps2_mouse_in)):
+            for b in bytes(data):
+                self._ps2_rx(i, b)
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -1069,6 +1113,22 @@ class F64:
     def _gpio_irq_status(self):
         return self._gpio_pins() & self.gpio_irq_mask
 
+    def _ps2_rx(self, port, byte):
+        if not self.ps2_enable[port]:
+            return
+        if len(self.ps2_fifo[port]) >= PS2_FIFO_DEPTH:
+            self.ps2_overflow[port] = True
+        else:
+            self.ps2_fifo[port].append(byte & 0xFF)
+
+    def _ps2_status(self, port):
+        st = PS2_ST_TX_READY
+        if self.ps2_fifo[port]:
+            st |= PS2_ST_RX_READY
+        if self.ps2_overflow[port]:
+            st |= PS2_ST_OVERFLOW
+        return st
+
     def _plic_source_level(self, src):
         if src == PLIC_SRC_UART:
             return self._uart_rx_ready()
@@ -1076,6 +1136,10 @@ class F64:
             return self._gpio_irq_status() != 0
         if src == PLIC_SRC_SD:
             return bool(self.sd_irq_enable and self.sd_done)
+        if src == PLIC_SRC_PS2_KBD:
+            return bool(self.ps2_irq_enable[0] and self.ps2_fifo[0])
+        if src == PLIC_SRC_PS2_MOUSE:
+            return bool(self.ps2_irq_enable[1] and self.ps2_fifo[1])
         return False
 
     def _plic_pending_bits(self):
@@ -1220,6 +1284,17 @@ class F64:
             return int.from_bytes(
                 bytes(self.sd_buf[off:off + 8]).ljust(8, b"\0"),
                 "little")
+        for i, port in enumerate(PS2_PORTS):
+            if pa == port["data"]:
+                return self.ps2_fifo[i].pop(0) if self.ps2_fifo[i] else 0
+            if pa == port["status"]:
+                return self._ps2_status(i)
+            if pa == port["count"]:
+                return len(self.ps2_fifo[i])
+            if pa == port["irq_enable"]:
+                return self.ps2_irq_enable[i]
+            if pa == port["control"]:
+                return self.ps2_enable[i]
         raise AssertionError(f"_soc_read undecodable {pa:#x}")
 
     def _soc_write(self, pa, size, value):
@@ -1284,6 +1359,21 @@ class F64:
         elif SD_BUFFER <= pa < SD_BUFFER + SD_BLOCK_SIZE:
             off = pa - SD_BUFFER
             self.sd_buf[off:off + size] = value.to_bytes(size, "little")
+        elif any(pa in port.values() for port in PS2_PORTS):
+            for i, port in enumerate(PS2_PORTS):
+                if pa == port["data"]:
+                    self.ps2_out[i].append(value & 0xFF)
+                elif pa == port["status"]:
+                    if value & PS2_ST_OVERFLOW:
+                        self.ps2_overflow[i] = False
+                elif pa == port["irq_enable"]:
+                    self.ps2_irq_enable[i] = merge(
+                        self.ps2_irq_enable[i]) & 1
+                elif pa == port["control"]:
+                    self.ps2_enable[i] = value & 1
+                    if (value & 2) or not self.ps2_enable[i]:
+                        self.ps2_fifo[i] = []
+                        self.ps2_overflow[i] = False
         else:
             raise AssertionError(f"_soc_write undecodable {pa:#x}")
 
@@ -4016,6 +4106,48 @@ def self_test():
     cpu.write_mem(SD_CONTROL, 8, SD_CMD_READ)
     check(cpu.read_mem(SD_BUFFER, 4) == 0x03020100,
           "sd: supplied card image read")
+
+    # ---- Stage 6c PS/2 keyboard + mouse (DECISIONS #20) ----
+    cpu = F64(mem_size=1 << 20, ps2_kbd_in=bytes([0x1C, 0xF0, 0x1C]),
+              ps2_mouse_in=bytes([0x08, 0x05, 0xFB]))
+    kb, ms = PS2_PORTS
+    check(cpu.read_mem(kb["count"], 8) == 3
+          and cpu.read_mem(kb["status"], 8) == 3, "ps2: kbd count/status")
+    check([cpu.read_mem(kb["data"], 1) for _ in range(3)]
+          == [0x1C, 0xF0, 0x1C], "ps2: kbd scancodes pop in order")
+    check(cpu.read_mem(kb["data"], 1) == 0
+          and cpu.read_mem(kb["status"], 8) == 2, "ps2: empty reads 0")
+    check([cpu.read_mem(ms["data"], 1) for _ in range(3)]
+          == [0x08, 0x05, 0xFB], "ps2: mouse packet pops")
+    cpu.write_mem(kb["data"], 1, 0xED); cpu.write_mem(ms["data"], 1, 0xF4)
+    check(bytes(cpu.ps2_out[0]) == b"\xed"
+          and bytes(cpu.ps2_out[1]) == b"\xf4", "ps2: TX capture")
+    expect_access(cpu, lambda: cpu.write_mem(kb["count"], 8, 1),
+                  CAUSE["STORE_ACCESS"], "ps2: count read-only")
+    expect_access(cpu, lambda: cpu.read_mem(PS2_BASE + 0x28, 8),
+                  CAUSE["LOAD_ACCESS"], "ps2: undefined offset faults")
+    # Overflow: 20 bytes into 16-deep FIFO, first 16 kept, W1C clears.
+    cpu = F64(mem_size=1 << 20, ps2_kbd_in=bytes(range(20)))
+    check(cpu.read_mem(kb["count"], 8) == 16
+          and cpu.read_mem(kb["status"], 8) & PS2_ST_OVERFLOW,
+          "ps2: overflow drops + sticky")
+    check(cpu.read_mem(kb["data"], 1) == 0
+          and cpu.read_mem(kb["count"], 8) == 15, "ps2: fifo head kept")
+    cpu.write_mem(kb["status"], 8, PS2_ST_OVERFLOW)
+    check(not cpu.read_mem(kb["status"], 8) & PS2_ST_OVERFLOW,
+          "ps2: overflow W1C")
+    # PLIC sources 4/5 + control reset/disable.
+    cpu.write_mem(kb["irq_enable"], 8, 1)
+    cpu.write_mem(ms["irq_enable"], 8, 1)
+    cpu._ps2_rx(1, 0x09)
+    check(cpu.read_mem(PLIC_PENDING, 8)
+          == (1 << PLIC_SRC_PS2_KBD) | (1 << PLIC_SRC_PS2_MOUSE),
+          "ps2: plic sources 4/5 pend")
+    cpu.write_mem(kb["control"], 8, 3)   # enable + reset FIFO
+    check(cpu.read_mem(kb["count"], 8) == 0, "ps2: control reset fifo")
+    cpu.write_mem(ms["control"], 8, 0)   # disable drops RX
+    cpu._ps2_rx(1, 0x0A)
+    check(cpu.read_mem(ms["count"], 8) == 0, "ps2: disabled drops rx")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

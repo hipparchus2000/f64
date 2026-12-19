@@ -46,11 +46,11 @@ Syntax:
             .align 4
 
 Registers: r0..r31, or ABI names zero ra sp gp tp fp s0..s11 a0..a7
-t0..t6 (see F64-ISA.md section 3 for the ABI).  Stage 6a/6b SoC
+t0..t6 (see F64-ISA.md section 3 for the ABI).  Stage 6a/6b/6c SoC
 addresses are predefined symbols (uart_data, timer_base, mtime,
 mtimecmp0, gpio_base, gpio_out, plic_base, plic_claim0,
 bootrom_base, sd_base, sd_control, sd_status, sd_lba, sd_buffer,
-...; DECISIONS #17/#19), usable in li and label arithmetic.
+...; DECISIONS #17/#19/#20), usable in li and label arithmetic.
 """
 
 import ast
@@ -72,7 +72,7 @@ from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
                        PLIC_THRESHOLD, PLIC_CLAIM, BOOTROM_BASE,
                        SD_BASE, SD_CONTROL, SD_STATUS, SD_LBA,
                        SD_IRQ_ENABLE, SD_CAPACITY, SD_CLK_DIV,
-                       SD_BUFFER)
+                       SD_BUFFER, PS2_BASE, PS2_PORTS)
 
 ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
        "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
@@ -80,7 +80,7 @@ ABI.update({f"a{i}": 10 + i for i in range(8)})        # a0..a7 = r10..r17
 ABI.update({f"s{i}": 16 + i for i in range(2, 12)})    # s2..s11 = r18..r27
 ABI.update({f"t{i}": 25 + i for i in range(3, 7)})     # t3..t6 = r28..r31
 
-# Predefined SoC symbols (Stage 6a/6b, DECISIONS #17/#19): usable
+# Predefined SoC symbols (Stage 6a/6b, DECISIONS #17/#19/#20): usable
 # anywhere a
 # label/constant is, including `li rd, gpio_base` and `ld rd,
 # plic_claim0-plic_base(r1)`-style offsets via label arithmetic.
@@ -98,6 +98,17 @@ PREDEFINED = {
     "sd_status": SD_STATUS, "sd_lba": SD_LBA,
     "sd_irq_enable": SD_IRQ_ENABLE, "sd_capacity": SD_CAPACITY,
     "sd_clk_div": SD_CLK_DIV, "sd_buffer": SD_BUFFER,
+    "ps2_base": PS2_BASE,
+    "ps2_kbd_data": PS2_PORTS[0]["data"],
+    "ps2_kbd_status": PS2_PORTS[0]["status"],
+    "ps2_kbd_count": PS2_PORTS[0]["count"],
+    "ps2_kbd_irq_enable": PS2_PORTS[0]["irq_enable"],
+    "ps2_kbd_control": PS2_PORTS[0]["control"],
+    "ps2_mouse_data": PS2_PORTS[1]["data"],
+    "ps2_mouse_status": PS2_PORTS[1]["status"],
+    "ps2_mouse_count": PS2_PORTS[1]["count"],
+    "ps2_mouse_irq_enable": PS2_PORTS[1]["irq_enable"],
+    "ps2_mouse_control": PS2_PORTS[1]["control"],
 }
 for _h in range(4):
     PREDEFINED[f"msip{_h}"] = MSIP[_h]
@@ -1204,6 +1215,16 @@ def self_test():
         check(False, "should reject redefining an SD symbol")
     except AsmError:
         check(True, "rejects redefining an SD symbol")
+
+    # Stage 6c PS/2 symbols (DECISIONS #20).
+    check(PREDEFINED["ps2_kbd_data"] == 0x10006000
+          and PREDEFINED["ps2_mouse_data"] == 0x10006100,
+          "PS/2 symbols: kbd/mouse data addresses")
+    try:
+        assemble("ps2_base: nop")
+        check(False, "should reject redefining a PS/2 symbol")
+    except AsmError:
+        check(True, "rejects redefining a PS/2 symbol")
 
     print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
     return n

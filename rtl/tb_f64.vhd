@@ -22,6 +22,10 @@
 -- GPIO_IN external GPIO pin levels (buttons) for pins not driven;
 -- SD_PRESENT 0 = empty slot (MISO stuck high), SD_BLOCKS card size
 -- in 512-byte blocks (also passed to the SoC CAPACITY register).
+-- Stage 6c (DECISIONS #20): PS2_KBD_FILE / PS2_MOUSE_FILE one
+-- 2-hex-digit byte per line injected into the SoC PS/2 FIFOs one
+-- byte per cycle after reset; host TX bytes reported as
+-- PS2_KBD_TX / PS2_MOUSE_TX hex lines in the output file.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -38,7 +42,9 @@ entity tb_f64 is
                                    -- post-reset cycle on (test hook)
     GPIO_IN       : natural := 0;  -- external GPIO input pin levels
     SD_PRESENT    : natural := 1;  -- 0 = empty SD slot
-    SD_BLOCKS     : natural := 1024  -- modelled card blocks (512 B)
+    SD_BLOCKS     : natural := 1024; -- modelled card blocks (512 B)
+    PS2_KBD_FILE   : string := "ps2_kbd.hex";
+    PS2_MOUSE_FILE : string := "ps2_mouse.hex"
   );
 end entity tb_f64;
 
@@ -96,6 +102,17 @@ architecture sim of tb_f64 is
   shared variable ram_mem : ram_pt;
   shared variable rx_mem  : io_pt;
   shared variable tx_mem  : io_pt;
+  shared variable ps2_kbd_mem, ps2_mouse_mem : io_pt;
+  shared variable ps2_kbd_tx_mem, ps2_mouse_tx_mem : io_pt;
+  signal ps2_kbd_count_r, ps2_mouse_count_r : natural := 0;
+  signal ps2_kbd_idx_r, ps2_mouse_idx_r : natural := 0;
+  signal ps2_kbd_tx_count_r, ps2_mouse_tx_count_r : natural := 0;
+  signal ps2_kbd_rx_data_s, ps2_mouse_rx_data_s
+    : std_logic_vector(7 downto 0) := (others => '0');
+  signal ps2_kbd_rx_valid_s, ps2_mouse_rx_valid_s : std_logic := '0';
+  signal ps2_kbd_tx_data_s, ps2_mouse_tx_data_s
+    : std_logic_vector(7 downto 0) := (others => '0');
+  signal ps2_kbd_tx_valid_s, ps2_mouse_tx_valid_s : std_logic := '0';
   signal rx_count_r: natural := 0;
   signal rx_idx_r  : natural := 0;
   signal tx_count_r: natural := 0;
@@ -298,7 +315,15 @@ begin
       gpio_in => std_logic_vector(to_unsigned(GPIO_IN, 32)),
       gpio_out => gpio_out_s, gpio_oe => gpio_oe_s,
       sd_cs_n => sd_cs_n_s, sd_sck => sd_sck_s,
-      sd_mosi => sd_mosi_s, sd_miso => sd_miso_s
+      sd_mosi => sd_mosi_s, sd_miso => sd_miso_s,
+      ps2_kbd_rx_data => ps2_kbd_rx_data_s,
+      ps2_kbd_rx_valid => ps2_kbd_rx_valid_s,
+      ps2_mouse_rx_data => ps2_mouse_rx_data_s,
+      ps2_mouse_rx_valid => ps2_mouse_rx_valid_s,
+      ps2_kbd_tx_data => ps2_kbd_tx_data_s,
+      ps2_kbd_tx_valid => ps2_kbd_tx_valid_s,
+      ps2_mouse_tx_data => ps2_mouse_tx_data_s,
+      ps2_mouse_tx_valid => ps2_mouse_tx_valid_s
     );
 
   -- Behavioural SD card, SPI mode 0 (DECISIONS #19): MOSI sampled
@@ -598,6 +623,30 @@ begin
         end loop;
         file_close(in_f);
         rx_count_r <= idx;
+        file_open(in_f, PS2_KBD_FILE, read_mode);
+        idx := 0;
+        while not endfile(in_f) loop
+          readline(in_f, l);
+          if l'length >= 2 and idx < MAX_IO then
+            byte_v := to_unsigned(hexval(l(1)) * 16 + hexval(l(2)), 8);
+            ps2_kbd_mem.write_byte(idx, std_logic_vector(byte_v));
+            idx := idx + 1;
+          end if;
+        end loop;
+        file_close(in_f);
+        ps2_kbd_count_r <= idx;
+        file_open(in_f, PS2_MOUSE_FILE, read_mode);
+        idx := 0;
+        while not endfile(in_f) loop
+          readline(in_f, l);
+          if l'length >= 2 and idx < MAX_IO then
+            byte_v := to_unsigned(hexval(l(1)) * 16 + hexval(l(2)), 8);
+            ps2_mouse_mem.write_byte(idx, std_logic_vector(byte_v));
+            idx := idx + 1;
+          end if;
+        end loop;
+        file_close(in_f);
+        ps2_mouse_count_r <= idx;
         ram_version_r <= ram_version_r + 1;
       else
         a := unsigned(dmem_addr);
@@ -622,6 +671,33 @@ begin
         end if;
         if dmem_re = '1' and a = UART_DATA and rx_idx_r < rx_count_r then
           rx_idx_r <= rx_idx_r + 1;                  -- consume RX byte
+        end if;
+        -- PS/2 injection: one byte per cycle per port after reset.
+        if rst = '0' and ps2_kbd_idx_r < ps2_kbd_count_r then
+          ps2_kbd_rx_data_s <= ps2_kbd_mem.read_byte(ps2_kbd_idx_r);
+          ps2_kbd_rx_valid_s <= '1';
+          ps2_kbd_idx_r <= ps2_kbd_idx_r + 1;
+        else
+          ps2_kbd_rx_valid_s <= '0';
+        end if;
+        if rst = '0' and ps2_mouse_idx_r < ps2_mouse_count_r then
+          ps2_mouse_rx_data_s <= ps2_mouse_mem.read_byte(ps2_mouse_idx_r);
+          ps2_mouse_rx_valid_s <= '1';
+          ps2_mouse_idx_r <= ps2_mouse_idx_r + 1;
+        else
+          ps2_mouse_rx_valid_s <= '0';
+        end if;
+        if ps2_kbd_tx_valid_s = '1'
+           and ps2_kbd_tx_count_r < MAX_IO then
+          ps2_kbd_tx_mem.write_byte(ps2_kbd_tx_count_r,
+                                    ps2_kbd_tx_data_s);
+          ps2_kbd_tx_count_r <= ps2_kbd_tx_count_r + 1;
+        end if;
+        if ps2_mouse_tx_valid_s = '1'
+           and ps2_mouse_tx_count_r < MAX_IO then
+          ps2_mouse_tx_mem.write_byte(ps2_mouse_tx_count_r,
+                                      ps2_mouse_tx_data_s);
+          ps2_mouse_tx_count_r <= ps2_mouse_tx_count_r + 1;
         end if;
       end if;
     end if;
@@ -683,6 +759,32 @@ begin
     write(l, string'("SD_READS ") & integer'image(sd_reads_r));
     writeline(out_f, l);
     write(l, string'("SD_WRITES ") & integer'image(sd_writes_r));
+    writeline(out_f, l);
+    for i in 0 to MAX_IO - 1 loop
+      if i < ps2_kbd_tx_count_r then
+        uart_hex(2 * i + 1 to 2 * i + 2)
+          := hex8(ps2_kbd_tx_mem.read_byte(i));
+      end if;
+    end loop;
+    if ps2_kbd_tx_count_r > 0 then
+      write(l, string'("PS2_KBD_TX ")
+               & uart_hex(1 to 2 * ps2_kbd_tx_count_r));
+    else
+      write(l, string'("PS2_KBD_TX "));
+    end if;
+    writeline(out_f, l);
+    for i in 0 to MAX_IO - 1 loop
+      if i < ps2_mouse_tx_count_r then
+        uart_hex(2 * i + 1 to 2 * i + 2)
+          := hex8(ps2_mouse_tx_mem.read_byte(i));
+      end if;
+    end loop;
+    if ps2_mouse_tx_count_r > 0 then
+      write(l, string'("PS2_MOUSE_TX ")
+               & uart_hex(1 to 2 * ps2_mouse_tx_count_r));
+    else
+      write(l, string'("PS2_MOUSE_TX "));
+    end if;
     writeline(out_f, l);
     for i in 0 to 31 loop
       dbg_reg_addr <= std_logic_vector(to_unsigned(i, 5));

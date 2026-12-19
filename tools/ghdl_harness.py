@@ -50,7 +50,8 @@ from f64_model import (  # noqa: E402
     GPIO_IN, GPIO_IRQ_MASK, GPIO_IRQ_STATUS, GPIO_OE, GPIO_OUT,
     GPIO_OUT_CLEAR, GPIO_OUT_SET, MASK64, MSIP, MTIME, MTIME_FREQ,
     MTIME_FREQ_HZ, MTIMECMP, NOP, PLIC_BASE, PLIC_CLAIM, PLIC_ENABLE,
-    PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, SD_BASE, SD_BUFFER,
+    PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, PS2_BASE, PS2_PORTS,
+    SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
     SD_STATUS, SYS_FUNCT, TIMER_BASE, UNARY_ALU, Trap,
     sd_pattern_byte,
@@ -93,15 +94,20 @@ class Ghdl:
                                    f"{r.stdout}{r.stderr}")
 
     def run(self, words, input_bytes=b"", max_cycles=100000,
-            generics=None):
+            generics=None, ps2_kbd=b"", ps2_mouse=b""):
         prog = self.build / "prog.hex"
         inp = self.build / "input.hex"
         out = self.build / "output.txt"
         prog.write_text("".join(f"{w & 0xFFFFFFFF:08x}\n" for w in words))
         inp.write_text("".join(f"{b:02x}\n" for b in input_bytes))
+        kbd = self.build / "ps2_kbd.hex"
+        mouse = self.build / "ps2_mouse.hex"
+        kbd.write_text("".join(f"{b:02x}\n" for b in ps2_kbd))
+        mouse.write_text("".join(f"{b:02x}\n" for b in ps2_mouse))
         cmd = [ghdl_path(), "-r", "--std=08", f"--workdir={self.build}",
                "tb_f64", f"-gPROG_FILE={prog}", f"-gINPUT_FILE={inp}",
-               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}"]
+               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}",
+               f"-gPS2_KBD_FILE={kbd}", f"-gPS2_MOUSE_FILE={mouse}"]
         for key, value in (generics or {}).items():
             cmd.append(f"-g{key}={value}")
         cmd.append("--ieee-asserts=disable")
@@ -139,7 +145,7 @@ def parse_output(text):
               "halted": 0, "cycles": 0, "icache_hits": 0,
               "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0,
               "gpio_out": 0, "gpio_oe": 0, "sd_reads": 0,
-              "sd_writes": 0}
+              "sd_writes": 0, "ps2_kbd_tx": b"", "ps2_mouse_tx": b""}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -156,6 +162,9 @@ def parse_output(text):
             result["cycles"] = int(parts[1])
         elif parts[0] in ("GPIO_OUT", "GPIO_OE"):
             result[parts[0].lower()] = int(parts[1], 16)
+        elif parts[0] in ("PS2_KBD_TX", "PS2_MOUSE_TX"):
+            result[parts[0].lower()] = (bytes.fromhex(parts[1])
+                                        if len(parts) > 1 else b"")
         elif parts[0] in ("SD_READS", "SD_WRITES"):
             result[parts[0].lower()] = int(parts[1])
         elif parts[0] in ("IC_HIT", "IC_MISS", "DC_HIT", "DC_MISS"):
@@ -180,6 +189,11 @@ def check_expected(result, expected):
         want_b = expected["uart"].encode("latin-1")
         if result["uart"] != want_b:
             errors.append(f"uart: got {result['uart']!r}, want {want_b!r}")
+    for key in ("ps2_kbd_tx_hex", "ps2_mouse_tx_hex"):
+        if key in expected:
+            got = result[key[:-4]].hex()
+            if got != expected[key]:
+                errors.append(f"{key}: got {got}, want {expected[key]}")
     if "uart_hex" in expected:
         want_b = bytes.fromhex(expected["uart_hex"])
         if result["uart"] != want_b:
@@ -2564,6 +2578,109 @@ def directed_programs():
                            15: 0xFFFFFFFFFFFFBEEF, 6: 0xBEEF,
                            7: 0x12345605, 8: 1, 9: 7}}))
 
+    # 71. PS/2 keyboard+mouse (6c): scancodes/mouse packet pop in
+    #     order, count/status, empty read, TX capture.  Fixed NOP
+    #     delay lets TB injection (1 byte/cycle) settle; trace-exact.
+    p = Prog()
+    lui_base(p, 10, PS2_BASE)
+    for _ in range(40):
+        p.emit(NOP)
+    p.emit(enc_i("LD", 1, 10, 0x10))                     # kbd count 3
+    p.emit(enc_i("LD", 2, 10, 0x08))                     # status 3
+    p.emit(enc_i("LBU", 3, 10, 0))
+    p.emit(enc_i("LBU", 4, 10, 0))
+    p.emit(enc_i("LBU", 5, 10, 0))
+    p.emit(enc_i("LBU", 6, 10, 0))                       # empty 0
+    p.emit(enc_i("LD", 7, 10, 0x110))                    # mouse count
+    p.emit(enc_i("LBU", 8, 10, 0x100))
+    p.emit(enc_i("LBU", 9, 10, 0x100))
+    p.emit(enc_i("LBU", 11, 10, 0x100))
+    p.li20(12, 0xED).emit(enc_s("SB", 12, 10, 0))        # kbd LED cmd
+    p.li20(12, 0xF4).emit(enc_s("SB", 12, 10, 0x100))    # mouse enable
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_ps2_kbd_mouse", words=p.build(), input=b"",
+        ps2_kbd=bytes([0x1C, 0xF0, 0x1C]),
+        ps2_mouse=bytes([0x08, 0x05, 0xFB]), trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "ps2_kbd_tx_hex": "ed", "ps2_mouse_tx_hex": "f4",
+                  "regs": {1: 3, 2: 3, 3: 0x1C, 4: 0xF0, 5: 0x1C,
+                           6: 0, 7: 3, 8: 0x08, 9: 0x05, 11: 0xFB}}))
+
+    # 72. PS/2 overflow + control: 20 bytes into 16 FIFO, sticky
+    #     overflow W1C, reset FIFO, disable drops.  Trace-exact
+    #     (injection settled during NOP delay; disable/reset after).
+    p = Prog()
+    lui_base(p, 10, PS2_BASE)
+    for _ in range(60):
+        p.emit(NOP)
+    p.emit(enc_i("LD", 1, 10, 0x10))                     # 16
+    p.emit(enc_i("LD", 2, 10, 0x08))                     # 1|2|4=7
+    p.emit(enc_i("LBU", 3, 10, 0))                       # head 0
+    p.li20(12, 4).emit(enc_s("SD", 12, 10, 0x08))        # W1C ovf
+    p.emit(enc_i("LD", 4, 10, 0x08))                     # 3
+    p.li20(12, 3).emit(enc_s("SD", 12, 10, 0x20))        # reset fifo
+    p.emit(enc_i("LD", 5, 10, 0x10))                     # 0
+    p.emit(enc_i("LD", 6, 10, 0x20))                     # enable 1
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_ps2_overflow", words=p.build(), input=b"",
+        ps2_kbd=bytes(range(20)), trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 16, 2: 7, 3: 0, 4: 3, 5: 0, 6: 1}}))
+
+    # 73. PLIC sources 4/5: kbd+mouse RX-ready pend, claim highest
+    #     priority first, drain + complete silences.  Trace-exact.
+    p = Prog()
+    lui_base(p, 10, PS2_BASE)
+    lui_base(p, 11, PLIC_BASE)
+    for _ in range(40):
+        p.emit(NOP)
+    p.li20(12, 1).emit(enc_s("SD", 12, 10, 0x18))        # kbd irq en
+    p.li20(12, 1).emit(enc_s("SD", 12, 10, 0x118))       # mouse irq en
+    p.emit(enc_i("LD", 1, 11, PLIC_PENDING - PLIC_BASE))  # bits 4|5
+    p.li20(12, 3).emit(enc_s("SD", 12, 11,
+                             PLIC_PRIORITY[4] - PLIC_BASE))
+    p.li20(12, 5).emit(enc_s("SD", 12, 11,
+                             PLIC_PRIORITY[5] - PLIC_BASE))
+    p.li20(12, (1 << 4) | (1 << 5)).emit(
+        enc_s("SD", 12, 11, PLIC_ENABLE[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 2, 11, PLIC_CLAIM[0] - PLIC_BASE))  # 5 first
+    p.emit(enc_i("LBU", 3, 10, 0x100))                   # drain mouse
+    p.emit(enc_s("SD", 2, 11, PLIC_CLAIM[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 4, 11, PLIC_CLAIM[0] - PLIC_BASE))  # then 4
+    p.emit(enc_i("LBU", 5, 10, 0))                       # drain kbd
+    p.emit(enc_s("SD", 4, 11, PLIC_CLAIM[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 6, 11, PLIC_PENDING - PLIC_BASE))  # 0
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_ps2_irq_plic", words=p.build(), input=b"",
+        ps2_kbd=bytes([0x1C]), ps2_mouse=bytes([0x08]),
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: (1 << 4) | (1 << 5), 2: 5, 3: 0x08,
+                           4: 4, 5: 0x1C, 6: 0}}))
+
+    # 74. PS/2 MMIO faults precise: count store RO, undefined
+    #     offset, vector data access.  Trace-exact dispatch.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 160).emit(csrrw(0, "sstatus", 2))
+    lui_base(p, 10, PS2_BASE)
+    p.emit(enc_s("SD", 5, 10, 0x10))                     # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_i("LD", 3, 10, 0x28))                     # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.emit(enc_vld(1, 10, 0))                            # vector: 5
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_ps2_mmio_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 4, 21: 3, 22: 7}}))
+
     return progs
 
 
@@ -2939,12 +3056,15 @@ def random_soc_program(rng, n_instr=120):
     p = Prog()
     # Bases: r26 SD, r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM,
     # r27 scratch.
-    for rd, base in ((26, SD_BASE), (28, GPIO_BASE), (29, PLIC_BASE),
-                     (30, TIMER_BASE), (31, BOOTROM_BASE)):
+    for rd, base in ((25, PS2_BASE), (26, SD_BASE), (28, GPIO_BASE),
+                     (29, PLIC_BASE), (30, TIMER_BASE),
+                     (31, BOOTROM_BASE)):
         p.emit(enc_u("LUI", rd, base >> 12))
     p.li20(27, 0x10000)
     for r in range(1, 16):
         p.li20(r, rng.randint(-1000, 1000))
+    for _ in range(80):      # PS/2 injection (1 byte/cycle) settles
+        p.emit(NOP)
     gpio_rw = [GPIO_OUT, GPIO_OE, GPIO_IRQ_MASK]
     gpio_ro = [GPIO_IN, GPIO_IRQ_STATUS]
     for _ in range(n_instr):
@@ -2960,13 +3080,13 @@ def random_soc_program(rng, n_instr=120):
         elif kind < 0.32:                     # PLIC config
             sub = rng.random()
             if sub < 0.4:
-                src = rng.randint(1, 3)
+                src = rng.randint(1, 5)
                 p.li20(16, rng.randint(0, 7))
                 p.emit(enc_s("SD", 16, 29,
                              PLIC_PRIORITY[src] - PLIC_BASE))
             elif sub < 0.7:
                 ctx = rng.randint(0, 1)
-                p.li20(16, rng.randint(0, 0b1110))
+                p.li20(16, rng.randint(0, 0b111110))
                 p.emit(enc_s("SD", 16, 29, PLIC_ENABLE[ctx] - PLIC_BASE))
             else:
                 ctx = rng.randint(0, 1)
@@ -2982,7 +3102,7 @@ def random_soc_program(rng, n_instr=120):
                 # unless this context holds it).
                 src_reg = rd if rng.random() < 0.8 else 16
                 if src_reg == 16:
-                    p.li20(16, rng.randint(0, 3))
+                    p.li20(16, rng.randint(0, 5))
                 p.emit(enc_s("SD", src_reg, 29,
                              PLIC_CLAIM[ctx] - PLIC_BASE))
         elif kind < 0.56:                     # timer registers
@@ -3019,7 +3139,27 @@ def random_soc_program(rng, n_instr=120):
                 p.emit(enc_i("LD", rd, 27, off))
         elif kind < 0.78:                     # sip / pending snapshot
             p.emit(csrrs(rd, "sip"))
-        elif kind < 0.90:                     # SD regs / buffer window
+        elif kind < 0.84:                     # PS/2 ports (6c)
+            port = rng.choice(PS2_PORTS)
+            off = port["data"] - PS2_BASE
+            sub = rng.random()
+            if sub < 0.4:
+                p.emit(enc_i("LBU", rd, 25, off))
+                p.emit(enc_i("LD", rng.randint(1, 15), 25, off + 0x10))
+            elif sub < 0.6:
+                p.emit(enc_i("LD", rd, 25, off + 8))
+            elif sub < 0.75:
+                p.li20(16, rng.randint(0, 1))
+                p.emit(enc_s("SD", 16, 25, off + 0x18))
+                p.emit(enc_i("LD", rd, 29, PLIC_PENDING - PLIC_BASE))
+            elif sub < 0.9:
+                p.li20(16, rng.randint(0, 0xFF))
+                p.emit(enc_s("SB", 16, 25, off))
+            else:
+                p.li20(16, rng.choice([0, 4]))
+                p.emit(enc_s("SD", 16, 25, off + 8))   # W1C overflow
+                p.emit(enc_i("LD", rd, 25, off + 8))
+        elif kind < 0.92:                     # SD regs / buffer window
             sub = rng.random()
             if sub < 0.35:                    # buffer word write/read
                 off = rng.randrange(0, 512 // 8) * 8
@@ -3051,7 +3191,7 @@ def random_soc_program(rng, n_instr=120):
                 p.emit(enc_i("LD", rd, 26,
                              rng.choice([SD_STATUS, SD_CAPACITY,
                                          SD_CLK_DIV]) - SD_BASE))
-        elif kind < 0.96:                     # SD command + settle
+        elif kind < 0.97:                     # SD command + settle
             cmd = rng.choice([1, 2, 2, 3, 3, 0, 7])
             if cmd in (2, 3):
                 p.li20(16, rng.choice([rng.randint(0, 7),
@@ -3079,7 +3219,8 @@ def random_soc_program(rng, n_instr=120):
 
 
 def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
-                 sd_present=True, sd_blocks=1024):
+                 sd_present=True, sd_blocks=1024,
+                 ps2_kbd=b"", ps2_mouse=b""):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
     in the same convention the RTL trace file uses.  With dispatch,
@@ -3087,7 +3228,8 @@ def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0,
     trap is not a commit, so it adds no trace entry."""
     cpu = F64(mem_size=262144, dispatch_traps=dispatch,
               uart_in=uart_in, gpio_in=gpio_in,
-              sd_present=sd_present, sd_blocks=sd_blocks)
+              sd_present=sd_present, sd_blocks=sd_blocks,
+              ps2_kbd_in=ps2_kbd, ps2_mouse_in=ps2_mouse)
     cpu.load_program(words)
     trace = []
     for _ in range(1000000):
@@ -3137,7 +3279,9 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
             json.dumps(prog["expected"], indent=2) + "\n")
         result = ghdl.run(prog["words"], prog["input"],
                           max_cycles=prog.get("max_cycles", 100000),
-                          generics=prog.get("generics"))
+                          generics=prog.get("generics"),
+                          ps2_kbd=prog.get("ps2_kbd", b""),
+                          ps2_mouse=prog.get("ps2_mouse", b""))
         errors = check_expected(result, prog["expected"])
         if prog.get("trace_golden") or prog.get("trace_dispatch"):
             _, gold = golden_trace(
@@ -3147,7 +3291,9 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
                 sd_present=bool((prog.get("generics") or {})
                                 .get("SD_PRESENT", 1)),
                 sd_blocks=(prog.get("generics") or {})
-                .get("SD_BLOCKS", 1024))
+                .get("SD_BLOCKS", 1024),
+                ps2_kbd=prog.get("ps2_kbd", b""),
+                ps2_mouse=prog.get("ps2_mouse", b""))
             errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
@@ -3212,9 +3358,15 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
     for seed in range(1, n_soc + 1):
         rng = random.Random(0xF64_6000 + seed)
         words = random_soc_program(rng)
-        cpu, gold = golden_trace(words, uart_in=b"Q", gpio_in=0xA5)
-        result = ghdl.run(words, b"Q", max_cycles=600000,
-                          generics={"GPIO_IN": 0xA5})
+        cpu, gold = golden_trace(
+            words, uart_in=b"Q", gpio_in=0xA5,
+            ps2_kbd=bytes([0x1C, 0xF0, 0x1C, 0x32, 0xF0, 0x32, 0x5A, 0xF0]),
+            ps2_mouse=bytes([0x08, 0x05, 0xFB, 0x09, 0xFF, 0x02]))
+        result = ghdl.run(
+            words, b"Q", max_cycles=600000,
+            generics={"GPIO_IN": 0xA5},
+            ps2_kbd=bytes([0x1C, 0xF0, 0x1C, 0x32, 0xF0, 0x32, 0x5A, 0xF0]),
+            ps2_mouse=bytes([0x08, 0x05, 0xFB, 0x09, 0xFF, 0x02]))
         errors = trace_errors(result["trace"], gold)
         soc_commits += len(gold)
         if result["halted"] != 1:
@@ -3224,6 +3376,13 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
             if result["regs"][r] != cpu.regs[r]:
                 errors.append(f"r{r}: rtl {result['regs'][r]:#018x} "
                               f"golden {cpu.regs[r]:#018x}")
+        if result["ps2_kbd_tx"] != bytes(cpu.ps2_out[0]) \
+                or result["ps2_mouse_tx"] != bytes(cpu.ps2_out[1]):
+            errors.append(
+                f"ps2 tx rtl kbd={result['ps2_kbd_tx'].hex()} "
+                f"mouse={result['ps2_mouse_tx'].hex()}, golden "
+                f"kbd={bytes(cpu.ps2_out[0]).hex()} "
+                f"mouse={bytes(cpu.ps2_out[1]).hex()}")
         if result["gpio_out"] != cpu.gpio_out \
                 or result["gpio_oe"] != cpu.gpio_oe:
             errors.append(f"gpio rtl out={result['gpio_out']:#x} "

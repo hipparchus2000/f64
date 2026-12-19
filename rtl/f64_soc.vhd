@@ -1,10 +1,10 @@
--- f64 Stage 6a/6b SoC slice (simulation): timer/RTC, GPIO, PLIC-like
+-- f64 Stage 6a/6b/6c SoC slice (simulation): timer/RTC, GPIO, PLIC-like
 -- external interrupt controller, boot-ROM header stub and (6b) an
 -- SD-over-SPI controller, alongside the existing UART (whose RX/TX
 -- queue stays in the testbench; only its RX-ready level enters here
 -- as PLIC source 1).
 --
--- Map and semantics are DECISIONS #17/#19, mirrored by the golden
+-- Map and semantics are DECISIONS #17/#19/#20, mirrored by the golden
 -- model (golden/f64_model.py soc_register/_soc_read/_soc_write) and
 -- decoded for trap purposes in rtl/f64_core.vhd
 -- (mmio_load_ok/mmio_store_ok):
@@ -25,6 +25,12 @@
 --                      ignored.  The golden model completes
 --                      commands functionally, so BUSY duration is
 --                      timing-dependent like mtime (DECISIONS #19).
+--   0x10006000 PS/2    keyboard port +0x000, mouse +0x100, each
+--                      DATA(pop/TX)/STATUS/COUNT/IRQ_ENABLE/CONTROL,
+--                      16-byte RX FIFO, overflow sticky W1C,
+--                      PLIC sources 4/5 = irq_enable & RX-ready
+--                      (DECISIONS #20; wire protocol FPGA-stage,
+--                      simulation injects bytes on rx_valid/data)
 --   0x0F000000 boot ROM header stub (read-only, fetch faults in core)
 --
 -- Registers are 8-byte slots; the core only drives this bus for a
@@ -75,7 +81,16 @@ entity f64_soc is
     sd_cs_n : out std_logic;
     sd_sck  : out std_logic;
     sd_mosi : out std_logic;
-    sd_miso : in std_logic
+    sd_miso : in std_logic;
+    -- PS/2 byte injection (TB/device model) + host TX capture
+    ps2_kbd_rx_data  : in std_logic_vector(7 downto 0);
+    ps2_kbd_rx_valid : in std_logic;
+    ps2_mouse_rx_data  : in std_logic_vector(7 downto 0);
+    ps2_mouse_rx_valid : in std_logic;
+    ps2_kbd_tx_data  : out std_logic_vector(7 downto 0);
+    ps2_kbd_tx_valid : out std_logic;
+    ps2_mouse_tx_data  : out std_logic_vector(7 downto 0);
+    ps2_mouse_tx_valid : out std_logic
   );
 end entity f64_soc;
 
@@ -94,6 +109,7 @@ architecture rtl of f64_soc is
   constant GPIO_BASE    : u64 := x"0000000010002000";
   constant PLIC_BASE    : u64 := x"0000000010003000";
   constant SD_BASE      : u64 := x"0000000010005000";
+  constant PS2_BASE     : u64 := x"0000000010006000";
   constant BOOTROM_BASE : u64 := x"000000000F000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
@@ -158,6 +174,18 @@ architecture rtl of f64_soc is
   signal sd_r1_r       : unsigned(7 downto 0) := (others => '1');
   signal sd_last_cmd_r : unsigned(7 downto 0) := (others => '0');
   signal sd_buf_r      : sd_buf_t := (others => (others => '0'));
+  -- Stage 6c PS/2 FIFOs (DECISIONS #20): 2 ports x 16 bytes.
+  type ps2_fifo_t is array (0 to 1, 0 to 15) of unsigned(7 downto 0);
+  type ps2_cnt_t is array (0 to 1) of natural range 0 to 16;
+  signal ps2_fifo_r : ps2_fifo_t := (others => (others => (others => '0')));
+  signal ps2_head_r : ps2_cnt_t := (others => 0);
+  signal ps2_tail_r : ps2_cnt_t := (others => 0);
+  signal ps2_cnt_r  : ps2_cnt_t := (others => 0);
+  signal ps2_ovf_r  : std_logic_vector(1 downto 0) := (others => '0');
+  signal ps2_irq_en_r : std_logic_vector(1 downto 0) := (others => '0');
+  signal ps2_en_r   : std_logic_vector(1 downto 0) := (others => '1');
+  signal ps2_tx_data_r : ps2_fifo_t := (others => (others => (others => '0')));
+  signal ps2_tx_valid_r : std_logic_vector(1 downto 0) := (others => '0');
 
   -- SD command CRC7 (poly x^7+x^3+1) over the 5 command bytes.
   function sd_crc7(cmd : unsigned(7 downto 0); arg : u32)
@@ -244,6 +272,10 @@ begin
   sd_cs_n <= sd_cs_r;
   sd_sck  <= sd_sck_r;
   sd_mosi <= sd_mosi_r;
+  ps2_kbd_tx_data <= std_logic_vector(ps2_tx_data_r(0, 0));
+  ps2_mouse_tx_data <= std_logic_vector(ps2_tx_data_r(1, 0));
+  ps2_kbd_tx_valid <= ps2_tx_valid_r(0);
+  ps2_mouse_tx_valid <= ps2_tx_valid_r(1);
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
 
@@ -276,6 +308,14 @@ begin
     if sd_irq_en_r(0) = '1' and sd_done_r = '1'
        and claimed_r(3) = -1 then
       pending_v(3) := '1';
+    end if;
+    if ps2_irq_en_r(0) = '1' and ps2_cnt_r(0) > 0
+       and claimed_r(4) = -1 then
+      pending_v(4) := '1';
+    end if;
+    if ps2_irq_en_r(1) = '1' and ps2_cnt_r(1) > 0
+       and claimed_r(5) = -1 then
+      pending_v(5) := '1';
     end if;
 
     -- Claim candidate per context: highest priority above threshold
@@ -371,6 +411,25 @@ begin
           rdata_v(i * 8 + 7 downto i * 8) := sd_buf_r(ctx_v + i);
         end if;
       end loop;
+    elsif addr = PS2_BASE or addr = PS2_BASE + 16#100# then
+      ctx_v := 0; if addr = PS2_BASE + 16#100# then ctx_v := 1; end if;
+      if ps2_cnt_r(ctx_v) > 0 then
+        rdata_v := resize(ps2_fifo_r(ctx_v, ps2_head_r(ctx_v) mod 16), 64);
+      end if;
+    elsif addr = PS2_BASE + 8 or addr = PS2_BASE + 16#108# then
+      ctx_v := 0; if addr = PS2_BASE + 16#108# then ctx_v := 1; end if;
+      rdata_v := to_unsigned(2, 64);
+      if ps2_cnt_r(ctx_v) > 0 then rdata_v(0) := '1'; end if;
+      rdata_v(2) := ps2_ovf_r(ctx_v);
+    elsif addr = PS2_BASE + 16#10# or addr = PS2_BASE + 16#110# then
+      ctx_v := 0; if addr = PS2_BASE + 16#110# then ctx_v := 1; end if;
+      rdata_v := to_unsigned(ps2_cnt_r(ctx_v), 64);
+    elsif addr = PS2_BASE + 16#18# or addr = PS2_BASE + 16#118# then
+      ctx_v := 0; if addr = PS2_BASE + 16#118# then ctx_v := 1; end if;
+      if ps2_irq_en_r(ctx_v) = '1' then rdata_v := to_unsigned(1, 64); end if;
+    elsif addr = PS2_BASE + 16#20# or addr = PS2_BASE + 16#120# then
+      ctx_v := 0; if addr = PS2_BASE + 16#120# then ctx_v := 1; end if;
+      if ps2_en_r(ctx_v) = '1' then rdata_v := to_unsigned(1, 64); end if;
     else
       hit_v := false;
     end if;
@@ -422,11 +481,52 @@ begin
         sd_r1_r <= (others => '1');
         sd_last_cmd_r <= (others => '0');
         sd_buf_r <= (others => (others => '0'));
+        ps2_head_r <= (others => 0); ps2_tail_r <= (others => 0);
+        ps2_cnt_r <= (others => 0); ps2_ovf_r <= (others => '0');
+        ps2_irq_en_r <= (others => '0'); ps2_en_r <= (others => '1');
+        ps2_tx_valid_r <= (others => '0');
       else
         mtime_r <= mtime_r + 1;          -- write below overrides
         addr := unsigned(bus_addr);
         wdata := unsigned(bus_wdata);
         size := to_integer(unsigned(bus_size));
+        ps2_tx_valid_r <= (others => '0');
+        -- PS/2 RX injection (device/TB): drop+overflow when full
+        -- or disabled, mirroring the golden model.
+        if ps2_kbd_rx_valid = '1' and ps2_en_r(0) = '1' then
+          if ps2_cnt_r(0) = 16 then ps2_ovf_r(0) <= '1';
+          else
+            ps2_fifo_r(0, ps2_tail_r(0) mod 16)
+              <= unsigned(ps2_kbd_rx_data);
+            ps2_tail_r(0) <= (ps2_tail_r(0) + 1) mod 16;
+            ps2_cnt_r(0) <= ps2_cnt_r(0) + 1;
+          end if;
+        end if;
+        if ps2_mouse_rx_valid = '1' and ps2_en_r(1) = '1' then
+          if ps2_cnt_r(1) = 16 then ps2_ovf_r(1) <= '1';
+          else
+            ps2_fifo_r(1, ps2_tail_r(1) mod 16)
+              <= unsigned(ps2_mouse_rx_data);
+            ps2_tail_r(1) <= (ps2_tail_r(1) + 1) mod 16;
+            ps2_cnt_r(1) <= ps2_cnt_r(1) + 1;
+          end if;
+        end if;
+        -- PS/2 DATA load committing: pop FIFO head.
+        if bus_re = '1' and (addr = PS2_BASE
+                             or addr = PS2_BASE + 16#100#) then
+          ctx_v := 0;
+          if addr = PS2_BASE + 16#100# then ctx_v := 1; end if;
+          if ps2_cnt_r(ctx_v) > 0 then
+            ps2_head_r(ctx_v) <= (ps2_head_r(ctx_v) + 1) mod 16;
+            -- RX injection same cycle to same port nets out.
+            if not ((ctx_v = 0 and ps2_kbd_rx_valid = '1'
+                     and ps2_en_r(0) = '1' and ps2_cnt_r(0) < 16)
+                    or (ctx_v = 1 and ps2_mouse_rx_valid = '1'
+                        and ps2_en_r(1) = '1' and ps2_cnt_r(1) < 16)) then
+              ps2_cnt_r(ctx_v) <= ps2_cnt_r(ctx_v) - 1;
+            end if;
+          end if;
+        end if;
 
         if bus_re = '1'
            and reg_slot(addr, PLIC_BASE + 16#1000#, 0, 16#F0#)
@@ -536,6 +636,31 @@ begin
           elsif addr = SD_BASE + 16#28# then
             if sd_state_r = SD_IDLE then     -- ignored while BUSY
               sd_clk_div_r <= merge32(sd_clk_div_r, wdata, size);
+            end if;
+          elsif addr = PS2_BASE or addr = PS2_BASE + 16#100# then
+            ctx_v := 0;
+            if addr = PS2_BASE + 16#100# then ctx_v := 1; end if;
+            ps2_tx_data_r(ctx_v, 0) <= masked64(wdata, size)(7 downto 0);
+            ps2_tx_valid_r(ctx_v) <= '1';
+          elsif addr = PS2_BASE + 8 or addr = PS2_BASE + 16#108# then
+            ctx_v := 0;
+            if addr = PS2_BASE + 16#108# then ctx_v := 1; end if;
+            if masked64(wdata, size)(2) = '1' then
+              ps2_ovf_r(ctx_v) <= '0';
+            end if;
+          elsif addr = PS2_BASE + 16#18#
+                or addr = PS2_BASE + 16#118# then
+            ctx_v := 0;
+            if addr = PS2_BASE + 16#118# then ctx_v := 1; end if;
+            ps2_irq_en_r(ctx_v) <= wdata(0);
+          elsif addr = PS2_BASE + 16#20#
+                or addr = PS2_BASE + 16#120# then
+            ctx_v := 0;
+            if addr = PS2_BASE + 16#120# then ctx_v := 1; end if;
+            ps2_en_r(ctx_v) <= wdata(0);
+            if wdata(1) = '1' or wdata(0) = '0' then
+              ps2_head_r(ctx_v) <= 0; ps2_tail_r(ctx_v) <= 0;
+              ps2_cnt_r(ctx_v) <= 0; ps2_ovf_r(ctx_v) <= '0';
             end if;
           elsif addr >= SD_BASE + 16#200#
                 and addr < SD_BASE + 16#400# then

@@ -145,14 +145,14 @@ freezes it.
   hardware); trapping `fcvt` is bounds-checked in ISLE;
   ceil/floor/trunc/nearest go via an fcvt round-trip.
 - Callee-saved `v16`–`v23` are saved/restored **low-64 only**
-  (FSD/FLD), and FLD zeroes bits [127:64]. So a 128-bit vector in
-  `v16`–`v23` does **not** survive a call to a scalar-FP callee
-  that allocates that register. **OPEN, Jeff decision for the
-  vector slice:** save the full 128 bits in every prologue that
-  touches `v16`–`v23` (cost: wider saves for scalar code), or
-  declare the upper halves caller-saved (cost: vector code spills
-  around calls), or split the callee-saved set. Until decided,
-  vector code must treat [127:64] of `v16`–`v23` as caller-saved.
+  (FSD/FLD) by scalar-FP code, and FLD zeroes bits [127:64].
+  **Decided (Jeff, 19 Dec 2026): full 128-bit saves in
+  vector-aware code** — scalar-only functions keep low-64 saves,
+  functions using vector registers save `v16`–`v23` full-width,
+  and the ABI is `v16`–`v23` fully callee-saved. Queued for the
+  vector slice (not implemented in slice 3, which does not touch
+  it); until implemented, vector code must treat [127:64] of
+  `v16`–`v23` as caller-saved.
 - Gate 2 passed 19 Dec 2026: CLIF Leibniz pi (1000 terms, exact
   bits 0x40091fef0a9265eb), Mandelbrot escape count 16 with fcmp
   branch, f32 add + promote, fcvt, FMA helper with ten FP values
@@ -196,9 +196,12 @@ unit tests (whole-program byte-exact is not claimed: regalloc and
 prologue differ). Backend fork local commits: wasmtime 2580137,
 target-lexicon 4bd7365, gate harness in f64-toolchain/gate/.
 
-No GOT, no PLT, no TLS relocations. **UNFROZEN:** ELF `e_machine`
-value and `R_F64_*` numbering — needed only when ELF output lands;
-flat binary carries the names above in its symbol/reloc table.
+No GOT, no PLT, no TLS relocations. ELF output landed in slice 3
+with interim values, still **UNFROZEN**: `e_machine` borrows
+EM_RISCV (object crate has no f64 variant and its Unknown is
+unimplemented on write), `R_F64_CALL_FAR = 0xF640`,
+`R_F64_AUIPC_PAIR = 0xF641` (private range), Abs64 spelled
+R_RISCV_64 (2). The flat linker ignores `e_machine`.
 
 ## 6. Boot contract
 
@@ -238,10 +241,11 @@ Compiled code may assume, on entry to the first compiled function:
 
 LR/SC/AMO are specified (ISA §5, opcodes 0x48–0x4A) but **trap
 illegal today**; they are not implemented in model or RTL. Rust
-`core`/`alloc` need atomics. Interim slice-1/3 rule: atomic
-operations lower to plain load/store plus `FENCE`, correct only
-single-core with no preemption inside the sequence, and every such
-lowering site is flagged in code comments as interim. **LR/SC/AMO
+`core`/`alloc` need atomics. Interim lowering **implemented in
+slice 3** (backend ISLE, flagged INTERIM): atomic load/store are
+fence + plain load/store; RMW and CAS are plain
+load/compute/store mask-select sequences. Correct only
+single-core with no preemption inside the sequence. **LR/SC/AMO
 must be implemented in golden model + RTL before `alloc` is
 claimed.** No LenaOS compile claim rests on the interim lowering.
 
@@ -255,8 +259,45 @@ claimed.** No LenaOS compile claim rests on the interim lowering.
 - Slice 2: scalar FP + `mem*` — **done 19 Dec 2026** (gate 2
   above; FP/vector share one arg counter and regalloc class, §2/§4a).
 - Slice 3: `rustc_codegen_cranelift` fork + custom target spec +
-  `compiler_builtins`; gate is `no_std` Rust hello. LenaOS
-  compiling is a separate programme beyond slice 3.
+  `compiler_builtins`; gate is `no_std` Rust hello — **done
+  19 Dec 2026** (below). LenaOS compiling is a separate
+  programme beyond slice 3.
+
+### Slice 3 state (19 Dec 2026)
+
+- Backend rebased Wasmtime v49.0.7 → **v51.0.2** (codegen
+  0.138.2) in `f64-toolchain/wasmtime51` to match cg_clif at
+  rust nightly 1.103.0 (f80689d74, 18 Dec 2026); 24 backend
+  tests pass, gates 1+2 re-pass on the rebased backend.
+- cg_clif forked from rust-lang/rust at the nightly commit into
+  `f64-toolchain/cg_clif-fork` (personal fork, no upstream
+  intent), path-patched to wasmtime51 + target-lexicon fork,
+  built as a codegen-backend dylib with nightly rustc-dev.
+- **rustc cannot name arch `f64` yet**: canonical
+  `f64-unknown-none.json` parses, but LLVM subtarget creation
+  fails and, with an riscv64 llvm-target probe, core ICEs in
+  `rustc_target::callconv` ("no lowering implemented for f64").
+  Proper arch needs a rustc fork (callconv arm + LLVM skip).
+  Interim slice-3 route: riscv64-shaped target JSON
+  (`f64-riscvshape.json`, arch/llvm-target riscv64, lp64d) with
+  `CG_CLIF_F64=1` selecting the f64 ISA in cg_clif (PIC/TLS off,
+  f16/f128 unreliable). `target_arch` therefore reports
+  riscv64 to cfg — a known interim masquerade at the rustc
+  level only; the backend triple is proper
+  `f64-unknown-linux-gnu` (ELF format; OS name is a lexicon
+  spelling, no Linux ABI is used).
+- `core` + `compiler_builtins` 0.1.160 build via `-Z build-std`
+  through the f64 backend (interim atomics above; byte-safe
+  mem* from compiler_builtins). Hello gate: flat-linked by
+  `hello/flat_link.py` (GC from `_start`, boot stub sp/FS/call/
+  ebreak), golden model UART "Hello from Rust on f64!\n",
+  ebreak, instret 428. Honest scope: release hello is small
+  enough that core/compiler_builtins sections GC away; they are
+  proven to compile through the backend, not yet to link/run.
+- Programme sequence (Jeff, 19 Dec 2026): slice 3 → atomics
+  LR/SC/AMO → `alloc` → BSP → Stage 6 remainder → LenaOS
+  compiling → **pause before the inference accelerator** until
+  Jeff says go.
 
 ## 10. Decisions needing Jeff
 
@@ -268,6 +309,8 @@ claimed.** No LenaOS compile claim rests on the interim lowering.
    interim lowering only for hello).
 5. Fork pin/rebase appetite: Wasmtime release pin vs tracking main
    (slice 1 pins a release; rebase cadence is Jeff's call).
-6. Vector upper-half callee-save (§4a): full 128-bit saves vs
-   upper halves caller-saved vs split set — needed before the
-   vector slice, not before slice 3.
+6. ~~Vector upper-half callee-save~~ — decided 19 Dec 2026:
+   full 128-bit saves in vector-aware code (§4a), queued for
+   the vector slice.
+7. Proper arch `f64` in rustc (callconv + LLVM skip, a rustc
+   fork) vs continuing the riscv64-shaped interim target.

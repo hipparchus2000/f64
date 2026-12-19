@@ -56,8 +56,13 @@
 -- through the D-cache, SFENCE.VMA flush-all, U/SUM/MXR rules, A/D
 -- fault-to-OS, PMP on the physical address (DECISIONS #16).
 -- Honest scope: atomics/crypto trap illegal (later stages).
--- Stage-1 SoC map decoded in-core: RAM [0, 256 KiB), UART data
--- 0x10000000, UART status 0x10000008; everything else faults.
+-- SoC map decoded in-core (DECISIONS #10/#17): RAM [0, 256 KiB),
+-- UART 0x10000000, timer 0x10001000, GPIO 0x10002000, PLIC
+-- 0x10003000, boot-ROM header stub 0x0F000000; everything else
+-- faults.  The peripherals themselves live in rtl/f64_soc.vhd
+-- (UART queue in the testbench); the core only decodes which
+-- addresses are loadable/storable MMIO so traps are precise and
+-- side effects serialise at commit, as for the UART.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -110,6 +115,59 @@ architecture rtl of f64_core is
   constant RAM_SIZE   : natural := 262144;             -- 256 KiB
   constant UART_DATA  : u64 := x"0000000010000000";
   constant UART_STAT  : u64 := x"0000000010000008";
+  -- Stage 6a SoC bases (DECISIONS #17; golden model soc_register).
+  constant TIMER_BASE : u64 := x"0000000010001000";
+  constant GPIO_BASE  : u64 := x"0000000010002000";
+  constant PLIC_BASE  : u64 := x"0000000010003000";
+  constant BOOTROM_BASE : u64 := x"000000000F000000";
+
+  -- True when addr is an 8-byte-slot register at base+off for some
+  -- off in [lo, hi] stepping by 8 (exact register base only).
+  function reg_slot(addr : u64; base : u64; lo : natural; hi : natural)
+    return boolean is
+    variable off : u64;
+  begin
+    if addr < base then return false; end if;
+    off := addr - base;
+    return off >= to_unsigned(lo, 64) and off <= to_unsigned(hi, 64)
+       and off(2 downto 0) = "000";
+  end function;
+
+  -- Loadable MMIO registers (read-only included, write-only excluded).
+  function mmio_load_ok(addr : u64) return boolean is
+  begin
+    return addr = UART_DATA or addr = UART_STAT
+      or reg_slot(addr, BOOTROM_BASE, 16#00#, 16#38#)      -- header
+      or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
+      or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)        -- msip[0..3]
+      or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)        -- mtimecmp
+      or reg_slot(addr, GPIO_BASE, 16#00#, 16#20#)         -- out..status
+      or reg_slot(addr, PLIC_BASE, 16#000#, 16#0F8#)       -- priorities
+      or addr = PLIC_BASE + 16#100#                        -- pending
+      or (reg_slot(addr, PLIC_BASE + 16#1000#, 0, 16#F0#)  -- contexts
+          and (addr(5 downto 0) = "000000"                 -- enable
+               or addr(5 downto 0) = "001000"              -- threshold
+               or addr(5 downto 0) = "010000"));           -- claim
+  end function;
+
+  -- Storable MMIO registers (write-only included, read-only excluded:
+  -- a store to UART status / GPIO IN / PLIC pending / boot ROM faults,
+  -- matching the golden model).
+  function mmio_store_ok(addr : u64) return boolean is
+  begin
+    return addr = UART_DATA
+      or addr = TIMER_BASE                                 -- mtime
+      or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)
+      or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)
+      or addr = GPIO_BASE or addr = GPIO_BASE + 8          -- out/oe
+      or addr = GPIO_BASE + 16#18#                         -- irq_mask
+      or addr = GPIO_BASE + 16#28# or addr = GPIO_BASE + 16#30#
+      or (reg_slot(addr, PLIC_BASE, 16#008#, 16#0F8#))     -- priority[1..]
+      or (reg_slot(addr, PLIC_BASE + 16#1000#, 0, 16#F0#)
+          and (addr(5 downto 0) = "000000"
+               or addr(5 downto 0) = "001000"
+               or addr(5 downto 0) = "010000"));           -- complete
+  end function;
 
   constant ROB_N : natural := 96;
   constant IQ_N  : natural := 32;
@@ -2976,7 +3034,7 @@ begin
         rob_v(ri).addr := addr;
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
-                  or addr = UART_DATA or addr = UART_STAT;
+                  or mmio_load_ok(addr);
         if op = 16#38# then
           -- VLD: masked-off byte lanes do not fault; no vector MMIO.
           pmp_bad := false;
@@ -3148,7 +3206,7 @@ begin
         rob_v(ri).addr := addr;
         bus_ok := (addr + to_unsigned(size, 64)
                      <= to_unsigned(RAM_SIZE, 64))
-                  or addr = UART_DATA or addr = UART_STAT;
+                  or mmio_store_ok(addr);
         if op = 16#39# then
           -- VST: masked-off byte lanes do not fault; no vector MMIO.
           pmp_bad := false;
@@ -3651,7 +3709,12 @@ begin
             wakeup(rob_head_v, rob_v(rob_head_v).result);
           end if;
           commit_pop;
-          committed_v := 1;
+          -- No second commit this cycle: the SoC side effect lands
+          -- at this cycle's closing edge, so a younger instruction
+          -- (e.g. a CSR sip read, WFI, or an interrupt check against
+          -- the new pin levels) must observe it from the next cycle,
+          -- exactly as program order requires.
+          committed_v := 2;
           mmio_inflight_v := false;
         end if;
 

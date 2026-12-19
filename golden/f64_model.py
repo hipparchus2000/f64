@@ -14,7 +14,13 @@ the subset defined in ../docs/F64-ISA.md and ../docs/DECISIONS.md:
                 interrupt dispatch to stvec, PMP (8 regions, TOR/NAPOT),
                 timer/software/external interrupts, CSR file (incl.
                 stimecmp, pmpcfg0/pmpaddr0-7, sarch), UART MMIO at
-                0x10000000, precise traps for illegal instruction /
+                0x10000000 plus (Stage 6a, 19 Dec 2026) the SoC slice:
+                timer/RTC (mtime/mtimecmp/msip per hart), GPIO and a
+                PLIC-like external interrupt controller (priorities,
+                per-context enables/thresholds, claim/complete; four
+                contexts shaped, hart 0 wired) and a boot-ROM header
+                stub (DECISIONS #17), precise traps for illegal
+                instruction /
                 misaligned access / access fault / PMP fault, and
                 (Stage 4a, 18 Dec 2026) scalar IEEE 754 binary32/
                 binary64 FP: FLW/FLD/FSW/FSD, FADD/FSUB/FMUL/FDIV/
@@ -202,10 +208,96 @@ FUNCT_V_I = {
 MASK128 = (1 << 128) - 1
 
 # Stage 1 boot / MMIO map (docs/DECISIONS.md #10): reset PC 0, RAM at 0,
-# UART data (TX write / RX read) and status.  Board/DDR map is deferred.
+# UART data (TX write / RX read) and status.
 UART_BASE = 0x10000000
 UART_DATA = 0x10000000    # store: TX byte (low byte); load: RX byte, consumed
 UART_STATUS = 0x10000008  # load: bit0 RX-ready, bit1 TX-ready (always 1)
+
+# Stage 6a SoC map (docs/DECISIONS.md #17, flagged for Jeff): simulation
+# slice of masterplan Stage 6 -- timer/RTC, GPIO and a multicore-shaped
+# PLIC-like external interrupt controller alongside the UART, plus a
+# boot-ROM header stub.  Each peripheral owns a 4 KiB page (PLIC two:
+# sources, then per-context blocks); registers are 8-byte slots and an
+# access must land exactly on a register base (size 1/2/4/8, naturally
+# aligned).  Loads return the low bytes of the register; stores merge
+# the low bytes into it (UART data and GPIO set/clear excepted, below).
+# Read-only registers fault on store, write-only on load, undefined
+# offsets fault, and there is no vector MMIO.  Four harts/contexts are
+# shaped in the map; only hart/context 0 is wired to a core.
+SOC_BASE = 0x10000000
+TIMER_BASE = 0x10001000
+MTIME = TIMER_BASE + 0x00        # RW64, ticks every cycle (model: step)
+MTIME_FREQ = TIMER_BASE + 0x08   # RO64, nominal ticks/second (see #17)
+MSIP = [TIMER_BASE + 0x10 + 8 * h for h in range(4)]        # RW bit0
+MTIMECMP = [TIMER_BASE + 0x40 + 8 * h for h in range(4)]    # RW64, ~0 reset
+MTIME_FREQ_HZ = 10_000_000
+GPIO_BASE = 0x10002000
+GPIO_OUT = GPIO_BASE + 0x00      # RW32 LED/output latch
+GPIO_OE = GPIO_BASE + 0x08       # RW32 1 = pin driven from OUT
+GPIO_IN = GPIO_BASE + 0x10       # RO32 pin levels (OUT if OE else input)
+GPIO_IRQ_MASK = GPIO_BASE + 0x18     # RW32
+GPIO_IRQ_STATUS = GPIO_BASE + 0x20   # RO32 = IN & IRQ_MASK
+GPIO_OUT_SET = GPIO_BASE + 0x28      # WO32 atomic set
+GPIO_OUT_CLEAR = GPIO_BASE + 0x30    # WO32 atomic clear
+PLIC_BASE = 0x10003000
+PLIC_PRIORITY = [PLIC_BASE + 8 * i for i in range(32)]  # [0] RO 0, RW 3-bit
+PLIC_PENDING = PLIC_BASE + 0x100                     # RO32, bit per source
+PLIC_CTX = [PLIC_BASE + 0x1000 + 0x40 * c for c in range(4)]
+PLIC_ENABLE = [base + 0x00 for base in PLIC_CTX]     # RW32, bit0 reads 0
+PLIC_THRESHOLD = [base + 0x08 for base in PLIC_CTX]  # RW 3-bit
+PLIC_CLAIM = [base + 0x10 for base in PLIC_CTX]      # load claim/store complete
+# PLIC source IDs (level-sensitive): 1 UART RX-ready, 2 GPIO IRQ.
+# 3..31 are reserved: priority storage exists, they never pend.
+PLIC_SRC_UART = 1
+PLIC_SRC_GPIO = 2
+# Boot-ROM stub: 64 KiB window reserved at 0x0F000000, header registers
+# only for now (no ROM image, fetch faults, reset still PC 0 in RAM --
+# the real ROM contents/reset vector are a board decision, #17).
+BOOTROM_BASE = 0x0F000000
+BOOTROM_SIZE = 0x10000
+BOOTROM_MAGIC = int.from_bytes(b"F64BOOT1", "little")
+BOOTROM_HEADER = {
+    BOOTROM_BASE + 0x00: BOOTROM_MAGIC,
+    BOOTROM_BASE + 0x08: 1,               # header version
+    BOOTROM_BASE + 0x10: BOOTROM_BASE,
+    BOOTROM_BASE + 0x18: BOOTROM_SIZE,
+    BOOTROM_BASE + 0x20: 0,               # RAM base
+    BOOTROM_BASE + 0x28: SOC_BASE,
+    BOOTROM_BASE + 0x30: 1,               # harts wired
+    BOOTROM_BASE + 0x38: 4,               # harts shaped in the map
+}
+
+
+def soc_register(pa):
+    """Decode a physical MMIO address -> (name, readable, writable)
+    or None.  Single statement of the Stage 6a map for the model; the
+    RTL core decode and rtl/f64_soc.vhd mirror it (DECISIONS #17)."""
+    if pa == UART_DATA:
+        return ("uart_data", True, True)
+    if pa == UART_STATUS:
+        return ("uart_status", True, False)
+    if pa in BOOTROM_HEADER:
+        return ("bootrom", True, False)
+    if pa == MTIME:
+        return ("mtime", True, True)
+    if pa == MTIME_FREQ:
+        return ("mtime_freq", True, False)
+    if pa in MSIP:
+        return ("msip", True, True)
+    if pa in MTIMECMP:
+        return ("mtimecmp", True, True)
+    if pa in (GPIO_OUT, GPIO_OE, GPIO_IRQ_MASK):
+        return ("gpio_rw", True, True)
+    if pa in (GPIO_IN, GPIO_IRQ_STATUS):
+        return ("gpio_ro", True, False)
+    if pa in (GPIO_OUT_SET, GPIO_OUT_CLEAR):
+        return ("gpio_wo", False, True)
+    if pa == PLIC_PRIORITY[0] or pa == PLIC_PENDING:
+        return ("plic_ro", True, False)
+    if pa in PLIC_PRIORITY[1:] or pa in PLIC_ENABLE \
+            or pa in PLIC_THRESHOLD or pa in PLIC_CLAIM:
+        return ("plic_rw", True, True)
+    return None
 
 # sstatus bits.  NOTE Stage 1 SPP encoding: SPP=1 means the previous mode
 # was U, SPP=0 means S (the opposite polarity to RISC-V; see DECISIONS.md).
@@ -798,11 +890,12 @@ class Trap(Exception):
 class F64:
     """Golden model.  Flat RAM at 0 plus UART MMIO; S/U modes, PMP,
     scalar FP (Stage 4a), 128-bit SIMD (Stage 4b), Sv39-style
-    paging/TLB (Stage 5), opt-in trap/interrupt dispatch.  No
+    paging/TLB (Stage 5), Stage 6a SoC (timer/GPIO/PLIC/boot-ROM
+    header, DECISIONS #17), opt-in trap/interrupt dispatch.  No
     atomics/crypto yet."""
 
     def __init__(self, mem_size=16 * 1024 * 1024, pc=0,
-                 dispatch_traps=False, uart_in=b""):
+                 dispatch_traps=False, uart_in=b"", gpio_in=0):
         self.mem = bytearray(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
@@ -838,6 +931,29 @@ class F64:
         # numbers (1/5/9).  The timer also pends when time >= stimecmp.
         self.pending_interrupts = set()
         self.trap_count = 0           # dispatched traps/interrupts
+        # Stage 6a SoC state (DECISIONS #17).  mtime ticks once per
+        # retired instruction in the model and once per clock in the
+        # RTL, so exact mtime values are timing-dependent and must
+        # not be compared across the two; expiry (mtime >= mtimecmp)
+        # and the compare registers are architectural.  CFREEZE does
+        # not stop mtime (it freezes the core counters, not the SoC).
+        self.mtime = 0
+        self.msip = [0] * 4
+        self.soc_mtimecmp = [MASK64] * 4   # reset to "never", as stimecmp
+        self.gpio_out = 0
+        self.gpio_oe = 0
+        self.gpio_irq_mask = 0
+        # External pin levels for pins not driven (buttons); the TB
+        # drives the same default (0) unless its GPIO_IN generic says
+        # otherwise.  May be assigned at any time.
+        self.gpio_in = gpio_in & 0xFFFFFFFF
+        self.plic_priority = [0] * 32
+        self.plic_enable = [0] * 4
+        self.plic_threshold = [0] * 4
+        # Gateway state: source -> claiming context, or None.  A
+        # claimed source does not pend again until complete, even
+        # though its level stays asserted (PLIC claim/complete).
+        self.plic_claimed_by = [None] * 32
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -857,6 +973,142 @@ class F64:
 
     def _uart_status(self):
         return (1 if self._uart_rx_ready() else 0) | (1 << 1)  # TX-ready=1
+
+    # -- Stage 6a SoC: GPIO / PLIC (DECISIONS #17) -------------------------
+    def _gpio_pins(self):
+        return ((self.gpio_out & self.gpio_oe)
+                | (self.gpio_in & ~self.gpio_oe)) & 0xFFFFFFFF
+
+    def _gpio_irq_status(self):
+        return self._gpio_pins() & self.gpio_irq_mask
+
+    def _plic_source_level(self, src):
+        if src == PLIC_SRC_UART:
+            return self._uart_rx_ready()
+        if src == PLIC_SRC_GPIO:
+            return self._gpio_irq_status() != 0
+        return False
+
+    def _plic_pending_bits(self):
+        bits = 0
+        for src in range(1, 32):
+            if self.plic_claimed_by[src] is None \
+                    and self._plic_source_level(src):
+                bits |= 1 << src
+        return bits
+
+    def _plic_claim_candidate(self, ctx):
+        """Source a claim by ctx would return now (0 = none): highest
+        priority above threshold among pending+enabled, ties to the
+        lowest ID.  Priority 0 never interrupts."""
+        best, best_pri = 0, self.plic_threshold[ctx]
+        pending = self._plic_pending_bits()
+        for src in range(1, 32):
+            if not (pending >> src) & 1:
+                continue
+            if not (self.plic_enable[ctx] >> src) & 1:
+                continue
+            if self.plic_priority[src] > best_pri:
+                best, best_pri = src, self.plic_priority[src]
+        return best
+
+    def _plic_claim(self, ctx):
+        src = self._plic_claim_candidate(ctx)
+        if src:
+            self.plic_claimed_by[src] = ctx
+        return src
+
+    def _plic_complete(self, ctx, src):
+        # Completing a source this context does not hold is ignored
+        # (no fault), as in the PLIC specification.
+        if 1 <= src < 32 and self.plic_claimed_by[src] == ctx:
+            self.plic_claimed_by[src] = None
+
+    def _soc_read(self, pa):
+        """Full 64-bit register value for a readable MMIO address.
+        Side effects (UART RX consume, PLIC claim) happen here, i.e.
+        exactly when the load commits in the model / RTL."""
+        if pa == UART_DATA:
+            return self._uart_rx_pop()
+        if pa == UART_STATUS:
+            return self._uart_status()
+        if pa in BOOTROM_HEADER:
+            return BOOTROM_HEADER[pa]
+        if pa == MTIME:
+            return self.mtime
+        if pa == MTIME_FREQ:
+            return MTIME_FREQ_HZ
+        if pa in MSIP:
+            return self.msip[MSIP.index(pa)]
+        if pa in MTIMECMP:
+            return self.soc_mtimecmp[MTIMECMP.index(pa)]
+        if pa == GPIO_OUT:
+            return self.gpio_out
+        if pa == GPIO_OE:
+            return self.gpio_oe
+        if pa == GPIO_IN:
+            return self._gpio_pins()
+        if pa == GPIO_IRQ_MASK:
+            return self.gpio_irq_mask
+        if pa == GPIO_IRQ_STATUS:
+            return self._gpio_irq_status()
+        if pa in PLIC_PRIORITY:
+            return self.plic_priority[PLIC_PRIORITY.index(pa)]
+        if pa == PLIC_PENDING:
+            return self._plic_pending_bits()
+        if pa in PLIC_ENABLE:
+            return self.plic_enable[PLIC_ENABLE.index(pa)]
+        if pa in PLIC_THRESHOLD:
+            return self.plic_threshold[PLIC_THRESHOLD.index(pa)]
+        if pa in PLIC_CLAIM:
+            return self._plic_claim(PLIC_CLAIM.index(pa))
+        raise AssertionError(f"_soc_read undecodable {pa:#x}")
+
+    def _soc_write(self, pa, size, value):
+        """Store of `size` bytes to a writable MMIO register: the low
+        bytes merge into the register (then mask to its width), so a
+        byte store updates one byte.  UART data (low byte is TX) and
+        GPIO set/clear (stored bits act) are the exceptions."""
+        mask = (1 << (8 * size)) - 1
+        value &= mask
+
+        def merge(old):
+            return (old & ~mask) | value
+
+        if pa == UART_DATA:
+            self.uart_out.append(value & 0xFF)
+        elif pa == MTIME:
+            self.mtime = merge(self.mtime) & MASK64
+        elif pa in MSIP:
+            h = MSIP.index(pa)
+            self.msip[h] = merge(self.msip[h]) & 1
+        elif pa in MTIMECMP:
+            h = MTIMECMP.index(pa)
+            self.soc_mtimecmp[h] = merge(self.soc_mtimecmp[h]) & MASK64
+        elif pa == GPIO_OUT:
+            self.gpio_out = merge(self.gpio_out) & 0xFFFFFFFF
+        elif pa == GPIO_OE:
+            self.gpio_oe = merge(self.gpio_oe) & 0xFFFFFFFF
+        elif pa == GPIO_IRQ_MASK:
+            self.gpio_irq_mask = merge(self.gpio_irq_mask) & 0xFFFFFFFF
+        elif pa == GPIO_OUT_SET:
+            self.gpio_out = (self.gpio_out | value) & 0xFFFFFFFF
+        elif pa == GPIO_OUT_CLEAR:
+            self.gpio_out = self.gpio_out & ~value & 0xFFFFFFFF
+        elif pa in PLIC_PRIORITY:
+            i = PLIC_PRIORITY.index(pa)
+            self.plic_priority[i] = merge(self.plic_priority[i]) & 0x7
+        elif pa in PLIC_ENABLE:
+            c = PLIC_ENABLE.index(pa)
+            self.plic_enable[c] = merge(self.plic_enable[c]) \
+                & 0xFFFFFFFE
+        elif pa in PLIC_THRESHOLD:
+            c = PLIC_THRESHOLD.index(pa)
+            self.plic_threshold[c] = merge(self.plic_threshold[c]) & 0x7
+        elif pa in PLIC_CLAIM:
+            self._plic_complete(PLIC_CLAIM.index(pa), value & 0xFFFFFFFF)
+        else:
+            raise AssertionError(f"_soc_write undecodable {pa:#x}")
 
     # -- PMP ---------------------------------------------------------------
     def _pmp_region(self, addr):
@@ -1058,19 +1310,21 @@ class F64:
             raise Trap(cause, epc, addr)
         pa = self._translate(addr, kind, epc)
         self._pmp_check(pa, size, kind, epc, tval=addr)
-        if kind in ("load", "store") and pa in (UART_DATA, UART_STATUS):
-            if size > 8:
-                # No vector MMIO (DECISIONS #15): VLD/VST to the UART
-                # registers access-fault like any other MMIO.
-                cause = (CAUSE["LOAD_ACCESS"] if kind == "load"
-                         else CAUSE["STORE_ACCESS"])
-                raise Trap(cause, epc, addr)
-            if kind == "store" and pa == UART_STATUS:
-                raise Trap(CAUSE["STORE_ACCESS"], epc, addr)  # read-only
-            return pa
+        if kind in ("load", "store"):
+            reg = soc_register(pa)
+            if reg is not None:
+                _, readable, writable = reg
+                # No vector MMIO (DECISIONS #15): VLD/VST to any SoC
+                # register access-faults like any other MMIO.
+                if size > 8 or (kind == "load" and not readable) \
+                        or (kind == "store" and not writable):
+                    cause = (CAUSE["LOAD_ACCESS"] if kind == "load"
+                             else CAUSE["STORE_ACCESS"])
+                    raise Trap(cause, epc, addr)
+                return pa
         if pa < 0 or pa + size > self.mem_size:
-            # Includes every other MMIO address (only the two UART
-            # registers exist in the Stage 1 map) and fetch from MMIO.
+            # Includes undefined MMIO offsets and fetch from MMIO /
+            # the boot-ROM stub window (DECISIONS #17).
             cause = {"load": CAUSE["LOAD_ACCESS"],
                      "store": CAUSE["STORE_ACCESS"],
                      "fetch": CAUSE["FETCH_ACCESS"]}[kind]
@@ -1079,16 +1333,16 @@ class F64:
 
     def read_mem(self, addr, size, epc=0):
         pa = self._check(addr, size, "load", epc)
-        if pa == UART_DATA:
-            return self._uart_rx_pop()      # 0 if none; consumes if present
-        if pa == UART_STATUS:
-            return self._uart_status()
+        if soc_register(pa) is not None:
+            # Low `size` bytes of the register (claim/UART side
+            # effects inside _soc_read).
+            return self._soc_read(pa) & ((1 << (8 * size)) - 1)
         return int.from_bytes(self.mem[pa:pa + size], "little")
 
     def write_mem(self, addr, size, value, epc=0):
         pa = self._check(addr, size, "store", epc)
-        if pa == UART_DATA:
-            self.uart_out.append(value & 0xFF)
+        if soc_register(pa) is not None:
+            self._soc_write(pa, size, value)
             return
         self.mem[pa:pa + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
 
@@ -1148,6 +1402,16 @@ class F64:
                     bits |= 1 << n
         if self.csrs["time"] >= self.csrs["stimecmp"]:
             bits |= 1 << IRQ["ST"]
+        # Stage 6a SoC pins for hart 0 (DECISIONS #17): msip[0] is the
+        # software/IPI line, mtime >= mtimecmp[0] the timer line, and
+        # the PLIC context-0 claim candidate the external line.  The
+        # CSR stimecmp/sip-SS paths above remain as before (ORed).
+        if self.msip[0]:
+            bits |= 1 << IRQ["SS"]
+        if self.mtime >= self.soc_mtimecmp[0]:
+            bits |= 1 << IRQ["ST"]
+        if self._plic_claim_candidate(0):
+            bits |= 1 << IRQ["SE"]
         return bits
 
     def _sip_read(self):
@@ -1364,6 +1628,8 @@ class F64:
         if not (self.csrs["sstatus"] & SSTATUS["CFREEZE"]):
             self.csrs["cycle"] = (self.csrs["cycle"] + 1) & MASK64
             self.csrs["time"] = (self.csrs["time"] + 1) & MASK64
+        # SoC mtime always ticks (CFREEZE freezes core counters only).
+        self.mtime = (self.mtime + 1) & MASK64
 
     def _fp_rm(self, rm_field, pc, word):
         """Resolve a rounding-mode field; illegal encodings trap."""
@@ -3275,6 +3541,182 @@ def self_test():
     check(cpu.run() == "ebreak" and cpu.regs[4] == 0x1122334455667788,
           "paging: enable/use/disable in a running program")
 
+    # ---- Stage 6a SoC: timer/GPIO/PLIC/boot-ROM (DECISIONS #17) ----
+    def expect_access(cpu, fn, cause, label):
+        try:
+            fn(); check(False, label)
+        except Trap as t:
+            check(t.cause == cause, label)
+
+    cpu = F64(mem_size=1 << 20, uart_in=b"Q", gpio_in=0xA5)
+    # Boot-ROM header stub: magic/version/map, read-only, fetch faults.
+    check(cpu.read_mem(BOOTROM_BASE, 8) == BOOTROM_MAGIC,
+          "soc: bootrom magic")
+    check(cpu.read_mem(BOOTROM_BASE + 8, 8) == 1, "soc: bootrom version")
+    check(cpu.read_mem(BOOTROM_BASE + 0x28, 8) == SOC_BASE,
+          "soc: bootrom soc_base")
+    check(cpu.read_mem(BOOTROM_BASE + 0x30, 8) == 1
+          and cpu.read_mem(BOOTROM_BASE + 0x38, 8) == 4,
+          "soc: bootrom wired/shaped harts")
+    expect_access(cpu, lambda: cpu.write_mem(BOOTROM_BASE, 8, 1),
+                  CAUSE["STORE_ACCESS"], "soc: bootrom store faults")
+    expect_access(cpu, lambda: cpu.read_mem(BOOTROM_BASE + 0x40, 8),
+                  CAUSE["LOAD_ACCESS"], "soc: bootrom undefined offset faults")
+    expect_access(cpu, lambda: cpu._check(BOOTROM_BASE, 4, "fetch",
+                                          BOOTROM_BASE),
+                  CAUSE["FETCH_ACCESS"], "soc: bootrom fetch faults (stub)")
+    # Timer: freq, compare reset/readback, partial-store merge, expiry.
+    check(cpu.read_mem(MTIME_FREQ, 8) == MTIME_FREQ_HZ, "soc: mtime_freq")
+    check(cpu.read_mem(MTIMECMP[0], 8) == MASK64, "soc: mtimecmp reset ~0")
+    check(not (cpu._sip_read() >> IRQ["ST"]) & 1, "soc: no timer pend reset")
+    cpu.write_mem(MTIMECMP[0], 8, 0)          # already expired
+    check((cpu._sip_read() >> IRQ["ST"]) & 1, "soc: mtimecmp expiry pends ST")
+    cpu.write_mem(MTIMECMP[0], 1, 0xFF)       # byte merge into low byte
+    check(cpu.read_mem(MTIMECMP[0], 8) == 0xFF, "soc: partial store merges")
+    cpu.write_mem(MTIMECMP[0], 8, MASK64)
+    cpu.write_mem(MTIME, 8, 1000)
+    check(cpu.read_mem(MTIME, 8) == 1000, "soc: mtime writable")
+    check(cpu.read_mem(MTIME, 2) == 1000 & 0xFFFF, "soc: load truncates")
+    expect_access(cpu, lambda: cpu.write_mem(MTIME_FREQ, 8, 1),
+                  CAUSE["STORE_ACCESS"], "soc: mtime_freq read-only")
+    expect_access(cpu, lambda: cpu.read_mem(TIMER_BASE + 0x60, 8),
+                  CAUSE["LOAD_ACCESS"], "soc: timer undefined offset faults")
+    # msip: hart0 pends SS, other harts shaped but not wired.
+    cpu.write_mem(MSIP[1], 8, 1)
+    check(not (cpu._sip_read() >> IRQ["SS"]) & 1, "soc: msip1 not wired")
+    cpu.write_mem(MSIP[0], 8, 3)
+    check(cpu.read_mem(MSIP[0], 8) == 1, "soc: msip bit0 only")
+    check((cpu._sip_read() >> IRQ["SS"]) & 1, "soc: msip0 pends SS")
+    cpu.write_mem(MSIP[0], 8, 0)
+    # GPIO: inputs, output loopback via OE, set/clear, IRQ status.
+    check(cpu.read_mem(GPIO_IN, 8) == 0xA5, "soc: gpio inputs")
+    cpu.write_mem(GPIO_OUT, 8, 0x0F)
+    cpu.write_mem(GPIO_OE, 8, 0xFF)
+    check(cpu.read_mem(GPIO_IN, 8) == 0x0F, "soc: gpio OE drives pins")
+    cpu.write_mem(GPIO_OUT_SET, 8, 0xF0)
+    check(cpu.read_mem(GPIO_OUT, 8) == 0xFF, "soc: gpio out_set")
+    cpu.write_mem(GPIO_OUT_CLEAR, 1, 0x0F)
+    check(cpu.read_mem(GPIO_OUT, 8) == 0xF0, "soc: gpio out_clear byte")
+    cpu.write_mem(GPIO_IRQ_MASK, 8, 0x80)
+    check(cpu.read_mem(GPIO_IRQ_STATUS, 8) == 0x80, "soc: gpio irq status")
+    expect_access(cpu, lambda: cpu.write_mem(GPIO_IN, 8, 0),
+                  CAUSE["STORE_ACCESS"], "soc: gpio_in read-only")
+    expect_access(cpu, lambda: cpu.read_mem(GPIO_OUT_SET, 8),
+                  CAUSE["LOAD_ACCESS"], "soc: gpio out_set write-only")
+    # PLIC: UART (src1) + GPIO (src2) both pending; priority, enable,
+    # threshold, claim gateway, complete, wrong-context complete.
+    check(cpu.read_mem(PLIC_PENDING, 8) == (1 << 1) | (1 << 2),
+          "soc: plic pending uart+gpio")
+    cpu.write_mem(PLIC_PRIORITY[1], 8, 3)
+    cpu.write_mem(PLIC_PRIORITY[2], 8, 5)
+    check(cpu.read_mem(PLIC_PRIORITY[2], 8) == 5, "soc: plic priority rw")
+    cpu.write_mem(PLIC_PRIORITY[3], 8, 0xFF)
+    check(cpu.read_mem(PLIC_PRIORITY[3], 8) == 7,
+          "soc: plic priority 3-bit, reserved source storage")
+    check(cpu.read_mem(PLIC_CLAIM[0], 8) == 0,
+          "soc: plic claim with enables off returns 0")
+    cpu.write_mem(PLIC_ENABLE[0], 8, (1 << 1) | (1 << 2) | 1)
+    check(cpu.read_mem(PLIC_ENABLE[0], 8) == (1 << 1) | (1 << 2),
+          "soc: plic enable bit0 reads 0")
+    check((cpu._sip_read() >> IRQ["SE"]) & 1, "soc: plic pends SE")
+    cpu.write_mem(PLIC_THRESHOLD[0], 8, 5)
+    check(cpu.read_mem(PLIC_CLAIM[0], 8) == 0,
+          "soc: plic threshold blocks priority <= threshold")
+    cpu.write_mem(PLIC_THRESHOLD[0], 8, 0)
+    check(cpu.read_mem(PLIC_CLAIM[0], 8) == 2,
+          "soc: plic claim highest priority first")
+    check(cpu.read_mem(PLIC_PENDING, 8) == (1 << 1),
+          "soc: claimed source stops pending (gateway)")
+    check(cpu.read_mem(PLIC_CLAIM[0], 8) == 1, "soc: plic claim next")
+    cpu.write_mem(PLIC_CLAIM[1], 8, 2)        # wrong context: ignored
+    check(cpu.read_mem(PLIC_PENDING, 8) == 0,
+          "soc: plic complete by wrong context ignored")
+    cpu.write_mem(PLIC_CLAIM[0], 8, 2)
+    cpu.write_mem(PLIC_CLAIM[0], 8, 1)
+    check(cpu.read_mem(PLIC_PENDING, 8) == (1 << 1) | (1 << 2),
+          "soc: plic complete re-pends level sources")
+    expect_access(cpu, lambda: cpu.write_mem(PLIC_PENDING, 8, 0),
+                  CAUSE["STORE_ACCESS"], "soc: plic pending read-only")
+    expect_access(cpu, lambda: cpu.write_mem(PLIC_PRIORITY[0], 8, 1),
+                  CAUSE["STORE_ACCESS"], "soc: plic priority0 read-only")
+    # Priority 0 never interrupts, even enabled+pending.
+    cpu.write_mem(PLIC_PRIORITY[1], 8, 0)
+    cpu.write_mem(PLIC_PRIORITY[2], 8, 0)
+    check(not (cpu._sip_read() >> IRQ["SE"]) & 1,
+          "soc: plic priority 0 never pends SE")
+    # Program-level: PLIC external interrupt into a handler that
+    # claims, silences GPIO, completes and returns; then MMIO timer.
+    handler = 0x200
+    prog = [NOP] * (handler // 4 + 40)
+    prog[0] = enc_u("LUI", 10, GPIO_BASE >> 12)
+    prog[1] = enc_u("LI20", 1, 0xFF)
+    prog[2] = enc_s("SD", 1, 10, GPIO_OUT - GPIO_BASE)
+    prog[3] = enc_s("SD", 1, 10, GPIO_OE - GPIO_BASE)
+    prog[4] = enc_u("LI20", 1, 0x80)
+    prog[5] = enc_s("SD", 1, 10, GPIO_IRQ_MASK - GPIO_BASE)
+    prog[6] = enc_u("LUI", 11, PLIC_BASE >> 12)
+    prog[7] = enc_u("LI20", 1, 4)
+    prog[8] = enc_s("SD", 1, 11, PLIC_PRIORITY[2] - PLIC_BASE)
+    prog[9] = enc_u("LI20", 1, 1 << 2)
+    prog[10] = enc_s("SD", 1, 11, PLIC_ENABLE[0] - PLIC_BASE)
+    prog[11] = enc_u("LI20", 1, handler)
+    prog[12] = enc_i("CSRRW", 0, 1, CSR["stvec"])
+    prog[13] = enc_u("LI20", 1, 1 << 9)
+    prog[14] = enc_i("CSRRW", 0, 1, CSR["sie"])
+    prog[15] = enc_u("LI20", 1, 1)
+    prog[16] = enc_i("CSRRW", 0, 1, CSR["sstatus"])   # SIE
+    prog[17] = enc_i("ADDI", 22, 22, 1)               # spin until r20
+    prog[18] = enc_b("BEQ", 20, 0, -4)
+    prog[19] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    h = handler // 4
+    prog[h] = enc_i("CSRRS", 21, 0, CSR["scause"])
+    prog[h + 1] = enc_u("LI20", 6, 3)
+    prog[h + 2] = enc_b("BEQ", 21, 6, 36)             # EBREAK -> h+11
+    prog[h + 3] = enc_u("LUI", 11, PLIC_BASE >> 12)
+    prog[h + 4] = enc_i("LD", 23, 11, PLIC_CLAIM[0] - PLIC_BASE)
+    prog[h + 5] = enc_u("LUI", 10, GPIO_BASE >> 12)
+    prog[h + 6] = enc_s("SD", 0, 10, GPIO_IRQ_MASK - GPIO_BASE)
+    prog[h + 7] = enc_s("SD", 23, 11, PLIC_CLAIM[0] - PLIC_BASE)
+    prog[h + 8] = enc_i("ADDI", 20, 0, 1)
+    prog[h + 9] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+    prog[h + 11] = enc_i("CSRRW", 0, 0, CSR["stvec"])
+    prog[h + 12] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program(prog)
+    check(cpu.run(max_steps=10000) == "ebreak"
+          and cpu.regs[20] == 1 and cpu.regs[23] == 2
+          and cpu.regs[21] == 3,
+          "soc: plic external interrupt claim/complete program")
+    # MMIO timer interrupt: arm mtimecmp a few ticks out, spin, disarm.
+    prog = [NOP] * (handler // 4 + 24)
+    prog[0] = enc_u("LUI", 10, TIMER_BASE >> 12)
+    prog[1] = enc_i("LD", 1, 10, MTIME - TIMER_BASE)
+    prog[2] = enc_i("ADDI", 1, 1, 30)
+    prog[3] = enc_s("SD", 1, 10, MTIMECMP[0] - TIMER_BASE)
+    prog[4] = enc_u("LI20", 1, handler)
+    prog[5] = enc_i("CSRRW", 0, 1, CSR["stvec"])
+    prog[6] = enc_u("LI20", 1, 1 << 5)
+    prog[7] = enc_i("CSRRW", 0, 1, CSR["sie"])
+    prog[8] = enc_u("LI20", 1, 1)
+    prog[9] = enc_i("CSRRW", 0, 1, CSR["sstatus"])
+    prog[10] = enc_i("ADDI", 22, 22, 1)
+    prog[11] = enc_b("BEQ", 20, 0, -4)
+    prog[12] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    h = handler // 4
+    prog[h] = enc_i("CSRRS", 21, 0, CSR["scause"])
+    prog[h + 1] = enc_u("LI20", 6, 3)
+    prog[h + 2] = enc_b("BEQ", 21, 6, 24)             # EBREAK -> h+8
+    prog[h + 3] = enc_u("LUI", 10, TIMER_BASE >> 12)
+    prog[h + 4] = enc_u("LI20", 1, -1 & 0xFFFFF)
+    prog[h + 5] = enc_s("SD", 1, 10, MTIMECMP[0] - TIMER_BASE)
+    prog[h + 6] = enc_i("ADDI", 20, 0, 1)
+    prog[h + 7] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["ERET"])
+    prog[h + 8] = enc_i("CSRRW", 0, 0, CSR["stvec"])
+    prog[h + 9] = enc_i("SYSTEM", 0, 0, SYS_FUNCT["EBREAK"])
+    cpu = F64(mem_size=1 << 20, dispatch_traps=True)
+    cpu.load_program(prog)
+    check(cpu.run(max_steps=10000) == "ebreak" and cpu.regs[20] == 1,
+          "soc: mmio timer interrupt program")
 
     print(f"PASS {n} checks (f64_model self-test)")
     return n

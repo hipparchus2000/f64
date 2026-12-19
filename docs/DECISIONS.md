@@ -479,3 +479,88 @@ until a compiler backend freezes them.
 - **Verification.** Golden model + RTL: 10 directed paging
   programs and 8 randomised paging programs (4,604 commits)
   commit-trace-exact against the model, 18 Dec 2026.
+
+## 17. Stage 6a SoC simulation slice (19 Dec 2026) — MMIO map
+
+*Simulation only, started by the 2-hourly todo-kickoff under Jeff's
+18 Dec direction. No DDR/HDMI/Ethernet/SD, no Cranelift, no LenaOS
+port, no hardware. **Every address/width choice below is flagged
+for Jeff** — this is the smallest reversible map that lets LenaOS
+driver work start, not a frozen board ABI.*
+
+- **Map.** Each peripheral owns a 4 KiB page (PLIC two):
+  UART `0x10000000` (existing, DECISIONS #10), timer `0x10001000`,
+  GPIO `0x10002000`, PLIC `0x10003000`, boot-ROM stub window
+  `0x0F000000` (64 KiB reserved). Registers are 8-byte slots; an
+  access must land exactly on a register base, size 1/2/4/8,
+  naturally aligned. Loads return the low bytes; stores merge the
+  low bytes into the register then mask to its width (UART data:
+  low byte is TX, as before; GPIO set/clear: stored bits act).
+  Read-only registers fault on store, write-only on load,
+  undefined offsets fault (causes 5/7, `stval` = address), PMP and
+  paging apply to the physical address as for RAM, and there is
+  no vector MMIO (DECISIONS #15). MMIO is never cached and its
+  side effect happens only when the access commits — wrong-path
+  and younger-than-trap accesses are invisible, and no second
+  instruction commits in the cycle an MMIO access completes, so
+  the next instruction observes the new SoC state (this last rule
+  was found by the `soc_timer_msip` test: a `sip` read committing
+  in the same cycle as an `mtimecmp` store saw the stale pin).
+  A store to UART status now faults in RTL as it always did in
+  the golden model (previously the testbench silently ignored it).
+- **Timer/RTC (CLINT-shaped).** `mtime` RW64 at +0x00,
+  `mtime_freq` RO at +0x08, `msip[0..3]` RW bit0 at +0x10 stride
+  8, `mtimecmp[0..3]` RW64 at +0x40 stride 8, reset to all-ones
+  ("never", like `stimecmp`). Only hart 0 is wired: `msip[0]`
+  pends SS, `mtime >= mtimecmp[0]` pends ST, ORed with the
+  existing `sip`.SS/`stimecmp` CSR paths (both kept; which one
+  LenaOS uses is a BSP choice). `mtime` ticks every clock in RTL
+  and per retired instruction in the golden model, and
+  `sstatus.CFREEZE` does not stop it, so exact `mtime` values are
+  timing-dependent and are never compared across model/RTL —
+  expiry and the compare registers are architectural.
+  `mtime_freq` reads 10 MHz nominal in simulation; *flagged: the
+  board tick rate, and whether `mtime` is also the RTC (no
+  wall-clock/calendar registers in this slice).*
+- **GPIO.** 32 pins: `out`/`oe`/`irq_mask` RW32, `in`/`irq_status`
+  RO32 (`in` = `out` where `oe`, else the external pin level;
+  `irq_status = in & irq_mask`), `out_set`/`out_clear` WO32
+  atomic. LEDs are `out` bits with `oe` set, buttons are external
+  inputs — *flagged: pin count and any board LED/button wiring.*
+  Level-sensitive only; no edge latch/debounce in this slice.
+- **PLIC-like external controller.** 32 sources, level-sensitive:
+  1 = UART RX-ready, 2 = GPIO IRQ (`irq_status != 0`), 3–31
+  reserved (priority storage exists, never pend — SD/Ethernet/
+  PS2/blitter IDs to be assigned as they land). `priority[i]` RW
+  3-bit at +8i (`priority[0]` RO 0, priority 0 never interrupts),
+  `pending` RO32 at +0x100, and four contexts shaped at
+  +0x1000 stride 0x40 (`enable` RW32 bit0 reads 0, `threshold`
+  RW 3-bit, `claim`/`complete` at +0x10: load claims, store
+  completes). Claim returns the highest-priority pending+enabled
+  source above threshold (ties: lowest ID), or 0; a claimed
+  source stops pending until the holding context completes it,
+  even though its level stays asserted; completing a source the
+  context does not hold is ignored, not a fault. Only context 0
+  drives the core's external pin (SE); contexts 1–3 are register
+  shape for the multicore stage, with no hart wired. *Flagged:
+  source ID assignments beyond 1/2, priority width, context
+  count/stride.*
+- **Boot-ROM stub.** Header registers only at `0x0F000000`:
+  magic `"F64BOOT1"`, header version 1, ROM base/size, RAM base,
+  SoC base, harts wired (1) / shaped (4). Read-only; fetch from
+  the window faults and reset is still PC 0 in RAM. *Flagged:
+  ROM base/size, header format, and the real ROM contents /
+  reset vector / DDR-init sequence — a board decision, deferred
+  until there is a board.*
+- **Assembler.** SoC addresses are predefined symbols (`uart_data`,
+  `timer_base`, `mtime`, `mtimecmp0`, `gpio_base`, `gpio_out`,
+  `plic_base`, `plic_claim0`, `bootrom_base`, …), usable in `li`
+  and label arithmetic; redefining one is an error.
+- **Verification (19 Dec 2026).** Golden model self-test 533
+  checks, assembler 92; 9 directed GHDL SoC programs (GPIO/boot
+  ROM, GPIO inputs, timer/msip, timer interrupt + WFI wake, PLIC
+  claim/complete, PLIC + msip interrupts, MMIO faults,
+  wrong-path MMIO, paging-mapped MMIO) and 8 randomised SoC
+  programs commit-trace-exact against the model (deterministic
+  subset: no `mtime` reads, interrupts masked, `mtimecmp[0]` only
+  expired/never). Full-suite counts in `README.md`.

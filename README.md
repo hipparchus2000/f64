@@ -10,9 +10,17 @@ so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
 
-**Stage 5 paging/TLB on the Stage 4b SIMD + Stage 3 single-core
-out-of-order core, implemented and verified in simulation
-(18 Dec 2026).** Sv39-style paging: `ptbr` mode/ASID/root,
+**Stage 6a SoC simulation slice on the Stage 5 paging/TLB +
+Stage 4b SIMD + Stage 3 single-core out-of-order core, implemented
+and verified in simulation (19 Dec 2026).** Timer/RTC
+(`mtime`/`mtimecmp`/`msip` per hart, hart 0 wired), GPIO
+(out/oe/in/IRQ/set/clear) and a multicore-shaped PLIC-like
+external interrupt controller (priorities, per-context
+enable/threshold, claim/complete; four contexts shaped, context 0
+wired; sources UART RX + GPIO) alongside the existing UART, plus
+a read-only boot-ROM header stub — MMIO map in DECISIONS #17,
+flagged for Jeff, simulation only (no DDR/HDMI/Ethernet/SD,
+Cranelift or LenaOS port in this slice). Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting
@@ -44,20 +52,24 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-490 checks, assembler 87, instruction suite 255 checks, 51
-directed GHDL programs (including 5 FP-specific, 6 SIMD-specific
-and 10 paging-specific: basic alias, faults, user/SUM, TLB/ASID,
-PMP+cache+vector, fetch alias, interrupt in alias space,
-superpage + DTLB eviction, walker PMP, CACHE invalidate by VA),
+533 checks, assembler 92, instruction suite 255 checks, 60
+directed GHDL programs (including 5 FP-specific, 6 SIMD-specific,
+10 paging-specific and 9 SoC-specific: GPIO/boot ROM, GPIO
+inputs, timer/msip, timer interrupt + WFI wake, PLIC
+claim/complete, PLIC + msip interrupts, MMIO faults, wrong-path
+MMIO, paging-mapped MMIO),
 randomised integer+FP+SIMD programs
 compared register-exact **and commit-trace-exact** (PC/rd/value per
 commit, v writes as rd = 32+vd with the 128-bit value, mask writes
 as rd = 64+kd, fcsr read back): 24 programs /
 6,933 commits in the standard suite, plus 8 randomised paging
-programs / 4,604 commits commit-trace-exact.
+programs / 4,604 commits and 8 randomised SoC programs / 2,714
+commits commit-trace-exact (SoC random subset is deterministic:
+no `mtime` reads, interrupts masked).
 hello/fib/hangman transcripts identical in model and RTL, cycle
-counts unchanged by Stage 4b (testbench RAM is zero-latency;
-indicative only): hello 239, fib 357, hangman 2,637-3,137. Atomics/crypto trap illegal,
+counts (testbench RAM is zero-latency; indicative only; +1/+4 vs
+Stage 5 from the MMIO-completion commit rule, DECISIONS #17):
+hello 240, fib 357, hangman 2,641-3,137. Atomics/crypto trap illegal,
 multiply/divide, FP and SIMD combinational in execute
 (exact-integer behavioural datapath; pipelined units are
 FPGA-stage work),
@@ -80,6 +92,9 @@ docs/DECISIONS.md, flagged for Jeff's review.
        in simulation, 18 Dec 2026.
 5. Paging/MMU/TLB — done in simulation, 18 Dec 2026.
 6. SoC: DDR, UART, framebuffer/HDMI, SD, Ethernet; boot LenaOS.
+   6a. Timer/GPIO/PLIC/boot-ROM header in simulation — done
+       19 Dec 2026 (DECISIONS #17). DDR/HDMI/SD/Ethernet and the
+       LenaOS BSP remain.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
 
 FPGA first (Arty A7-100T class). ASIC — in Jeff's usage,
@@ -92,7 +107,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/F64-ISA.md` — ISA definition draft
 - `docs/ARCHITECTURE.md` — architecture diagram (Stage 5)
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + GHDL testbench (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot-ROM header) + GHDL testbench (see rtl/README.md)
 - `programs/` — hello/fib/hangman assembly + .hex images
 - `tools/` — GHDL harness (directed + randomised vs golden model)
 - `tests/` — test harness pattern inherited from polished f00

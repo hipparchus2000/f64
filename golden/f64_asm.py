@@ -46,7 +46,10 @@ Syntax:
             .align 4
 
 Registers: r0..r31, or ABI names zero ra sp gp tp fp s0..s11 a0..a7
-t0..t6 (see F64-ISA.md section 3 for the ABI).
+t0..t6 (see F64-ISA.md section 3 for the ABI).  Stage 6a SoC addresses
+are predefined symbols (uart_data, timer_base, mtime, mtimecmp0,
+gpio_base, gpio_out, plic_base, plic_claim0, bootrom_base, ...;
+DECISIONS #17), usable in li and label arithmetic.
 """
 
 import ast
@@ -60,13 +63,41 @@ from f64_model import (OP, FUNCT_ALU, FUNCT_R3, UNARY_ALU, SYS_FUNCT, CSR,
                        enc_alu_r, enc_r3, enc_i, enc_s, enc_b, enc_u,
                        enc_j, enc_fp_r, enc_fp_r3, enc_fp_mv, NOP,
                        enc_v, enc_vld, enc_vst, enc_vbcast, enc_vi,
-                       enc_k)
+                       enc_k, UART_DATA, UART_STATUS, TIMER_BASE, MTIME,
+                       MTIME_FREQ, MSIP, MTIMECMP, GPIO_BASE, GPIO_OUT,
+                       GPIO_OE, GPIO_IN, GPIO_IRQ_MASK, GPIO_IRQ_STATUS,
+                       GPIO_OUT_SET, GPIO_OUT_CLEAR, PLIC_BASE,
+                       PLIC_PRIORITY, PLIC_PENDING, PLIC_ENABLE,
+                       PLIC_THRESHOLD, PLIC_CLAIM, BOOTROM_BASE)
 
 ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4,
        "t0": 5, "t1": 6, "t2": 7, "fp": 8, "s0": 8, "s1": 9}
 ABI.update({f"a{i}": 10 + i for i in range(8)})        # a0..a7 = r10..r17
 ABI.update({f"s{i}": 16 + i for i in range(2, 12)})    # s2..s11 = r18..r27
 ABI.update({f"t{i}": 25 + i for i in range(3, 7)})     # t3..t6 = r28..r31
+
+# Predefined SoC symbols (Stage 6a, DECISIONS #17): usable anywhere a
+# label/constant is, including `li rd, gpio_base` and `ld rd,
+# plic_claim0-plic_base(r1)`-style offsets via label arithmetic.
+# Reserved names: defining a label with one of these is an error.
+PREDEFINED = {
+    "uart_data": UART_DATA, "uart_status": UART_STATUS,
+    "timer_base": TIMER_BASE, "mtime": MTIME, "mtime_freq": MTIME_FREQ,
+    "gpio_base": GPIO_BASE, "gpio_out": GPIO_OUT, "gpio_oe": GPIO_OE,
+    "gpio_in": GPIO_IN, "gpio_irq_mask": GPIO_IRQ_MASK,
+    "gpio_irq_status": GPIO_IRQ_STATUS, "gpio_out_set": GPIO_OUT_SET,
+    "gpio_out_clear": GPIO_OUT_CLEAR,
+    "plic_base": PLIC_BASE, "plic_pending": PLIC_PENDING,
+    "bootrom_base": BOOTROM_BASE,
+}
+for _h in range(4):
+    PREDEFINED[f"msip{_h}"] = MSIP[_h]
+    PREDEFINED[f"mtimecmp{_h}"] = MTIMECMP[_h]
+    PREDEFINED[f"plic_enable{_h}"] = PLIC_ENABLE[_h]
+    PREDEFINED[f"plic_threshold{_h}"] = PLIC_THRESHOLD[_h]
+    PREDEFINED[f"plic_claim{_h}"] = PLIC_CLAIM[_h]
+for _i in range(32):
+    PREDEFINED[f"plic_priority{_i}"] = PLIC_PRIORITY[_i]
 
 I_ALU = ["ADDI", "ANDI", "ORI", "XORI", "SLTI", "SLTIU", "ADDIW"]
 SHIFT_I = ["SLLI", "SRLI", "SRAI", "SLLIW", "SRLIW", "SRAIW"]
@@ -265,7 +296,7 @@ def assemble(source, origin=0):
     in address order from origin; .org gaps are zero-filled (which the
     model traps on if executed -- deliberate)."""
     items = []      # (addr, kind, payload, line_no)
-    labels = {}
+    labels = dict(PREDEFINED)   # SoC symbols + program labels
     addr = origin
 
     # ---- pass 1: labels + sizing -------------------------------------
@@ -327,10 +358,10 @@ def assemble(source, origin=0):
             if len(ops) != 2:
                 raise AsmError(f"line {line_no}: li rd, value")
             try:
-                value = parse_int(ops[1], {}, line_no)
+                value = parse_int(ops[1], PREDEFINED, line_no)
             except AsmError:
                 raise AsmError(f"line {line_no}: li takes a numeric "
-                               f"constant (use la for labels)")
+                               f"constant or SoC symbol (use la for labels)")
             words = li_words(parse_reg(ops[0], line_no), value)
             items.append((addr, "words", words, line_no))
             addr += 4 * len(words)
@@ -1101,6 +1132,38 @@ def self_test():
             check(False, f"should reject: {why}")
         except AsmError:
             check(True, f"rejects {why}")
+
+    # Stage 6a SoC symbols (DECISIONS #17): li + offset arithmetic,
+    # GPIO/PLIC/timer/boot-ROM through the assembler into the model.
+    cpu, labels, res = _run("""
+            li   t0, gpio_base
+            li   a0, 0x5a
+            sd   a0, gpio_out-gpio_base(t0)
+            li   a0, 0xff
+            sd   a0, gpio_oe-gpio_base(t0)
+            ld   a1, gpio_in-gpio_base(t0)
+            li   t1, bootrom_base
+            ld   a2, 0(t1)
+            li   t2, timer_base
+            ld   a3, mtime_freq-timer_base(t2)
+            li   t3, plic_base
+            ld   a4, plic_pending-plic_base(t3)
+            li   a5, plic_claim0
+            ebreak
+    """)
+    check(res == "ebreak" and cpu.regs[11] == 0x5A,
+          "SoC symbols: gpio out/oe/in via assembler")
+    check(cpu.regs[12] == int.from_bytes(b"F64BOOT1", "little"),
+          "SoC symbols: bootrom magic via assembler")
+    check(cpu.regs[13] == 10_000_000 and cpu.regs[14] == 0
+          and cpu.regs[15] == 0x10004010,
+          "SoC symbols: mtime_freq/plic_pending/plic_claim0")
+    check(labels["gpio_base"] == 0x10002000, "SoC symbols in label map")
+    try:
+        assemble("gpio_base: nop")
+        check(False, "should reject redefining a SoC symbol")
+    except AsmError:
+        check(True, "rejects redefining a SoC symbol")
 
     print(f"PASS {n} checks (f64_asm self-test, round-trip via golden model)")
     return n

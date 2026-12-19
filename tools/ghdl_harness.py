@@ -18,6 +18,8 @@ Self-test (directed programs + randomised golden-model comparison):
 Directed .hex/.input.hex/.expected.json files are (re)generated under
 rtl/tests/ by the self-test, using the golden model's encoders.
 Randomised paging programs (Stage 5) likewise, with trap dispatch.
+Randomised SoC programs (Stage 6a) likewise: GPIO/PLIC/timer/boot-ROM
+MMIO, deterministic subset only (no mtime reads).
 Randomised programs are generated on the fly from fixed seeds and diffed
 against golden/f64_model.py: all 32 registers plus the full per-commit
 trace (PC, rd, value; rd = 32+vd for v writes with the 128-bit
@@ -42,7 +44,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "golden"))
 
 from f64_model import (  # noqa: E402
-    CSR, F64, FUNCT_ALU, MASK64, NOP, SYS_FUNCT, UNARY_ALU, Trap,
+    BOOTROM_BASE, BOOTROM_MAGIC, CSR, F64, FUNCT_ALU, GPIO_BASE,
+    GPIO_IN, GPIO_IRQ_MASK, GPIO_IRQ_STATUS, GPIO_OE, GPIO_OUT,
+    GPIO_OUT_CLEAR, GPIO_OUT_SET, MASK64, MSIP, MTIME, MTIME_FREQ,
+    MTIME_FREQ_HZ, MTIMECMP, NOP, PLIC_BASE, PLIC_CLAIM, PLIC_ENABLE,
+    PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, SYS_FUNCT, TIMER_BASE,
+    UNARY_ALU, Trap,
     enc_alu_r, enc_b, enc_fp_mv, enc_fp_r, enc_fp_r3, enc_i, enc_j,
     enc_r, enc_s, enc_u, enc_v, enc_vbcast, enc_vi, enc_vld,
     enc_vst, enc_k,
@@ -71,7 +78,8 @@ class Ghdl:
         ghdl = ghdl_path()
         for cmd in (
             [ghdl, "-a", "--std=08", f"--workdir={self.build}",
-             str(ROOT / "rtl/f64_core.vhd"), str(ROOT / "rtl/tb_f64.vhd")],
+             str(ROOT / "rtl/f64_core.vhd"), str(ROOT / "rtl/f64_soc.vhd"),
+             str(ROOT / "rtl/tb_f64.vhd")],
             [ghdl, "-e", "--std=08", f"--workdir={self.build}", "tb_f64"],
         ):
             r = subprocess.run(cmd, capture_output=True, text=True,
@@ -125,7 +133,8 @@ class Ghdl:
 def parse_output(text):
     result = {"regs": [0] * 32, "uart": b"", "pc": 0, "cause": 0,
               "halted": 0, "cycles": 0, "icache_hits": 0,
-              "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0}
+              "icache_misses": 0, "dcache_hits": 0, "dcache_misses": 0,
+              "gpio_out": 0, "gpio_oe": 0}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
@@ -140,6 +149,8 @@ def parse_output(text):
             result["halted"] = int(parts[1])
         elif parts[0] == "CYCLES":
             result["cycles"] = int(parts[1])
+        elif parts[0] in ("GPIO_OUT", "GPIO_OE"):
+            result[parts[0].lower()] = int(parts[1], 16)
         elif parts[0] in ("IC_HIT", "IC_MISS", "DC_HIT", "DC_MISS"):
             key = {"IC_HIT": "icache_hits", "IC_MISS": "icache_misses",
                    "DC_HIT": "dcache_hits",
@@ -180,7 +191,8 @@ def check_expected(result, expected):
         errors.append(f"mispredicts: got {result.get('mispredicts', 0)}, "
                       f"want <= {expected['mispredicts_max']}")
     for key in ("halted", "cause", "pc", "cycles", "icache_hits",
-                "icache_misses", "dcache_hits", "dcache_misses"):
+                "icache_misses", "dcache_hits", "dcache_misses",
+                "gpio_out", "gpio_oe"):
         if key in expected:
             want_v = expected[key]
             want_v = int(want_v, 0) if isinstance(want_v, str) else want_v
@@ -1919,6 +1931,272 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {13: 0x1111, 20: 1, 21: 3}}))
 
+    # ---- Stage 6a SoC (DECISIONS #17): timer/GPIO/PLIC/boot ROM ----
+    def lui_base(p, rd, base):
+        return p.emit(enc_u("LUI", rd, base >> 12))
+
+    # 52. GPIO out/oe/in loopback, set/clear, IRQ mask/status and the
+    #     boot-ROM header; commit-trace-exact vs the golden model.
+    p = Prog()
+    lui_base(p, 10, BOOTROM_BASE)
+    p.emit(enc_i("LD", 1, 10, 0))                       # magic
+    p.emit(enc_i("LD", 2, 10, 8))                       # version 1
+    p.emit(enc_i("LD", 3, 10, 0x28))                    # soc base
+    p.emit(enc_i("LD", 4, 10, 0x30))                    # harts wired 1
+    lui_base(p, 10, GPIO_BASE)
+    p.li20(5, 0x5A).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    p.li20(5, 0xFF).emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
+    p.emit(enc_i("LD", 6, 10, GPIO_IN - GPIO_BASE))     # 0x5A loopback
+    p.li20(5, 0xF0).emit(enc_s("SD", 5, 10, GPIO_OUT_SET - GPIO_BASE))
+    p.emit(enc_i("LD", 7, 10, GPIO_OUT - GPIO_BASE))    # 0xFA
+    p.li20(5, 0x0F).emit(enc_s("SB", 5, 10, GPIO_OUT_CLEAR - GPIO_BASE))
+    p.emit(enc_i("LD", 8, 10, GPIO_OUT - GPIO_BASE))    # 0xF0
+    p.li20(5, 0x80).emit(enc_s("SD", 5, 10, GPIO_IRQ_MASK - GPIO_BASE))
+    p.emit(enc_i("LD", 9, 10, GPIO_IRQ_STATUS - GPIO_BASE))  # 0x80
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_gpio_bootrom", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3, "gpio_out": 0xF0,
+                  "gpio_oe": 0xFF, "dcache_hits": 0, "dcache_misses": 0,
+                  "regs": {1: BOOTROM_MAGIC, 2: 1, 3: 0x10000000, 4: 1,
+                           6: 0x5A, 7: 0xFA, 8: 0xF0, 9: 0x80}}))
+
+    # 53. GPIO external inputs (buttons, TB generic): pins read the
+    #     external level until OE drives them from OUT.
+    p = Prog()
+    lui_base(p, 10, GPIO_BASE)
+    p.emit(enc_i("LD", 1, 10, GPIO_IN - GPIO_BASE))     # 0xA5 external
+    p.li20(5, 0x0F).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    p.li20(5, 0xF0).emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
+    p.emit(enc_i("LD", 2, 10, GPIO_IN - GPIO_BASE))     # ext low nibble
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_gpio_inputs", words=p.build(), input=b"",
+        generics={"GPIO_IN": 0xA5}, trace_golden=True,
+        expected={"halted": 1, "cause": 3, "gpio_out": 0x0F,
+                  "gpio_oe": 0xF0, "regs": {1: 0xA5, 2: 0x05}}))
+
+    # 54. Timer registers + msip pending bits + mtime monotonic.
+    #     Exact mtime is timing-dependent (cycles vs instructions),
+    #     so this one is expected-state only, no trace comparison.
+    p = Prog()
+    lui_base(p, 10, TIMER_BASE)
+    p.emit(enc_i("LD", 1, 10, MTIME_FREQ - TIMER_BASE))
+    p.emit(enc_i("LD", 2, 10, MTIMECMP[0] - TIMER_BASE))  # ~0 reset
+    p.emit(enc_s("SD", 0, 10, MTIMECMP[0] - TIMER_BASE))  # expired
+    p.emit(csrrs(3, "sip"))
+    p.li20(5, -1).emit(enc_s("SD", 5, 10, MTIMECMP[0] - TIMER_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 10, MSIP[0] - TIMER_BASE))
+    p.emit(csrrs(4, "sip"))
+    p.emit(enc_s("SD", 0, 10, MSIP[0] - TIMER_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 10, MSIP[1] - TIMER_BASE))
+    p.emit(csrrs(6, "sip"))                               # msip1 unwired
+    p.emit(enc_i("LD", 7, 10, MTIME - TIMER_BASE))
+    p.li20(8, 60)
+    p.label("spin").emit(enc_i("ADDI", 8, 8, -1))
+    p.branch("BNE", 8, 0, "spin")
+    p.emit(enc_i("LD", 9, 10, MTIME - TIMER_BASE))
+    p.emit(enc_alu_r("SUB", 11, 9, 7))
+    p.emit(enc_i("SLTIU", 12, 0, 1))                      # placeholder
+    p.emit(enc_alu_r("SLTU", 12, 0, 11))                  # advanced?
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_timer_msip", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: MTIME_FREQ_HZ, 2: MASK64,
+                           3: 1 << 5, 4: 1 << 1, 6: 0, 12: 1}}))
+
+    # 55. MMIO timer interrupt + WFI wake on mtimecmp.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, TIMER_BASE)
+    p.emit(enc_i("LD", 1, 10, MTIME - TIMER_BASE))
+    p.emit(enc_i("ADDI", 1, 1, 300))
+    p.emit(enc_s("SD", 1, 10, MTIMECMP[0] - TIMER_BASE))
+    p.li20(2, 32).emit(csrrw(0, "sie", 2))                # ST, SIE=0
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))       # wakes, retires
+    p.emit(enc_i("ADDI", 22, 0, 42))
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))             # SIE: take irq
+    p.label("loop").emit(enc_i("ADDI", 23, 23, 1))
+    p.branch("BEQ", 20, 0, "loop")
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause"))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    lui_base(p, 10, TIMER_BASE)
+    p.li20(6, -1).emit(enc_s("SD", 6, 10, MTIMECMP[0] - TIMER_BASE))
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="soc_timer_interrupt_wfi", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 1, 21: 3, 22: 42}}))
+
+    # 56. PLIC claim/complete: UART (src1, input byte) + GPIO (src2),
+    #     priorities, threshold, gateway, wrong-context complete.
+    #     Deterministic: commit-trace-exact vs the golden model.
+    p = Prog()
+    lui_base(p, 10, GPIO_BASE)
+    p.li20(5, 0xFF).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    p.emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
+    p.li20(5, 0x80).emit(enc_s("SD", 5, 10, GPIO_IRQ_MASK - GPIO_BASE))
+    lui_base(p, 11, PLIC_BASE)
+    p.emit(enc_i("LD", 1, 11, PLIC_PENDING - PLIC_BASE))  # 0b110
+    p.li20(5, 3).emit(enc_s("SD", 5, 11, PLIC_PRIORITY[1] - PLIC_BASE))
+    p.li20(5, 5).emit(enc_s("SD", 5, 11, PLIC_PRIORITY[2] - PLIC_BASE))
+    p.emit(enc_i("LD", 2, 11, PLIC_CLAIM[0] - PLIC_BASE))  # enables off: 0
+    p.li20(5, 0b110).emit(enc_s("SD", 5, 11, PLIC_ENABLE[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 3, 11, PLIC_CLAIM[0] - PLIC_BASE))  # GPIO first: 2
+    p.emit(enc_i("LD", 4, 11, PLIC_PENDING - PLIC_BASE))   # UART only
+    p.emit(enc_i("LD", 6, 11, PLIC_CLAIM[0] - PLIC_BASE))  # then UART: 1
+    p.emit(enc_i("LD", 7, 11, PLIC_PENDING - PLIC_BASE))   # gateway: 0
+    p.li20(5, 2).emit(enc_s("SD", 5, 11, PLIC_CLAIM[1] - PLIC_BASE))
+    p.emit(enc_i("LD", 8, 11, PLIC_PENDING - PLIC_BASE))   # wrong ctx: 0
+    p.li20(5, 2).emit(enc_s("SD", 5, 11, PLIC_CLAIM[0] - PLIC_BASE))
+    p.li20(5, 1).emit(enc_s("SD", 5, 11, PLIC_CLAIM[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 9, 11, PLIC_PENDING - PLIC_BASE))   # re-pend: 0b110
+    p.li20(5, 5).emit(enc_s("SD", 5, 11, PLIC_THRESHOLD[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 12, 11, PLIC_CLAIM[0] - PLIC_BASE))  # threshold: 0
+    p.emit(enc_s("SD", 0, 11, PLIC_THRESHOLD[0] - PLIC_BASE))
+    p.emit(enc_i("LD", 13, 11, PLIC_CLAIM[0] - PLIC_BASE))  # 2 again
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_plic_claim", words=p.build(), input=b"Q",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 0b110, 2: 0, 3: 2, 4: 0b010, 6: 1, 7: 0,
+                           8: 0, 9: 0b110, 12: 0, 13: 2}}))
+
+    # 57. PLIC external interrupt into a claim/complete handler, then
+    #     an msip self-interrupt (software IRQ via the SoC).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, GPIO_BASE)
+    p.li20(5, 0xFF).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    p.emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
+    p.li20(5, 0x80).emit(enc_s("SD", 5, 10, GPIO_IRQ_MASK - GPIO_BASE))
+    lui_base(p, 11, PLIC_BASE)
+    p.li20(5, 4).emit(enc_s("SD", 5, 11, PLIC_PRIORITY[2] - PLIC_BASE))
+    p.li20(5, 0b100).emit(enc_s("SD", 5, 11, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(2, (1 << 9) | (1 << 1)).emit(csrrw(0, "sie", 2))  # SE+SS
+    p.li20(2, 1).emit(csrrw(0, "sstatus", 2))                # SIE
+    p.label("loop").emit(enc_i("ADDI", 22, 22, 1))
+    p.branch("BEQ", 20, 0, "loop")
+    lui_base(p, 10, TIMER_BASE)                              # msip self-irq
+    p.li20(5, 1).emit(enc_s("SD", 5, 10, MSIP[0] - TIMER_BASE))
+    p.label("loop2").emit(enc_i("ADDI", 23, 23, 1))
+    p.li20(6, 2).branch("BNE", 20, 6, "loop2")
+    p.emit(EBREAK)
+    p.label("handler")
+    p.emit(csrrs(21, "scause"))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.emit(enc_i("SRLI", 6, 21, 63)).branch("BEQ", 6, 0, "halt")
+    p.emit(enc_i("ANDI", 6, 21, 15))
+    p.li20(7, 9).branch("BEQ", 6, 7, "ext")
+    lui_base(p, 10, TIMER_BASE)                              # software irq
+    p.emit(enc_s("SD", 0, 10, MSIP[0] - TIMER_BASE))
+    p.emit(enc_i("ADDI", 20, 0, 2)).emit(ERET)
+    p.label("ext")
+    lui_base(p, 11, PLIC_BASE)
+    p.emit(enc_i("LD", 24, 11, PLIC_CLAIM[0] - PLIC_BASE))   # claim: 2
+    lui_base(p, 10, GPIO_BASE)
+    p.emit(enc_s("SD", 0, 10, GPIO_IRQ_MASK - GPIO_BASE))    # silence
+    p.emit(enc_s("SD", 24, 11, PLIC_CLAIM[0] - PLIC_BASE))   # complete
+    p.emit(enc_i("ADDI", 20, 0, 1)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="soc_plic_msip_interrupt", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 2, 21: 3, 24: 2}}))
+
+    # 58. MMIO access faults are precise: RO store, WO load, undefined
+    #     offsets, UART status store, boot-ROM store, vector MMIO.
+    #     Handler counts and skips; trace-exact with dispatch.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    p.li20(2, 160).emit(csrrw(0, "sstatus", 2))              # FS+VS
+    lui_base(p, 10, GPIO_BASE)
+    p.emit(enc_s("SD", 5, 10, GPIO_IN - GPIO_BASE))          # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_i("LD", 3, 10, GPIO_OUT_SET - GPIO_BASE))     # WO: 5
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    lui_base(p, 11, PLIC_BASE)
+    p.emit(enc_s("SD", 5, 11, PLIC_PENDING - PLIC_BASE))     # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 4))
+    lui_base(p, 12, TIMER_BASE)
+    p.emit(enc_i("LD", 3, 12, 0x60))                         # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 8))
+    lui_base(p, 13, BOOTROM_BASE)
+    p.emit(enc_s("SD", 5, 13, 0))                            # ROM: 7
+    p.emit(enc_i("ADDI", 22, 22, 16))
+    p.emit(enc_u("LUI", 14, 0x10000))
+    p.emit(enc_s("SB", 5, 14, 8))                            # UART stat: 7
+    p.emit(enc_i("ADDI", 22, 22, 32))
+    p.emit(enc_vld(1, 10, 0))                                # vector: 5
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_mmio_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {3: 0, 20: 8, 21: 3, 22: 63}}))
+
+    # 59. Wrong-path / younger-than-trap MMIO is invisible: a trapping
+    #     load with a younger GPIO store and PLIC claim behind it in
+    #     the ROB; neither side effect happens, the later claim works.
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, GPIO_BASE)
+    p.li20(5, 0xFF).emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
+    p.li20(5, 0x80).emit(enc_s("SD", 5, 10, GPIO_IRQ_MASK - GPIO_BASE))
+    p.li20(5, 0x80).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    lui_base(p, 11, PLIC_BASE)
+    p.li20(5, 4).emit(enc_s("SD", 5, 11, PLIC_PRIORITY[2] - PLIC_BASE))
+    p.li20(5, 0b100).emit(enc_s("SD", 5, 11, PLIC_ENABLE[0] - PLIC_BASE))
+    lui_base(p, 12, TIMER_BASE)
+    p.emit(enc_i("LD", 3, 12, 0x60))                         # traps: 5
+    p.li20(5, 0x00).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    p.emit(enc_i("LD", 23, 11, PLIC_CLAIM[0] - PLIC_BASE))   # younger
+    p.emit(enc_i("LD", 24, 10, GPIO_OUT - GPIO_BASE))        # still 0x80
+    p.emit(enc_i("LD", 25, 11, PLIC_CLAIM[0] - PLIC_BASE))   # claim: 2
+    p.emit(EBREAK)
+    # Handler skips the trapping load AND the three younger MMIO
+    # instructions behind it, so any side effect they had would be
+    # wrong-path only.
+    p.label("handler")
+    p.emit(csrrs(21, "scause")).emit(enc_i("ADDI", 20, 20, 1))
+    p.li20(6, 3).branch("BEQ", 21, 6, "halt")
+    p.emit(csrrs(6, "sepc")).emit(enc_i("ADDI", 6, 6, 16))
+    p.emit(csrrw(0, "sepc", 6)).emit(ERET)
+    p.label("halt").emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    progs.append(dict(
+        name="soc_wrong_path_mmio", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "gpio_out": 0x80,
+                  "regs": {20: 2, 21: 3, 23: 0, 24: 0x80, 25: 2}}))
+
+    # 60. SoC MMIO through paging: GPIO page mapped at the alias VA,
+    #     store/load through translation (PMP on the physical addr).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 10, GPIO_BASE)
+    p.li20(5, 0xFF).emit(enc_s("SD", 5, 10, GPIO_OE - GPIO_BASE))
+    emit_pt_setup(p, {
+        0: pte_word(GPIO_BASE, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D),
+    })
+    emit_enable_paging(p)
+    emit_li(p, 10, ALIAS)
+    p.li20(5, 0x3C).emit(enc_s("SD", 5, 10, GPIO_OUT - GPIO_BASE))
+    p.emit(enc_i("LD", 12, 10, GPIO_IN - GPIO_BASE))         # 0x3C
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_paging_mmio", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3, "gpio_out": 0x3C,
+                  "regs": {12: 0x3C, 20: 1, 21: 3}}))
+
     return progs
 
 
@@ -2279,13 +2557,116 @@ def random_paging_program(rng, n_instr=120):
     return p.build()
 
 
-def golden_trace(words, dispatch=False):
+def random_soc_program(rng, n_instr=120):
+    """Randomised Stage 6a SoC program (DECISIONS #17): GPIO, PLIC
+    priority/enable/threshold/claim/complete, timer compare/msip
+    registers, boot-ROM header, sip -- diffed commit-trace-exact
+    against the golden model.  Deliberately deterministic: no mtime
+    reads (timing-dependent), no UART RX consumption, interrupts
+    never enabled (pending bits are read via sip/PLIC pending), and
+    mtimecmp[0] only ever 0 or ~0 so ST pending is exact."""
+    p = Prog()
+    # Bases: r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM, r27 scratch.
+    for rd, base in ((28, GPIO_BASE), (29, PLIC_BASE),
+                     (30, TIMER_BASE), (31, BOOTROM_BASE)):
+        p.emit(enc_u("LUI", rd, base >> 12))
+    p.li20(27, 0x10000)
+    for r in range(1, 16):
+        p.li20(r, rng.randint(-1000, 1000))
+    gpio_rw = [GPIO_OUT, GPIO_OE, GPIO_IRQ_MASK]
+    gpio_ro = [GPIO_IN, GPIO_IRQ_STATUS]
+    for _ in range(n_instr):
+        kind = rng.random()
+        rd = rng.randint(1, 15)
+        if kind < 0.18:                       # GPIO write + readback
+            reg = rng.choice(gpio_rw + [GPIO_OUT_SET, GPIO_OUT_CLEAR])
+            p.li20(16, rng.randint(0, 0xFF))
+            op = rng.choice(["SB", "SH", "SW", "SD"])
+            p.emit(enc_s(op, 16, 28, reg - GPIO_BASE))
+            p.emit(enc_i("LD", rd, 28,
+                         rng.choice(gpio_rw + gpio_ro) - GPIO_BASE))
+        elif kind < 0.38:                     # PLIC config
+            sub = rng.random()
+            if sub < 0.4:
+                src = rng.randint(1, 3)
+                p.li20(16, rng.randint(0, 7))
+                p.emit(enc_s("SD", 16, 29,
+                             PLIC_PRIORITY[src] - PLIC_BASE))
+            elif sub < 0.7:
+                ctx = rng.randint(0, 1)
+                p.li20(16, rng.randint(0, 0b1110))
+                p.emit(enc_s("SD", 16, 29, PLIC_ENABLE[ctx] - PLIC_BASE))
+            else:
+                ctx = rng.randint(0, 1)
+                p.li20(16, rng.randint(0, 7))
+                p.emit(enc_s("SD", 16, 29,
+                             PLIC_THRESHOLD[ctx] - PLIC_BASE))
+            p.emit(enc_i("LD", rd, 29, PLIC_PENDING - PLIC_BASE))
+        elif kind < 0.52:                     # PLIC claim/complete
+            ctx = rng.randint(0, 1)
+            p.emit(enc_i("LD", rd, 29, PLIC_CLAIM[ctx] - PLIC_BASE))
+            if rng.random() < 0.7:
+                # Complete the claimed ID (or a random one: ignored
+                # unless this context holds it).
+                src_reg = rd if rng.random() < 0.8 else 16
+                if src_reg == 16:
+                    p.li20(16, rng.randint(0, 3))
+                p.emit(enc_s("SD", src_reg, 29,
+                             PLIC_CLAIM[ctx] - PLIC_BASE))
+        elif kind < 0.66:                     # timer registers
+            sub = rng.random()
+            if sub < 0.35:
+                hart = rng.randint(0, 3)
+                p.li20(16, rng.randint(0, 1))
+                p.emit(enc_s("SD", 16, 30, MSIP[hart] - TIMER_BASE))
+                p.emit(enc_i("LD", rd, 30, MSIP[hart] - TIMER_BASE))
+            elif sub < 0.7:
+                hart = rng.randint(1, 3)
+                emit_li(p, 16, rng.getrandbits(rng.choice([8, 32, 64])))
+                p.emit(enc_s("SD", 16, 30, MTIMECMP[hart] - TIMER_BASE))
+                p.emit(enc_i("LD", rd, 30, MTIMECMP[hart] - TIMER_BASE))
+            elif sub < 0.85:
+                # mtimecmp[0]: only expired/never, exact ST pending.
+                p.li20(16, rng.choice([0, -1]))
+                p.emit(enc_s("SD", 16, 30, MTIMECMP[0] - TIMER_BASE))
+                p.emit(csrrs(rd, "sip"))
+            else:
+                p.emit(enc_i("LD", rd, 30, MTIME_FREQ - TIMER_BASE))
+        elif kind < 0.74:                     # boot-ROM header
+            p.emit(enc_i("LD", rd, 31, rng.choice(
+                [0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38])))
+        elif kind < 0.86:                     # ALU / RAM scratch
+            if rng.random() < 0.5:
+                name = rng.choice(list(FUNCT_ALU))
+                p.emit(enc_alu_r(name, rd, rng.randint(1, 15),
+                                 0 if name in UNARY_ALU
+                                 else rng.randint(1, 15)))
+            else:
+                off = rng.randrange(0, 512 // 8) * 8
+                p.emit(enc_s("SD", rng.randint(1, 15), 27, off))
+                p.emit(enc_i("LD", rd, 27, off))
+        elif kind < 0.93:                     # sip / pending snapshot
+            p.emit(csrrs(rd, "sip"))
+        else:                                 # forward branch skip
+            p.emit(enc_b(rng.choice(["BEQ", "BNE", "BLT", "BGE"]),
+                         rng.randint(1, 15), rng.randint(1, 15),
+                         rng.choice([8, 12])))
+            p.emit(enc_i("ADDI", rd, rd, 1))
+            p.emit(NOP)
+    p.emit(enc_i("LD", 14, 29, PLIC_PENDING - PLIC_BASE))
+    p.emit(enc_i("LD", 15, 28, GPIO_OUT - GPIO_BASE))
+    p.emit(EBREAK)
+    return p.build()
+
+
+def golden_trace(words, dispatch=False, uart_in=b"", gpio_in=0):
     """Step the golden model, returning the full commit trace
     [(pc, rd, value), ...] with rd=-1 for non-writing instructions,
     in the same convention the RTL trace file uses.  With dispatch,
     traps vector to the handler (paging programs); a dispatched
     trap is not a commit, so it adds no trace entry."""
-    cpu = F64(mem_size=262144, dispatch_traps=dispatch)
+    cpu = F64(mem_size=262144, dispatch_traps=dispatch,
+              uart_in=uart_in, gpio_in=gpio_in)
     cpu.load_program(words)
     trace = []
     for _ in range(1000000):
@@ -2319,7 +2700,7 @@ def trace_errors(rtl_trace, gold_trace):
     return errors
 
 
-def run_self_test(n_random=24, n_instr=200, n_paging=8):
+def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
     ghdl = Ghdl()
     failures = 0
 
@@ -2338,7 +2719,9 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8):
         errors = check_expected(result, prog["expected"])
         if prog.get("trace_golden") or prog.get("trace_dispatch"):
             _, gold = golden_trace(
-                prog["words"], dispatch=bool(prog.get("trace_dispatch")))
+                prog["words"], dispatch=bool(prog.get("trace_dispatch")),
+                uart_in=prog["input"],
+                gpio_in=(prog.get("generics") or {}).get("GPIO_IN", 0))
             errors += trace_errors(result["trace"], gold)
         if errors:
             failures += 1
@@ -2396,6 +2779,34 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8):
                   + "; ".join(errors[:8]))
     print(f"paging randomised: {n_paging} programs, commit trace "
           f"compared on {paging_commits} commits")
+    # Randomised SoC programs (Stage 6a), commit-trace-exact with a
+    # UART byte queued (PLIC source 1 level) and GPIO inputs driven.
+    soc_commits = 0
+    for seed in range(1, n_soc + 1):
+        rng = random.Random(0xF64_6000 + seed)
+        words = random_soc_program(rng)
+        cpu, gold = golden_trace(words, uart_in=b"Q", gpio_in=0xA5)
+        result = ghdl.run(words, b"Q", max_cycles=50000,
+                          generics={"GPIO_IN": 0xA5})
+        errors = trace_errors(result["trace"], gold)
+        soc_commits += len(gold)
+        if result["halted"] != 1:
+            errors.append(f"rtl halted={result['halted']} "
+                          f"pc={result['pc']:#x} cause={result['cause']:#x}")
+        for r in range(32):
+            if result["regs"][r] != cpu.regs[r]:
+                errors.append(f"r{r}: rtl {result['regs'][r]:#018x} "
+                              f"golden {cpu.regs[r]:#018x}")
+        if result["gpio_out"] != cpu.gpio_out \
+                or result["gpio_oe"] != cpu.gpio_oe:
+            errors.append(f"gpio rtl out={result['gpio_out']:#x} "
+                          f"oe={result['gpio_oe']:#x}, golden "
+                          f"out={cpu.gpio_out:#x} oe={cpu.gpio_oe:#x}")
+        if errors:
+            failures += 1
+            print(f"FAIL soc-random seed={seed}: " + "; ".join(errors[:8]))
+    print(f"soc randomised: {n_soc} programs, commit trace "
+          f"compared on {soc_commits} commits")
     print(f"randomised: {n_random} programs x {n_instr} instructions "
           f"({total_instr} generated instructions), "
           f"commit trace compared on {total_trace} commits, "
@@ -2405,7 +2816,8 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8):
         print(f"SELF-TEST FAIL ({failures} failing programs)")
         return 1
     print(f"SELF-TEST PASS ({len(directed)} directed + {n_random} "
-          f"randomised + {n_paging} paging-randomised)")
+          f"randomised + {n_paging} paging-randomised + "
+          f"{n_soc} soc-randomised)")
     return 0
 
 
@@ -2416,6 +2828,8 @@ def main(argv=None):
                     help="randomised programs in self-test (default 24)")
     ap.add_argument("--paging-random", type=int, default=8,
                     help="randomised paging programs (default 8)")
+    ap.add_argument("--soc-random", type=int, default=8,
+                    help="randomised SoC programs (default 8)")
     ap.add_argument("--hex", help="program .hex file (8 hex digits/line)")
     ap.add_argument("--input-hex", default="",
                     help="UART RX input as hex string, e.g. 5a0a")
@@ -2429,7 +2843,8 @@ def main(argv=None):
 
     if args.self_test:
         return run_self_test(n_random=args.random,
-                             n_paging=args.paging_random)
+                             n_paging=args.paging_random,
+                             n_soc=args.soc_random)
     if not args.hex:
         ap.error("give --hex or --self-test")
 

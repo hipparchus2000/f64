@@ -452,9 +452,20 @@ Two modes: **S** (supervisor — LenaOS kernel, boot firmware) and
 paging off, PMP off, all GPRs zero, **PC = 0, RAM at 0, UART data at `0x10000000`** (store = TX
 byte, load = RX byte consumed, 0 if none) and **UART status at
 `0x10000008`** (bit0 RX-ready, bit1 TX-ready = 1; read-only) — the
-Stage 1 boot map (DECISIONS #10). Aligned accesses only; other MMIO
-addresses access-fault. The board/DDR/interrupt-controller map is
-deferred to the SoC document. There is no machine
+Stage 1 boot map (DECISIONS #10). Stage 6a (DECISIONS #17, flagged
+for Jeff, simulation slice) adds the SoC map: timer/RTC
+(`mtime`/`mtime_freq`/`msip[0..3]`/`mtimecmp[0..3]`) at
+`0x10001000`, GPIO (out/oe/in/irq mask+status/set/clear) at
+`0x10002000`, a PLIC-like external interrupt controller
+(priorities, pending, four contexts shaped with claim/complete,
+hart/context 0 wired; source 1 = UART RX, 2 = GPIO) at
+`0x10003000`, and a read-only boot-ROM header stub at
+`0x0F000000` (fetch faults; no ROM image yet). Registers are
+8-byte slots accessed exactly at their base (size 1/2/4/8);
+loads return low bytes, stores merge low bytes; read-only
+registers fault on store, write-only on load, undefined offsets
+access-fault. Aligned accesses only. The board/DDR map remains
+deferred. There is no machine
 mode: firmware is S-mode code, and the boot ROM is just the first
 S-mode code. This is the f00 supervisor/user split kept deliberately
 simple — LenaOS has exactly two trust levels, so the hardware has
@@ -511,12 +522,13 @@ pushes are a precise-exception and speculation hazard.
 
 Three sources, all delivered to S, precise at instruction boundary
 when `sstatus.SIE` and `sie & sip` (model: dispatch must be enabled):
-**timer** (`time` counter ≥ `stimecmp` CSR, which resets to 2⁶⁴−1 so
-it cannot fire before software arms it — the LenaOS scheduler
-tick and the appliance's wake-up), **external** (SoC interrupt
-controller, claim/complete via MMIO; UART/Ethernet/SD/GPIO — the
-controller's register map is an SoC document, not ISA), **software**
-(IPI, reserved for future SMP; single-core it is a self-interrupt
+**timer** (`time` counter ≥ `stimecmp` CSR, or SoC `mtime` ≥
+`mtimecmp[0]`; both compares reset to 2⁶⁴−1 so neither can fire
+before software arms it — the LenaOS scheduler tick and the
+appliance's wake-up), **external** (PLIC-like SoC controller,
+claim/complete via MMIO, DECISIONS #17; UART RX and GPIO sources
+in the Stage 6a slice, Ethernet/SD later), **software** (SoC
+`msip[0]`, the future SMP IPI; single-core it is a self-interrupt
 mechanism). Enables in `sie`, pending in `sip`, global gate
 `sstatus.SIE`. Priority when several are pending: external > timer >
 software. In `sip` only the SS bit is software-writable; hardware
@@ -674,13 +686,14 @@ encoding around its current internals.
 | Integer ALU/imm/load/store/branch/jump | specified | **implemented** | **implemented** |
 | ALU_R3 (ADDC/SUBB/MADD) | specified | **implemented** | **implemented** |
 | ECALL/EBREAK/ERET, S/U modes, trap + interrupt dispatch | specified | **implemented** (dispatch opt-in) | implemented |
-| CSR file (incl. stimecmp, PMP CSRs, sarch=0x1003) | specified | **implemented** | implemented |
+| CSR file (incl. stimecmp, PMP CSRs, sarch=0x1013) | specified | **implemented** | implemented |
 | PMP (8 regions, TOR/NAPOT, lock) | specified | **implemented** | n/a (CSR writes) |
-| UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | n/a (loads/stores) |
+| UART MMIO (0x10000000/0x10000008) | specified (Stage 1 map) | **implemented** | predefined symbols |
+| SoC timer/GPIO/PLIC/boot-ROM header (Stage 6a) | specified (DECISIONS #17) | **implemented** | predefined symbols |
 | Scalar FP (§7) | specified | **implemented** (Stage 4a) | **implemented** |
 | SIMD (§8) | specified | **implemented** (Stage 4b) | **implemented** |
 | Atomics, crypto | specified | trap illegal (later stages) | reject mnemonic |
-| Paging, TLB | specified | absent (flat memory + PMP) | n/a |
+| Paging, TLB | specified | **implemented** (Stage 5) | n/a |
 | Memory model | TSO specified | single-threaded, trivially TSO | n/a |
 
 Check counts are printed by the test suite (`tests/run-tests.sh`):
@@ -712,4 +725,5 @@ and flagged for Jeff. Summary:
 
 Implementation-stage corners are recorded the same way:
 #12 caches, #13 OOO rename/serialisation, #14 scalar FP,
-#15 SIMD — all in `docs/DECISIONS.md`, flagged for Jeff.
+#15 SIMD, #16 paging/TLB, #17 Stage 6a SoC MMIO map — all in
+`docs/DECISIONS.md`, flagged for Jeff.

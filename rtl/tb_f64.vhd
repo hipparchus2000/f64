@@ -1,14 +1,17 @@
--- f64 Stage 1.5 testbench / minimal SoC (Stage 1 core + I/D caches).
--- Unified RAM 256 KiB at 0 (combinational read, synchronous write, byte
--- enables by dmem_size), UART MMIO: 0x10000000 TX write byte / RX read
--- byte, 0x10000008 status (bit0 RX-ready, bit1 TX-ready, always ready).
--- RAM is not written at UART addresses.  RX byte is consumed when a load
--- from the data register completes in MEM (dmem_re asserted that cycle;
--- MEM instructions never trap or stall, so exactly one consumption).
+-- f64 testbench / minimal SoC.  Unified RAM 256 KiB at 0
+-- (combinational read, synchronous write, byte enables by dmem_size),
+-- UART MMIO: 0x10000000 TX write byte / RX read byte, 0x10000008
+-- status (bit0 RX-ready, bit1 TX-ready, always ready).  Stage 6a
+-- (DECISIONS #17) adds rtl/f64_soc.vhd: timer/GPIO/PLIC/boot-ROM
+-- header on the same committed-MMIO bus, driving the core's
+-- software/timer/external interrupt pins (EXT_IRQ_CYCLE remains as
+-- an extra external test hook, ORed in).  RX byte is consumed when
+-- the MMIO load commits (dmem_re asserted that cycle, exactly once).
 --
 -- Generics: PROG_FILE one 8-hex-digit word per line loaded at 0;
 -- INPUT_FILE one 2-hex-digit byte per line (UART RX queue, may be empty);
--- OUTPUT_FILE written at halt/timeout; MAX_CYCLES post-reset cycle limit.
+-- OUTPUT_FILE written at halt/timeout; MAX_CYCLES post-reset cycle limit;
+-- GPIO_IN external GPIO pin levels (buttons) for pins not driven.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -21,8 +24,9 @@ entity tb_f64 is
     INPUT_FILE  : string  := "input.hex";
     OUTPUT_FILE : string  := "output.txt";
     MAX_CYCLES  : natural := 100000;
-    EXT_IRQ_CYCLE : integer := -1  -- >=0: assert irq_external from this
+    EXT_IRQ_CYCLE : integer := -1; -- >=0: assert irq_external from this
                                    -- post-reset cycle on (test hook)
+    GPIO_IN       : natural := 0   -- external GPIO input pin levels
   );
 end entity tb_f64;
 
@@ -96,6 +100,11 @@ architecture sim of tb_f64 is
     : std_logic_vector(63 downto 0) := (others => '0');
   signal dbg_halted : std_logic := '0';
   signal irq_external_r : std_logic := '0';
+  signal soc_rdata : std_logic_vector(63 downto 0) := (others => '0');
+  signal soc_hit, soc_irq_sw, soc_irq_timer, soc_irq_ext : std_logic := '0';
+  signal uart_rx_ready : std_logic := '0';
+  signal gpio_out_s, gpio_oe_s : std_logic_vector(31 downto 0)
+    := (others => '0');
   signal dbg_reg_addr : std_logic_vector(4 downto 0) := (others => '0');
   signal dbg_ic_hits, dbg_ic_misses, dbg_dc_hits, dbg_dc_misses
     : std_logic_vector(63 downto 0) := (others => '0');
@@ -143,11 +152,27 @@ begin
       dmem_addr => dmem_addr, dmem_wdata => dmem_wdata,
       dmem_rdata => dmem_rdata, dmem_we => dmem_we, dmem_re => dmem_re,
       dmem_size => dmem_size,
-      irq_software => '0', irq_timer => '0', irq_external => irq_external_r,
+      irq_software => soc_irq_sw, irq_timer => soc_irq_timer,
+      irq_external => soc_irq_ext or irq_external_r,
       dbg_pc => dbg_pc, dbg_halted => dbg_halted, dbg_cause => dbg_cause,
       dbg_reg_addr => dbg_reg_addr, dbg_reg_data => dbg_reg_data,
       dbg_icache_hits => dbg_ic_hits, dbg_icache_misses => dbg_ic_misses,
       dbg_dcache_hits => dbg_dc_hits, dbg_dcache_misses => dbg_dc_misses
+    );
+
+  uart_rx_ready <= '1' when rx_idx_r < rx_count_r else '0';
+
+  soc : entity work.f64_soc
+    port map (
+      clk => clk, rst => rst,
+      bus_addr => dmem_addr, bus_wdata => dmem_wdata,
+      bus_we => dmem_we, bus_re => dmem_re, bus_size => dmem_size,
+      bus_rdata => soc_rdata, bus_hit => soc_hit,
+      uart_rx_ready => uart_rx_ready,
+      irq_software => soc_irq_sw, irq_timer => soc_irq_timer,
+      irq_external => soc_irq_ext,
+      gpio_in => std_logic_vector(to_unsigned(GPIO_IN, 32)),
+      gpio_out => gpio_out_s, gpio_oe => gpio_oe_s
     );
 
   -- combinational instruction read
@@ -167,14 +192,17 @@ begin
 
   -- combinational data read: 8 little-endian bytes from addr (zero padded
   -- past RAM end), UART registers intercepted.
-  dmem_read : process(dmem_addr, rx_idx_r, rx_count_r, ram_version_r)
+  dmem_read : process(dmem_addr, rx_idx_r, rx_count_r, ram_version_r,
+                      soc_hit, soc_rdata)
     variable a : unsigned(63 downto 0);
     variable v : std_logic_vector(63 downto 0);
     variable base : integer;
   begin
     a := unsigned(dmem_addr);
     v := (others => '0');
-    if a = UART_DATA then
+    if soc_hit = '1' then
+      v := soc_rdata;
+    elsif a = UART_DATA then
       if rx_idx_r < rx_count_r then
         v(7 downto 0) := rx_mem.read_byte(rx_idx_r);
       end if;
@@ -318,6 +346,10 @@ begin
     write(l, string'("IC_MISS ") & hex64(dbg_ic_misses)); writeline(out_f, l);
     write(l, string'("DC_HIT ") & hex64(dbg_dc_hits)); writeline(out_f, l);
     write(l, string'("DC_MISS ") & hex64(dbg_dc_misses)); writeline(out_f, l);
+    write(l, string'("GPIO_OUT ") & hex64(x"00000000" & gpio_out_s));
+    writeline(out_f, l);
+    write(l, string'("GPIO_OE ") & hex64(x"00000000" & gpio_oe_s));
+    writeline(out_f, l);
     for i in 0 to 31 loop
       dbg_reg_addr <= std_logic_vector(to_unsigned(i, 5));
       wait for 1 ns;

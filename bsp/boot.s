@@ -190,6 +190,9 @@ f64_csr_read_instret:
 f64_wfi:
     wfi
     ret
+f64_cache_clean:
+    cache clean, 0(a0)
+    ret
 f64_ecall:
     ecall
     ret

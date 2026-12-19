@@ -34,6 +34,15 @@
 --   0x10007000 DDR stub (DECISIONS #24): STATUS/SIZE/RAM_BASE,
 --              read-only discovery, init done at reset in sim;
 --              SIZE = RAM_SIZE_BYTES generic (configured RAM)
+--   0x10008000 display (DECISIONS #25): CTRL/STATUS(W1C)/FB_BASE/
+--              WIDTH/HEIGHT/STRIDE/FORMAT/PERIOD shadow-latched at
+--              enable + frame boundary, FRAME_COUNT/FRAME_HASH
+--              (FNV-1a/32 of visible bytes) /CAPS read-only;
+--              reset mode 1280x720 XRGB8888 disabled, PLIC source
+--              6 = irq_enable & vsync.  Scanout reads physical RAM
+--              1 byte/clock via fb_addr/fb_data (TB multiport; FPGA
+--              = arbitrated DDR channel, TMDS is FPGA-stage).
+--              Not D-cache coherent: software cache-cleans the FB.
 --   0x20000000 boot ROM header stub (moved #24) (read-only, fetch faults in core;
 --              +0x40 = RAM size, same generic)
 --
@@ -96,7 +105,10 @@ entity f64_soc is
     ps2_kbd_tx_data  : out std_logic_vector(7 downto 0);
     ps2_kbd_tx_valid : out std_logic;
     ps2_mouse_tx_data  : out std_logic_vector(7 downto 0);
-    ps2_mouse_tx_valid : out std_logic
+    ps2_mouse_tx_valid : out std_logic;
+    -- display scanout read port (DECISIONS #25)
+    fb_addr : out std_logic_vector(63 downto 0);
+    fb_data : in  std_logic_vector(7 downto 0)
   );
 end entity f64_soc;
 
@@ -117,6 +129,7 @@ architecture rtl of f64_soc is
   constant SD_BASE      : u64 := x"0000000010005000";
   constant PS2_BASE     : u64 := x"0000000010006000";
   constant DDR_BASE     : u64 := x"0000000010007000";
+  constant DISP_BASE    : u64 := x"0000000010008000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
@@ -193,6 +206,30 @@ architecture rtl of f64_soc is
   signal ps2_en_r   : std_logic_vector(1 downto 0) := (others => '1');
   signal ps2_tx_data_r : ps2_fifo_t := (others => (others => (others => '0')));
   signal ps2_tx_valid_r : std_logic_vector(1 downto 0) := (others => '0');
+  -- Stage 6e display (DECISIONS #25): shadow config + latched
+  -- scanout state.  Reset mode 1280x720 XRGB8888, FB at 16 MiB.
+  signal disp_ctrl_r   : u32 := (others => '0');
+  signal disp_fb_r     : u64 := x"0000000001000000";
+  signal disp_width_r  : u32 := to_unsigned(1280, 32);
+  signal disp_height_r : u32 := to_unsigned(720, 32);
+  signal disp_stride_r : u32 := to_unsigned(5120, 32);
+  signal disp_format_r : u32 := (others => '0');
+  signal disp_period_r : u32 := (others => '0');  -- 0 = auto
+  signal disp_count_r  : u64 := (others => '0');
+  signal disp_hash_r   : u32 := (others => '0');
+  signal disp_vsync_r  : std_logic := '0';
+  signal disp_error_r  : std_logic := '0';
+  signal disp_active_r : std_logic := '0';
+  signal disp_lat_fb_r     : u64 := (others => '0');
+  signal disp_lat_row_r    : u32 := (others => '0');
+  signal disp_lat_stride_r : u32 := (others => '0');
+  signal disp_lat_vis_r    : u32 := (others => '0');
+  signal disp_lat_period_r : u32 := (others => '0');
+  signal disp_tick_r   : u32 := (others => '0');
+  signal disp_scan_r   : u32 := (others => '0');
+  signal disp_row_r    : u32 := (others => '0');
+  signal disp_col_r    : u32 := (others => '0');
+  signal disp_hash_work_r : u32 := x"811C9DC5";  -- FNV-1a offset
 
   -- SD command CRC7 (poly x^7+x^3+1) over the 5 command bytes.
   function sd_crc7(cmd : unsigned(7 downto 0); arg : u32)
@@ -226,6 +263,29 @@ architecture rtl of f64_soc is
       end if;
     end loop;
     return c;
+  end function;
+
+  -- Display mode validity (DECISIONS #25), mirroring the golden
+  -- model _disp_mode_valid: format 0 XRGB8888 / 1 RGB565, size and
+  -- stride bounds, 8-aligned FB wholly inside configured RAM.
+  function disp_valid(fb : u64; w, h, stride, fmt : u32;
+                      ram : natural) return boolean is
+    variable bpp : natural;
+    variable row : natural;
+    variable end_v : u64;
+  begin
+    if fmt > 1 or w < 16 or w > 1920 or h < 16 or h > 1200 then
+      return false;
+    end if;
+    if fmt = 0 then bpp := 4; else bpp := 2; end if;
+    row := to_integer(w) * bpp;
+    if stride < to_unsigned(row, 32) or stride > 16384 then
+      return false;
+    end if;
+    if fb(2 downto 0) /= "000" then return false; end if;
+    end_v := fb + resize(stride * (h - 1), 64)
+             + to_unsigned(row, 64);
+    return end_v <= to_unsigned(ram, 64);
   end function;
 
   function reg_slot(addr : u64; base : u64; lo : natural; hi : natural)
@@ -283,6 +343,9 @@ begin
   ps2_mouse_tx_data <= std_logic_vector(ps2_tx_data_r(1, 0));
   ps2_kbd_tx_valid <= ps2_tx_valid_r(0);
   ps2_mouse_tx_valid <= ps2_tx_valid_r(1);
+  fb_addr <= std_logic_vector(disp_lat_fb_r
+             + resize(disp_row_r * disp_lat_stride_r, 64)
+             + resize(disp_col_r, 64));
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
 
@@ -297,6 +360,7 @@ begin
     variable rdata_v : u64;
     variable hit_v   : boolean;
     variable ctx_v   : integer;
+    variable disp_status_v : u32;
   begin
     addr := unsigned(bus_addr);
     pins_v := (gpio_out_r and gpio_oe_r)
@@ -323,6 +387,10 @@ begin
     if ps2_irq_en_r(1) = '1' and ps2_cnt_r(1) > 0
        and claimed_r(5) = -1 then
       pending_v(5) := '1';
+    end if;
+    if disp_ctrl_r(1) = '1' and disp_vsync_r = '1'
+       and claimed_r(6) = -1 then
+      pending_v(6) := '1';
     end if;
 
     -- Claim candidate per context: highest priority above threshold
@@ -444,6 +512,28 @@ begin
     elsif addr = PS2_BASE + 16#20# or addr = PS2_BASE + 16#120# then
       ctx_v := 0; if addr = PS2_BASE + 16#120# then ctx_v := 1; end if;
       if ps2_en_r(ctx_v) = '1' then rdata_v := to_unsigned(1, 64); end if;
+    elsif reg_slot(addr, DISP_BASE, 16#00#, 16#50#) then
+      disp_status_v := (others => '0');
+      disp_status_v(0) := disp_active_r;
+      disp_status_v(1) := disp_vsync_r;
+      if disp_valid(disp_fb_r, disp_width_r, disp_height_r,
+                    disp_stride_r, disp_format_r, RAM_SIZE_BYTES) then
+        disp_status_v(2) := '1';
+      end if;
+      disp_status_v(3) := disp_error_r;
+      case to_integer(addr - DISP_BASE) is
+        when 16#00# => rdata_v := resize(disp_ctrl_r, 64);
+        when 16#08# => rdata_v := resize(disp_status_v, 64);
+        when 16#10# => rdata_v := disp_fb_r;
+        when 16#18# => rdata_v := resize(disp_width_r, 64);
+        when 16#20# => rdata_v := resize(disp_height_r, 64);
+        when 16#28# => rdata_v := resize(disp_stride_r, 64);
+        when 16#30# => rdata_v := resize(disp_format_r, 64);
+        when 16#38# => rdata_v := resize(disp_period_r, 64);
+        when 16#40# => rdata_v := disp_count_r;
+        when 16#48# => rdata_v := resize(disp_hash_r, 64);
+        when others => rdata_v := x"000304B007800001";  -- CAPS
+      end case;
     else
       hit_v := false;
     end if;
@@ -467,6 +557,11 @@ begin
     variable fail_v       : boolean;
     variable fail_err_v   : natural range 0 to 15;
     variable succ_v       : boolean;
+    variable disp_hash_v  : u32;
+    variable disp_scanned_v : u32;
+    variable disp_new_ctrl_v : u32;
+    variable disp_bpp_v   : natural;
+    variable disp_row_v   : natural;
   begin
     if rising_edge(clk) then
       if rst = '1' then
@@ -499,6 +594,22 @@ begin
         ps2_cnt_r <= (others => 0); ps2_ovf_r <= (others => '0');
         ps2_irq_en_r <= (others => '0'); ps2_en_r <= (others => '1');
         ps2_tx_valid_r <= (others => '0');
+        disp_ctrl_r <= (others => '0');
+        disp_fb_r <= x"0000000001000000";
+        disp_width_r <= to_unsigned(1280, 32);
+        disp_height_r <= to_unsigned(720, 32);
+        disp_stride_r <= to_unsigned(5120, 32);
+        disp_format_r <= (others => '0');
+        disp_period_r <= (others => '0');
+        disp_count_r <= (others => '0');
+        disp_hash_r <= (others => '0');
+        disp_vsync_r <= '0'; disp_error_r <= '0';
+        disp_active_r <= '0';
+        disp_tick_r <= (others => '0');
+        disp_scan_r <= (others => '0');
+        disp_row_r <= (others => '0');
+        disp_col_r <= (others => '0');
+        disp_hash_work_r <= x"811C9DC5";
       else
         mtime_r <= mtime_r + 1;          -- write below overrides
         addr := unsigned(bus_addr);
@@ -539,6 +650,75 @@ begin
                         and ps2_en_r(1) = '1' and ps2_cnt_r(1) < 16)) then
               ps2_cnt_r(ctx_v) <= ps2_cnt_r(ctx_v) - 1;
             end if;
+          end if;
+        end if;
+
+        -- Display scanout tick (DECISIONS #25): one visible byte
+        -- hashed per clock; at period expiry frame_count/vsync,
+        -- hash latched if the scan completed (else underrun
+        -- ERROR), shadow config re-latched for the next frame.
+        -- Bus writes below override same-cycle active/ctrl/W1C.
+        if disp_active_r = '1' then
+          disp_hash_v := resize(
+            (disp_hash_work_r xor resize(unsigned(fb_data), 32))
+            * to_unsigned(16777619, 32), 32);
+          disp_scanned_v := disp_scan_r;
+          if disp_scan_r < disp_lat_vis_r then
+            disp_hash_work_r <= disp_hash_v;
+            disp_scan_r <= disp_scan_r + 1;
+            disp_scanned_v := disp_scan_r + 1;
+            if disp_col_r + 1 >= disp_lat_row_r then
+              disp_col_r <= (others => '0');
+              disp_row_r <= disp_row_r + 1;
+            else
+              disp_col_r <= disp_col_r + 1;
+            end if;
+          end if;
+          if disp_tick_r + 1 >= disp_lat_period_r then
+            disp_count_r <= disp_count_r + 1;
+            disp_vsync_r <= '1';
+            if disp_scanned_v >= disp_lat_vis_r then
+              if disp_scan_r < disp_lat_vis_r then
+                disp_hash_r <= disp_hash_v;
+              else
+                disp_hash_r <= disp_hash_work_r;
+              end if;
+            else
+              disp_error_r <= '1';       -- underrun, hash stale
+            end if;
+            disp_tick_r <= (others => '0');
+            disp_scan_r <= (others => '0');
+            disp_row_r <= (others => '0');
+            disp_col_r <= (others => '0');
+            disp_hash_work_r <= x"811C9DC5";
+            if disp_ctrl_r(0) = '1' then
+              if disp_valid(disp_fb_r, disp_width_r, disp_height_r,
+                            disp_stride_r, disp_format_r,
+                            RAM_SIZE_BYTES) then
+                if disp_format_r = 0 then disp_bpp_v := 4;
+                else disp_bpp_v := 2; end if;
+                disp_row_v := to_integer(disp_width_r) * disp_bpp_v;
+                disp_lat_fb_r <= disp_fb_r;
+                disp_lat_row_r <= to_unsigned(disp_row_v, 32);
+                disp_lat_stride_r <= disp_stride_r;
+                disp_lat_vis_r <= resize(
+                  to_unsigned(disp_row_v, 32) * disp_height_r, 32);
+                if disp_period_r = 0 then
+                  disp_lat_period_r <= resize(
+                    to_unsigned(disp_row_v, 32) * disp_height_r, 32);
+                else
+                  disp_lat_period_r <= disp_period_r;
+                end if;
+                disp_active_r <= '1';
+              else
+                disp_active_r <= '0';
+                disp_error_r <= '1';
+              end if;
+            else
+              disp_active_r <= '0';
+            end if;
+          else
+            disp_tick_r <= disp_tick_r + 1;
           end if;
         end if;
 
@@ -676,6 +856,61 @@ begin
               ps2_head_r(ctx_v) <= 0; ps2_tail_r(ctx_v) <= 0;
               ps2_cnt_r(ctx_v) <= 0; ps2_ovf_r(ctx_v) <= '0';
             end if;
+          elsif addr = DISP_BASE then
+            disp_new_ctrl_v := merge32(disp_ctrl_r, wdata, size)
+                               and x"00000003";
+            disp_ctrl_r <= disp_new_ctrl_v;
+            if disp_new_ctrl_v(0) = '1' and disp_ctrl_r(0) = '0' then
+              -- Enable transition: latch shadow config now.
+              if disp_valid(disp_fb_r, disp_width_r, disp_height_r,
+                            disp_stride_r, disp_format_r,
+                            RAM_SIZE_BYTES) then
+                if disp_format_r = 0 then disp_bpp_v := 4;
+                else disp_bpp_v := 2; end if;
+                disp_row_v := to_integer(disp_width_r) * disp_bpp_v;
+                disp_lat_fb_r <= disp_fb_r;
+                disp_lat_row_r <= to_unsigned(disp_row_v, 32);
+                disp_lat_stride_r <= disp_stride_r;
+                disp_lat_vis_r <= resize(
+                  to_unsigned(disp_row_v, 32) * disp_height_r, 32);
+                if disp_period_r = 0 then
+                  disp_lat_period_r <= resize(
+                    to_unsigned(disp_row_v, 32) * disp_height_r, 32);
+                else
+                  disp_lat_period_r <= disp_period_r;
+                end if;
+                disp_tick_r <= (others => '0');
+                disp_scan_r <= (others => '0');
+                disp_row_r <= (others => '0');
+                disp_col_r <= (others => '0');
+                disp_hash_work_r <= x"811C9DC5";
+                disp_active_r <= '1';
+              else
+                disp_active_r <= '0';
+                disp_error_r <= '1';
+              end if;
+            elsif disp_new_ctrl_v(0) = '0' then
+              disp_active_r <= '0';
+            end if;
+          elsif addr = DISP_BASE + 16#08# then
+            if masked64(wdata, size)(1) = '1' then
+              disp_vsync_r <= '0';
+            end if;
+            if masked64(wdata, size)(3) = '1' then
+              disp_error_r <= '0';
+            end if;
+          elsif addr = DISP_BASE + 16#10# then
+            disp_fb_r <= merge64(disp_fb_r, wdata, size);
+          elsif addr = DISP_BASE + 16#18# then
+            disp_width_r <= merge32(disp_width_r, wdata, size);
+          elsif addr = DISP_BASE + 16#20# then
+            disp_height_r <= merge32(disp_height_r, wdata, size);
+          elsif addr = DISP_BASE + 16#28# then
+            disp_stride_r <= merge32(disp_stride_r, wdata, size);
+          elsif addr = DISP_BASE + 16#30# then
+            disp_format_r <= merge32(disp_format_r, wdata, size);
+          elsif addr = DISP_BASE + 16#38# then
+            disp_period_r <= merge32(disp_period_r, wdata, size);
           elsif addr >= SD_BASE + 16#200#
                 and addr < SD_BASE + 16#400# then
             if sd_state_r = SD_IDLE then     -- ignored while BUSY

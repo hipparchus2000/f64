@@ -128,6 +128,8 @@ architecture sim of tb_f64 is
   signal ps2_kbd_tx_data_s, ps2_mouse_tx_data_s
     : std_logic_vector(7 downto 0) := (others => '0');
   signal ps2_kbd_tx_valid_s, ps2_mouse_tx_valid_s : std_logic := '0';
+  signal fb_addr_s : std_logic_vector(63 downto 0) := (others => '0');
+  signal fb_data_s : std_logic_vector(7 downto 0) := (others => '0');
   signal rx_count_r: natural := 0;
   signal rx_idx_r  : natural := 0;
   signal tx_count_r: natural := 0;
@@ -340,8 +342,25 @@ begin
       ps2_kbd_tx_data => ps2_kbd_tx_data_s,
       ps2_kbd_tx_valid => ps2_kbd_tx_valid_s,
       ps2_mouse_tx_data => ps2_mouse_tx_data_s,
-      ps2_mouse_tx_valid => ps2_mouse_tx_valid_s
+      ps2_mouse_tx_valid => ps2_mouse_tx_valid_s,
+      fb_addr => fb_addr_s, fb_data => fb_data_s
     );
+
+  -- Display scanout read port (DECISIONS #25): combinational byte
+  -- read from physical RAM, behavioural multiport in simulation;
+  -- on FPGA this is a DDR read channel arbitrated against the core
+  -- (and software cache-cleans the framebuffer, scanout is not
+  -- D-cache coherent).
+  fb_read : process(fb_addr_s, ram_version_r)
+    variable a : unsigned(63 downto 0);
+  begin
+    a := unsigned(fb_addr_s);
+    if a < RAM_SIZE_BYTES then
+      fb_data_s <= ram_mem.read_byte(to_integer(a(27 downto 0)));
+    else
+      fb_data_s <= (others => '0');
+    end if;
+  end process;
 
   -- Behavioural SD card, SPI mode 0 (DECISIONS #19): MOSI sampled
   -- on SCK rising, MISO advanced on SCK falling.  Byte protocol:

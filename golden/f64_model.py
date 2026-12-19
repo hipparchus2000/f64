@@ -271,6 +271,7 @@ PLIC_SRC_GPIO = 2
 PLIC_SRC_SD = 3
 PLIC_SRC_PS2_KBD = 4
 PLIC_SRC_PS2_MOUSE = 5
+PLIC_SRC_DISPLAY = 6
 # Stage 6b SD-over-SPI controller (DECISIONS #19, flagged for Jeff):
 # one 4 KiB page after the PLIC's two.  CONTROL is write-only (store
 # a command: 0 nop, 1 INIT, 2 READ/CMD17, 3 WRITE/CMD24, anything
@@ -340,6 +341,48 @@ DDR_STATUS = DDR_BASE + 0x00     # RO: 1 | 2 | (1 << 8)
 DDR_SIZE = DDR_BASE + 0x08       # RO64 configured RAM bytes
 DDR_RAM_BASE = DDR_BASE + 0x10   # RO64 = 0
 DDR_STATUS_VALUE = 1 | 2 | (1 << 8)
+# Stage 6e HDMI/display framebuffer controller (DECISIONS #25,
+# flagged for Jeff): one 4 KiB page.  Simulation scanout reads the
+# framebuffer from physical RAM one byte per tick (model: retired
+# instruction, RTL: clock), hashing visible bytes (stride padding
+# skipped) with FNV-1a/32 into FRAME_HASH at each vsync; no TMDS
+# encoding in this slice (FPGA stage).  Config registers are
+# shadowed: they latch at enable and at each frame boundary, so a
+# mid-frame mode change never tears the timing.  PERIOD is ticks
+# per frame, 0 = auto (visible bytes, so scanout just completes);
+# a shorter period underruns (ERROR sticky, hash not updated).
+# PLIC source 6 = CTRL.irq_enable & STATUS.vsync (sticky, W1C).
+# Scanout is NOT coherent with the D-cache: software cache-cleans
+# the framebuffer before enabling / after drawing (BSP does).
+DISP_BASE = 0x10008000
+DISP_CTRL = DISP_BASE + 0x00        # RW bit0 enable, bit1 irq_enable
+DISP_STATUS = DISP_BASE + 0x08      # RW: active/vsync(W1C)/valid/error(W1C)
+DISP_FB_BASE = DISP_BASE + 0x10     # RW64 physical RAM address
+DISP_WIDTH = DISP_BASE + 0x18       # RW32 pixels
+DISP_HEIGHT = DISP_BASE + 0x20      # RW32 lines
+DISP_STRIDE = DISP_BASE + 0x28      # RW32 bytes per line
+DISP_FORMAT = DISP_BASE + 0x30      # RW32 0=XRGB8888, 1=RGB565
+DISP_PERIOD = DISP_BASE + 0x38      # RW32 ticks/frame, 0=auto
+DISP_FRAME_COUNT = DISP_BASE + 0x40  # RO64 vsyncs since reset
+DISP_FRAME_HASH = DISP_BASE + 0x48   # RO32 FNV-1a of last full frame
+DISP_CAPS = DISP_BASE + 0x50         # RO64 ver|max_w<<16|max_h<<32|fmts<<48
+DISP_CTRL_ENABLE, DISP_CTRL_IRQ = 1, 2
+DISP_ST_ACTIVE, DISP_ST_VSYNC = 1, 2
+DISP_ST_VALID, DISP_ST_ERROR = 4, 8
+DISP_FMT_XRGB8888, DISP_FMT_RGB565 = 0, 1
+DISP_BPP = {0: 4, 1: 2}
+DISP_MAX_W, DISP_MAX_H, DISP_MAX_STRIDE = 1920, 1200, 16384
+DISP_MIN_W, DISP_MIN_H = 16, 16
+DISP_DEFAULT_FB = 0x1000000         # 16 MiB: clear of image/heap/stack
+DISP_CAPS_VALUE = (1 | (DISP_MAX_W << 16) | (DISP_MAX_H << 32)
+                   | (0b11 << 48))
+FNV1A32_OFFSET, FNV1A32_PRIME = 2166136261, 16777619
+
+
+def fnv1a32(data, h=FNV1A32_OFFSET):
+    for b in data:
+        h = ((h ^ b) * FNV1A32_PRIME) & 0xFFFFFFFF
+    return h
 
 
 def sd_pattern_byte(lba, offset):
@@ -386,6 +429,11 @@ def soc_register(pa):
         return ("bootrom", True, False)
     if pa in (DDR_STATUS, DDR_SIZE, DDR_RAM_BASE):
         return ("ddr_ro", True, False)
+    if pa in (DISP_CTRL, DISP_STATUS, DISP_FB_BASE, DISP_WIDTH,
+              DISP_HEIGHT, DISP_STRIDE, DISP_FORMAT, DISP_PERIOD):
+        return ("disp_rw", True, True)
+    if pa in (DISP_FRAME_COUNT, DISP_FRAME_HASH, DISP_CAPS):
+        return ("disp_ro", True, False)
     if pa == MTIME:
         return ("mtime", True, True)
     if pa == MTIME_FREQ:
@@ -1047,13 +1095,15 @@ class SparseMem:
             start, stop, step = key.indices(self.size)
             assert step == 1, "SparseMem slice step"
             out = bytearray(stop - start)
-            for off in range(0, len(out), self.PAGE):
+            off = 0
+            while off < len(out):
                 addr = start + off
                 page = self.pages.get(addr // self.PAGE)
+                lo = addr % self.PAGE
+                n = min(self.PAGE - lo, len(out) - off)
                 if page is not None:
-                    lo = addr % self.PAGE
-                    n = min(self.PAGE - lo, len(out) - off)
                     out[off:off + n] = page[lo:lo + n]
+                off += n
             return bytes(out)
         if key < 0:
             key += self.size
@@ -1066,7 +1116,8 @@ class SparseMem:
             assert step == 1, "SparseMem slice step"
             data = bytes(value)
             assert len(data) == stop - start, "SparseMem slice size"
-            for off in range(0, len(data), self.PAGE):
+            off = 0
+            while off < len(data):
                 addr = start + off
                 page = self.pages.get(addr // self.PAGE)
                 if page is None:
@@ -1075,6 +1126,7 @@ class SparseMem:
                 lo = addr % self.PAGE
                 n = min(self.PAGE - lo, len(data) - off)
                 page[lo:lo + n] = data[off:off + n]
+                off += n
             return
         if key < 0:
             key += self.size
@@ -1195,6 +1247,27 @@ class F64:
         for i, data in enumerate((ps2_kbd_in, ps2_mouse_in)):
             for b in bytes(data):
                 self._ps2_rx(i, b)
+        # Stage 6e display (DECISIONS #25): reset mode is the
+        # default 1280x720 XRGB8888, disabled; FB default sits
+        # above the BSP layout in the 256 MiB config (invalid, so
+        # STATUS.valid=0, in the legacy 256 KiB sim config until
+        # software points it at real RAM).
+        self.disp_ctrl = 0
+        self.disp_fb_base = DISP_DEFAULT_FB
+        self.disp_width = 1280
+        self.disp_height = 720
+        self.disp_stride = 1280 * 4
+        self.disp_format = DISP_FMT_XRGB8888
+        self.disp_period = 0            # auto
+        self.disp_frame_count = 0
+        self.disp_frame_hash = 0
+        self.disp_vsync = False
+        self.disp_error = False
+        self.disp_active = False
+        self._disp_latched = None       # dict, see _disp_latch
+        self._disp_tick_in_frame = 0
+        self._disp_scan_idx = 0         # visible byte index
+        self._disp_hash_work = FNV1A32_OFFSET
 
     # -- UART --------------------------------------------------------------
     def _uart_rx_ready(self):
@@ -1239,6 +1312,105 @@ class F64:
             st |= PS2_ST_OVERFLOW
         return st
 
+    # -- Stage 6e display (DECISIONS #25) --------------------------------
+    def _disp_mode_valid(self):
+        bpp = DISP_BPP.get(self.disp_format)
+        if bpp is None:
+            return False
+        if not (DISP_MIN_W <= self.disp_width <= DISP_MAX_W
+                and DISP_MIN_H <= self.disp_height <= DISP_MAX_H):
+            return False
+        row = self.disp_width * bpp
+        if not (row <= self.disp_stride <= DISP_MAX_STRIDE):
+            return False
+        if self.disp_fb_base & 7:
+            return False
+        end = (self.disp_fb_base
+               + self.disp_stride * (self.disp_height - 1) + row)
+        return end <= self.mem_size
+
+    def _disp_status(self):
+        st = 0
+        if self.disp_active:
+            st |= DISP_ST_ACTIVE
+        if self.disp_vsync:
+            st |= DISP_ST_VSYNC
+        if self._disp_mode_valid():
+            st |= DISP_ST_VALID
+        if self.disp_error:
+            st |= DISP_ST_ERROR
+        return st
+
+    def _disp_latch(self):
+        """Latch shadow config for a new frame; invalid mode stops
+        scanout and sticks ERROR (CTRL.enable stays set)."""
+        if not self._disp_mode_valid():
+            self.disp_active = False
+            self._disp_latched = None
+            self.disp_error = True
+            return
+        bpp = DISP_BPP[self.disp_format]
+        row = self.disp_width * bpp
+        visible = row * self.disp_height
+        self._disp_latched = {
+            "fb": self.disp_fb_base, "row": row,
+            "stride": self.disp_stride, "visible": visible,
+            "period": self.disp_period or visible}
+        self.disp_active = True
+        self._disp_tick_in_frame = 0
+        self._disp_scan_idx = 0
+        self._disp_hash_work = FNV1A32_OFFSET
+
+    def _disp_tick(self, n=1):
+        """Advance scanout n ticks (1 byte hashed per tick)."""
+        while n > 0 and self.disp_active:
+            lat = self._disp_latched
+            step = min(n, lat["period"] - self._disp_tick_in_frame)
+            if self._disp_scan_idx < lat["visible"]:
+                chunk = min(step, lat["visible"] - self._disp_scan_idx)
+                idx = self._disp_scan_idx
+                h = self._disp_hash_work
+                for i in range(idx, idx + chunk):
+                    addr = (lat["fb"] + (i // lat["row"]) * lat["stride"]
+                            + (i % lat["row"]))
+                    h = ((h ^ self.mem[addr]) * FNV1A32_PRIME) & 0xFFFFFFFF
+                self._disp_hash_work = h
+                self._disp_scan_idx += chunk
+                self._disp_tick_in_frame += chunk
+                n -= chunk
+            else:
+                self._disp_tick_in_frame += step
+                n -= step
+            if self._disp_tick_in_frame >= lat["period"]:
+                self.disp_frame_count = (self.disp_frame_count + 1) & MASK64
+                self.disp_vsync = True
+                if self._disp_scan_idx >= lat["visible"]:
+                    self.disp_frame_hash = self._disp_hash_work
+                else:
+                    self.disp_error = True      # underrun: hash stale
+                if self.disp_ctrl & DISP_CTRL_ENABLE:
+                    self._disp_latch()
+                else:
+                    self.disp_active = False
+
+    def _disp_frame_bytes(self):
+        """Visible bytes of the latched (or configured) frame, for
+        dump/hash checks by tests and the future Rust emulator."""
+        lat = self._disp_latched
+        if lat is None:
+            if not self._disp_mode_valid():
+                return b""
+            row = self.disp_width * DISP_BPP[self.disp_format]
+            lat = {"fb": self.disp_fb_base, "row": row,
+                   "stride": self.disp_stride}
+        out = bytearray()
+        rows = lat["visible"] // lat["row"] if "visible" in lat \
+            else self.disp_height
+        for r in range(rows):
+            start = lat["fb"] + r * lat["stride"]
+            out += bytes(self.mem[start:start + lat["row"]])
+        return bytes(out)
+
     def _plic_source_level(self, src):
         if src == PLIC_SRC_UART:
             return self._uart_rx_ready()
@@ -1250,6 +1422,8 @@ class F64:
             return bool(self.ps2_irq_enable[0] and self.ps2_fifo[0])
         if src == PLIC_SRC_PS2_MOUSE:
             return bool(self.ps2_irq_enable[1] and self.ps2_fifo[1])
+        if src == PLIC_SRC_DISPLAY:
+            return bool(self.disp_ctrl & DISP_CTRL_IRQ and self.disp_vsync)
         return False
 
     def _plic_pending_bits(self):
@@ -1359,6 +1533,28 @@ class F64:
             return self.mem_size
         if pa == DDR_RAM_BASE:
             return RAM_BASE
+        if pa == DISP_CTRL:
+            return self.disp_ctrl
+        if pa == DISP_STATUS:
+            return self._disp_status()
+        if pa == DISP_FB_BASE:
+            return self.disp_fb_base
+        if pa == DISP_WIDTH:
+            return self.disp_width
+        if pa == DISP_HEIGHT:
+            return self.disp_height
+        if pa == DISP_STRIDE:
+            return self.disp_stride
+        if pa == DISP_FORMAT:
+            return self.disp_format
+        if pa == DISP_PERIOD:
+            return self.disp_period
+        if pa == DISP_FRAME_COUNT:
+            return self.disp_frame_count
+        if pa == DISP_FRAME_HASH:
+            return self.disp_frame_hash
+        if pa == DISP_CAPS:
+            return DISP_CAPS_VALUE
         if pa == MTIME:
             return self.mtime
         if pa == MTIME_FREQ:
@@ -1492,6 +1688,31 @@ class F64:
                     if (value & 2) or not self.ps2_enable[i]:
                         self.ps2_fifo[i] = []
                         self.ps2_overflow[i] = False
+        elif pa == DISP_CTRL:
+            old = self.disp_ctrl
+            self.disp_ctrl = merge(old) & 0x3
+            if self.disp_ctrl & DISP_CTRL_ENABLE \
+                    and not old & DISP_CTRL_ENABLE:
+                self._disp_latch()
+            elif not self.disp_ctrl & DISP_CTRL_ENABLE:
+                self.disp_active = False
+        elif pa == DISP_STATUS:
+            if value & DISP_ST_VSYNC:
+                self.disp_vsync = False
+            if value & DISP_ST_ERROR:
+                self.disp_error = False
+        elif pa == DISP_FB_BASE:
+            self.disp_fb_base = merge(self.disp_fb_base) & MASK64
+        elif pa == DISP_WIDTH:
+            self.disp_width = merge(self.disp_width) & 0xFFFFFFFF
+        elif pa == DISP_HEIGHT:
+            self.disp_height = merge(self.disp_height) & 0xFFFFFFFF
+        elif pa == DISP_STRIDE:
+            self.disp_stride = merge(self.disp_stride) & 0xFFFFFFFF
+        elif pa == DISP_FORMAT:
+            self.disp_format = merge(self.disp_format) & 0xFFFFFFFF
+        elif pa == DISP_PERIOD:
+            self.disp_period = merge(self.disp_period) & 0xFFFFFFFF
         else:
             raise AssertionError(f"_soc_write undecodable {pa:#x}")
 
@@ -1813,6 +2034,41 @@ class F64:
         # pending (timer/external/injected) is ORed in on read.
         return (self.csrs["sip"] & (1 << IRQ["SS"])) | self._hw_pending_bits()
 
+    def _wfi_fast_forward(self):
+        """WFI idle: advance time to the next enabled pending
+        interrupt (timer compare or display vsync via PLIC), as the
+        RTL idles cycles until sie & sip.  No event in reach (or
+        sie=0) is a NOP, matching the old model behaviour; the
+        advance is capped so a far compare cannot hang the model.
+        mtime/time/cycle/display advance; instret does not (the WFI
+        itself retires once, ticked by the caller)."""
+        sie = self.csrs["sie"] & IRQ_MASK
+        if not sie or sie & self._sip_read():
+            return
+        deltas = []
+        if sie & (1 << IRQ["ST"]):
+            for cmp_v, now in ((self.soc_mtimecmp[0], self.mtime),
+                               (self.csrs["stimecmp"], self.csrs["time"])):
+                if cmp_v > now:
+                    deltas.append(cmp_v - now)
+        if sie & (1 << IRQ["SE"]) and self.disp_active \
+                and self.disp_ctrl & DISP_CTRL_IRQ \
+                and not self.disp_vsync \
+                and self.plic_claimed_by[PLIC_SRC_DISPLAY] is None \
+                and (self.plic_enable[0] >> PLIC_SRC_DISPLAY) & 1 \
+                and self.plic_priority[PLIC_SRC_DISPLAY] \
+                > self.plic_threshold[0]:
+            deltas.append(self._disp_latched["period"]
+                          - self._disp_tick_in_frame)
+        if not deltas:
+            return
+        delta = min(min(deltas), 50_000_000)
+        self.mtime = (self.mtime + delta) & MASK64
+        if not (self.csrs["sstatus"] & SSTATUS["CFREEZE"]):
+            self.csrs["cycle"] = (self.csrs["cycle"] + delta) & MASK64
+            self.csrs["time"] = (self.csrs["time"] + delta) & MASK64
+        self._disp_tick(delta)
+
     def _take_interrupt(self):
         """At an instruction boundary: dispatch a pending enabled
         interrupt if dispatch is on and sstatus.SIE is set.
@@ -2034,6 +2290,7 @@ class F64:
             self.csrs["time"] = (self.csrs["time"] + 1) & MASK64
         # SoC mtime always ticks (CFREEZE freezes core counters only).
         self.mtime = (self.mtime + 1) & MASK64
+        self._disp_tick(1)
 
     def _atomic(self, op, rd, rs2_field, funct, addr, src, pc, word):
         """LR/SC/AMO (F64-ISA.md section 12, DECISIONS #21).
@@ -2726,7 +2983,8 @@ class F64:
         if funct15 == SYS_FUNCT["WFI"]:
             if self.mode == "U":
                 raise Trap(CAUSE["ILLEGAL"], pc, word)
-            return pc + 4  # model: no idle state; interrupt checks at step()
+            self._wfi_fast_forward()
+            return pc + 4
         if funct15 == SYS_FUNCT["SFENCE_VMA"]:
             if self.mode == "U":
                 raise Trap(CAUSE["ILLEGAL"], pc, word)
@@ -4240,6 +4498,90 @@ def self_test():
     cpu.load_program(prog)
     check(cpu.run(max_steps=10000) == "ebreak" and cpu.regs[20] == 1,
           "soc: mmio timer interrupt program")
+
+    # ---- Stage 6e display framebuffer (DECISIONS #25) ----
+    cpu = F64(mem_size=1 << 20)
+    check(cpu.read_mem(DISP_WIDTH, 8) == 1280
+          and cpu.read_mem(DISP_HEIGHT, 8) == 720
+          and cpu.read_mem(DISP_STRIDE, 8) == 5120
+          and cpu.read_mem(DISP_FORMAT, 8) == DISP_FMT_XRGB8888
+          and cpu.read_mem(DISP_CAPS, 8) == DISP_CAPS_VALUE,
+          "disp: reset default mode 1280x720 XRGB8888 + caps")
+    check(cpu.read_mem(DISP_STATUS, 8) == 0,
+          "disp: default FB outside 1MiB config -> not valid/active")
+    check(F64().read_mem(DISP_STATUS, 8) == DISP_ST_VALID,
+          "disp: default mode valid in 256MiB config")
+    expect_access(cpu, lambda: cpu.write_mem(DISP_FRAME_COUNT, 8, 0),
+                  CAUSE["STORE_ACCESS"], "disp: frame_count read-only")
+    expect_access(cpu, lambda: cpu.read_mem(DISP_BASE + 0x58, 8),
+                  CAUSE["LOAD_ACCESS"], "disp: undefined offset faults")
+    # Small test mode 64x48, stride 288 (32B padding/row), pattern FB.
+    fb, stride = 0x80000, 288
+    for off in range(stride * 48):
+        cpu.mem[fb + off] = (off * 7 + (off >> 3)) & 0xFF
+    for reg, val in ((DISP_FB_BASE, fb), (DISP_WIDTH, 64),
+                     (DISP_HEIGHT, 48), (DISP_STRIDE, stride),
+                     (DISP_FORMAT, 0), (DISP_PERIOD, 0)):
+        cpu.write_mem(reg, 8, val)
+    check(cpu.read_mem(DISP_STATUS, 8) == DISP_ST_VALID,
+          "disp: test mode valid")
+    cpu.write_mem(DISP_CTRL, 8, DISP_CTRL_ENABLE | DISP_CTRL_IRQ)
+    check(cpu.read_mem(DISP_STATUS, 8) == DISP_ST_ACTIVE | DISP_ST_VALID,
+          "disp: active after enable")
+    cpu._disp_tick(64 * 4 * 48)          # auto period = visible bytes
+    visible = b"".join(bytes(cpu.mem[fb + r * stride:
+                                     fb + r * stride + 256])
+                       for r in range(48))
+    check(cpu.read_mem(DISP_FRAME_COUNT, 8) == 1
+          and cpu.read_mem(DISP_FRAME_HASH, 8) == fnv1a32(visible)
+          and cpu._disp_frame_bytes() == visible,
+          "disp: frame count + FNV hash of visible bytes (padding skipped)")
+    check(cpu.read_mem(DISP_STATUS, 8)
+          == DISP_ST_ACTIVE | DISP_ST_VSYNC | DISP_ST_VALID,
+          "disp: vsync sticky at frame end")
+    check(cpu.read_mem(PLIC_PENDING, 8) == (1 << PLIC_SRC_DISPLAY),
+          "disp: vsync pends PLIC source 6")
+    cpu.write_mem(DISP_STATUS, 8, DISP_ST_VSYNC)   # W1C
+    check(cpu.read_mem(PLIC_PENDING, 8) == 0
+          and not cpu.read_mem(DISP_STATUS, 8) & DISP_ST_VSYNC,
+          "disp: W1C clears vsync + PLIC level")
+    # Shadowed config: mid-frame width change applies next frame.
+    cpu.write_mem(DISP_WIDTH, 8, 32)
+    cpu._disp_tick(64 * 4 * 48)
+    check(cpu.read_mem(DISP_FRAME_COUNT, 8) == 2
+          and cpu.read_mem(DISP_FRAME_HASH, 8) == fnv1a32(visible),
+          "disp: shadow config, current frame unchanged")
+    cpu._disp_tick(32 * 4 * 48)
+    visible32 = b"".join(bytes(cpu.mem[fb + r * stride:
+                                       fb + r * stride + 128])
+                         for r in range(48))
+    check(cpu.read_mem(DISP_FRAME_HASH, 8) == fnv1a32(visible32),
+          "disp: new width latched at frame boundary")
+    cpu.write_mem(DISP_CTRL, 8, 0)
+    cpu._disp_tick(100000)
+    check(cpu.read_mem(DISP_FRAME_COUNT, 8) == 3
+          and not cpu.read_mem(DISP_STATUS, 8) & DISP_ST_ACTIVE,
+          "disp: disable stops scanout")
+    # Invalid mode + underrun + RGB565.
+    cpu.write_mem(DISP_STRIDE, 8, 64)    # < width*bpp
+    cpu.write_mem(DISP_STATUS, 8, DISP_ST_VSYNC | DISP_ST_ERROR)
+    cpu.write_mem(DISP_CTRL, 8, DISP_CTRL_ENABLE)
+    check(cpu.read_mem(DISP_STATUS, 8) == DISP_ST_ERROR,
+          "disp: invalid mode enable -> error, not active/valid")
+    cpu.write_mem(DISP_CTRL, 8, 0)
+    cpu.write_mem(DISP_FORMAT, 8, DISP_FMT_RGB565)
+    cpu.write_mem(DISP_WIDTH, 8, 64)
+    cpu.write_mem(DISP_STRIDE, 8, 128)
+    cpu.write_mem(DISP_PERIOD, 8, 100)   # << visible 6144: underrun
+    cpu.write_mem(DISP_STATUS, 8, DISP_ST_ERROR)
+    cpu.write_mem(DISP_CTRL, 8, DISP_CTRL_ENABLE)
+    old_hash = cpu.read_mem(DISP_FRAME_HASH, 8)
+    cpu._disp_tick(100)
+    check(cpu.read_mem(DISP_FRAME_COUNT, 8) == 4
+          and cpu.read_mem(DISP_FRAME_HASH, 8) == old_hash
+          and cpu.read_mem(DISP_STATUS, 8) & DISP_ST_ERROR,
+          "disp: short period underruns, hash stale, error sticky")
+    cpu.write_mem(DISP_CTRL, 8, 0)
 
     # ---- Stage 6b SD-over-SPI (DECISIONS #19) ----
     cpu = F64(mem_size=1 << 20)

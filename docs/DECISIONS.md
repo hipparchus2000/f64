@@ -949,3 +949,92 @@ Stage 6 remainder slice 1 (DDR → HDMI → Ethernet/audio/boot ROM).
   programs above cover the RAM/DDR contract instead. Harness
   gained `--ram-size/--gpio-in/--ps2-*-hex/--timeout` for
   BSP-sized images when that run is wanted.
+
+## #25 HDMI framebuffer display, Stage 6e (19 Dec 2026, flagged for Jeff)
+
+Stage 6 remainder slice 2 (DDR #24 → HDMI → Ethernet/audio/boot ROM).
+
+- **Controller** at `0x10008000` (next free SoC page), 8-byte slots:
+  `+0x00 CTRL` RW (bit0 enable, bit1 irq_enable), `+0x08 STATUS`
+  (bit0 active, bit1 vsync sticky W1C, bit2 mode_valid, bit3 error
+  sticky W1C), `+0x10 FB_BASE` RW64 physical RAM, `+0x18 WIDTH`,
+  `+0x20 HEIGHT`, `+0x28 STRIDE` (bytes/line), `+0x30 FORMAT`
+  (0=XRGB8888, 1=RGB565), `+0x38 PERIOD` RW32 ticks/frame
+  (0=auto), `+0x40 FRAME_COUNT` RO64, `+0x48 FRAME_HASH` RO32,
+  `+0x50 CAPS` RO64 (version 1, max 1920x1200, both formats).
+  Stores to RO / undefined offsets fault precisely; no vector MMIO.
+  **PLIC source 6** = irq_enable & vsync (level, claim/complete as
+  usual; handler clears vsync W1C).
+- **Default mode 1280x720 XRGB8888**, stride 5120, FB at 16 MiB
+  (clear of BSP image/heap/stack; LenaOS carves its own), disabled
+  at reset. Justification: 720p is the LenaOS desktop target that
+  fits the #24 RAM sizing (3.7 MB/frame, double-buffer 7.4 MB) and
+  every HDMI sink; 1080p (8.3 MB, 148.5 MHz pixel clock) is within
+  CAPS but not the default. Smaller test mode 64x48 (BSP
+  `Mode::test_64x48`, directed GHDL). *Flagged: default mode/FB
+  placement are Jeff's to move; nothing else depends on them.*
+- **Scanout semantics (simulation).** Config is shadow-latched at
+  enable and at each frame boundary (mid-frame writes never tear
+  timing). One visible byte is read from physical RAM per tick
+  (model: retired instruction, RTL: clock), stride padding
+  skipped, FNV-1a/32 over visible bytes latched into FRAME_HASH
+  at vsync with FRAME_COUNT++ and vsync sticky. PERIOD auto =
+  visible bytes (scanout just completes); a shorter period
+  underruns: ERROR sticky, hash stale, count/vsync still advance.
+  Invalid mode (format/size/stride bounds, FB unaligned or past
+  configured RAM) never activates: enable sticks ERROR. Exact
+  frame timing is timing-dependent like mtime (ticks differ
+  model/RTL); count/hash/status after a WFI wait are exact.
+- **Coherency.** Scanout reads physical RAM and is **not**
+  D-cache coherent: software cache-cleans the framebuffer before
+  enable and after drawing (BSP `enable`/`present` do; directed
+  program cleans every line). The TB RAM is behavioural multiport
+  (dedicated combinational fb read port); on FPGA this is an
+  arbitrated DDR read channel — arbitration/bandwidth is board
+  work, no contention is modelled. Mid-frame FB writes tear as
+  scanned, in both model and RTL (ordering differs with tick rate).
+- **No TMDS yet.** Wire encoding, pixel clock and sync timings are
+  FPGA-stage: 720p60 reference is 1650x750 total @ 74.25 MHz
+  (1280x720 active, hsync 40/220/110, vsync 5/20/5 porches/sync);
+  PERIOD is the simulation stand-in for that raster. Audio over
+  HDMI, EDID/DDC and hotplug are likewise later slices.
+- **Model WFI.** The golden model now fast-forwards WFI to the
+  next enabled timer compare or display vsync (capped), as the
+  RTL idles cycles until sie & sip; with no event in reach it
+  stays a NOP. This is what makes vsync waits trace-exact (WFI is
+  one commit in both). Side effect: mtime/time/cycle advance over
+  a WFI settle in the model too — still never compared exactly.
+  Also fixed en route: `SparseMem` slice get/set dropped bytes
+  past a 4 KiB page boundary when the slice was shorter than a
+  page (found by the display hash test; #24 storage bug).
+- **BSP.** `display` module (Mode/configure/enable/disable/
+  present/wait_vsync_poll/frame_count/frame_hash, fill_rect +
+  checkerboard test pattern, cache-clean range via a new boot.s
+  `cache clean` shim), PLIC `SRC_DISPLAY`, trap dispatcher counts
+  vsync IRQs and clears vsync. `cargo check` clean (host).
+- **Verification (19 Dec 2026).** Full `tests/run-tests.sh` pass
+  (2m42s): golden model 657 checks (was 641; default mode/CAPS,
+  valid/invalid, 64x48 hash, shadow latch, W1C/PLIC source 6,
+  underrun, RGB565 config), assembler 112, instruction suite 301,
+  4 program cases, **84 directed GHDL programs** (2 new:
+  `soc_disp_frame` — pattern fill + cache-clean + enable + WFI
+  vsync, claim=6, count=1, hash `0xa1667e87`, status
+  0b111→0b101→0b100, trace-exact, 9,996 commits/21,918 cycles;
+  `soc_disp_faults` — RO/undefined precise faults, invalid-mode
+  ERROR, 500-tick underrun status 0b1111/count 1/hash 0,
+  trace-exact dispatch), 24 randomised / 7,131 commits, 8
+  paging-randomised / 4,396, 8 SoC-randomised / 4,371 (display
+  config/status/count/hash/CAPS + PLIC source 6 in the mix,
+  never enabled — vsync timing is not trace-exact), 4 GHDL
+  program cases. BSP `cargo check` clean (host); no BSP gate
+  re-run this slice (directed programs cover the contract, as
+  #24). Limits: 1 byte/tick scanout, no TMDS/EDID/audio, no DDR
+  arbitration model, hash is the only frame readback (no pixel
+  sample register — dump is via the model `_disp_frame_bytes`).
+- **Next slice (boot ROM) readiness.** Display needs nothing from
+  the boot ROM: reset-disabled, default mode discoverable from
+  registers/CAPS, BSP configures explicitly. The boot-ROM slice
+  can assume DDR size discovery (#24), display CAPS/default mode
+  and PLIC source 6 as fixed points; what it still owes is the
+  ROM image/reset vector, DDR training on real boards, and
+  loading LenaOS/BSP images (SD #19 is the obvious source).

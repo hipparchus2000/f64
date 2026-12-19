@@ -2,7 +2,8 @@
 //!
 //! Hardware contract: DECISIONS #17 (UART/timer/GPIO/PLIC/boot-ROM
 //! stub), #19 (SD-over-SPI), #20 (PS/2), #21 (atomics), #24
-//! (256 MiB DDR RAM + discovery stub). Every
+//! (256 MiB DDR RAM + discovery stub), #25 (HDMI framebuffer
+//! display). Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
 //!
@@ -46,6 +47,7 @@ pub mod memmap {
     pub const SD_BASE: usize = 0x1000_5000;
     pub const PS2_BASE: usize = 0x1000_6000;
     pub const DDR_BASE: usize = 0x1000_7000;
+    pub const DISP_BASE: usize = 0x1000_8000;
     pub const BOOTROM_BASE: usize = 0x2000_0000; // moved #24: was inside 256 MiB RAM
 }
 
@@ -97,6 +99,7 @@ extern "C" {
     fn f64_csr_read_time() -> u64;
     fn f64_csr_read_instret() -> u64;
     fn f64_wfi();
+    fn f64_cache_clean(addr: usize);
     fn f64_ecall();
     fn f64_read_gp() -> u64;
     fn f64_read_tp() -> u64;
@@ -136,6 +139,15 @@ pub mod csr {
 }
 
 pub fn wfi() { unsafe { f64_wfi() } }
+/// Clean one 32-byte D-cache line to RAM (scanout/DMA coherency).
+pub fn cache_clean(addr: usize) { unsafe { f64_cache_clean(addr) } }
+pub fn cache_clean_range(addr: usize, len: usize) {
+    let mut a = addr & !31;
+    while a < addr + len {
+        cache_clean(a);
+        a += 32;
+    }
+}
 pub fn ecall() { unsafe { f64_ecall() } }
 pub fn read_gp() -> u64 { unsafe { f64_read_gp() } }
 pub fn read_tp() -> u64 { unsafe { f64_read_tp() } }
@@ -232,6 +244,7 @@ pub mod plic {
     pub const SRC_SD: u32 = 3;
     pub const SRC_PS2_KBD: u32 = 4;
     pub const SRC_PS2_MOUSE: u32 = 5;
+    pub const SRC_DISPLAY: u32 = 6;
 
     const CTX0: usize = PLIC_BASE + 0x1000;
 
@@ -393,9 +406,158 @@ pub mod ddr {
     }
 }
 
+// ------------------------------------------------------------- Display
+pub mod display {
+    //! HDMI framebuffer controller (DECISIONS #25). Scanout reads
+    //! physical RAM; it is not D-cache coherent, so `enable` and
+    //! `present` cache-clean the framebuffer first. Config is
+    //! shadow-latched at enable and each frame boundary. No TMDS
+    //! in simulation; the FPGA stage adds the wire timing
+    //! (720p60: 1650x750 total, 74.25 MHz pixel clock).
+    use super::memmap::DISP_BASE;
+    use super::{cache_clean_range, mmio_read32, mmio_read64,
+                mmio_write32, mmio_write64};
+
+    const CTRL: usize = DISP_BASE;
+    const STATUS: usize = DISP_BASE + 0x08;
+    const FB_BASE: usize = DISP_BASE + 0x10;
+    const WIDTH: usize = DISP_BASE + 0x18;
+    const HEIGHT: usize = DISP_BASE + 0x20;
+    const STRIDE: usize = DISP_BASE + 0x28;
+    const FORMAT: usize = DISP_BASE + 0x30;
+    const PERIOD: usize = DISP_BASE + 0x38;
+    const FRAME_COUNT: usize = DISP_BASE + 0x40;
+    const FRAME_HASH: usize = DISP_BASE + 0x48;
+    const CAPS: usize = DISP_BASE + 0x50;
+
+    pub const CTRL_ENABLE: u32 = 1;
+    pub const CTRL_IRQ: u32 = 2;
+    pub const ST_ACTIVE: u32 = 1;
+    pub const ST_VSYNC: u32 = 2;
+    pub const ST_VALID: u32 = 4;
+    pub const ST_ERROR: u32 = 8;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Format { Xrgb8888 = 0, Rgb565 = 1 }
+    impl Format {
+        pub fn bpp(self) -> usize {
+            match self { Format::Xrgb8888 => 4, Format::Rgb565 => 2 }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Mode {
+        pub fb_base: usize,
+        pub width: u32,
+        pub height: u32,
+        pub stride: u32,      // bytes per line, >= width*bpp
+        pub format: Format,
+        pub period: u32,      // ticks/frame, 0 = auto (visible bytes)
+    }
+    impl Mode {
+        /// Default mode: 1280x720 XRGB8888 at 16 MiB (clear of the
+        /// BSP image/heap/stack; LenaOS will carve its own).
+        pub const fn default_720p() -> Self {
+            Mode { fb_base: 0x100_0000, width: 1280, height: 720,
+                   stride: 1280 * 4, format: Format::Xrgb8888,
+                   period: 0 }
+        }
+        /// Small simulation test mode.
+        pub const fn test_64x48(fb_base: usize) -> Self {
+            Mode { fb_base, width: 64, height: 48, stride: 64 * 4,
+                   format: Format::Xrgb8888, period: 0 }
+        }
+        pub fn fb_bytes(&self) -> usize {
+            self.stride as usize * self.height as usize
+        }
+    }
+
+    pub fn caps() -> u64 { unsafe { mmio_read64(CAPS) } }
+    pub fn status() -> u32 { unsafe { mmio_read32(STATUS) } }
+    pub fn valid() -> bool { status() & ST_VALID != 0 }
+    pub fn active() -> bool { status() & ST_ACTIVE != 0 }
+    pub fn frame_count() -> u64 { unsafe { mmio_read64(FRAME_COUNT) } }
+    /// FNV-1a/32 of the last fully scanned frame's visible bytes.
+    pub fn frame_hash() -> u32 { unsafe { mmio_read32(FRAME_HASH) } }
+    pub fn clear_vsync() { unsafe { mmio_write32(STATUS, ST_VSYNC) } }
+    pub fn clear_error() { unsafe { mmio_write32(STATUS, ST_ERROR) } }
+
+    /// Program the shadow mode registers (latched at enable /
+    /// next frame boundary). Returns STATUS.valid for the mode.
+    pub fn configure(m: &Mode) -> bool {
+        unsafe {
+            mmio_write64(FB_BASE, m.fb_base as u64);
+            mmio_write32(WIDTH, m.width);
+            mmio_write32(HEIGHT, m.height);
+            mmio_write32(STRIDE, m.stride);
+            mmio_write32(FORMAT, m.format as u32);
+            mmio_write32(PERIOD, m.period);
+        }
+        valid()
+    }
+
+    /// Cache-clean the framebuffer and start scanout.
+    pub fn enable(m: &Mode, irq: bool) {
+        cache_clean_range(m.fb_base, m.fb_bytes());
+        let v = CTRL_ENABLE | if irq { CTRL_IRQ } else { 0 };
+        unsafe { mmio_write32(CTRL, v) }
+    }
+    pub fn disable() { unsafe { mmio_write32(CTRL, 0) } }
+
+    /// After drawing into an active framebuffer: clean it so the
+    /// next scan sees the new pixels.
+    pub fn present(m: &Mode) {
+        cache_clean_range(m.fb_base, m.fb_bytes());
+    }
+
+    /// Bounded poll for the next vsync; clears it and returns the
+    /// frame count. `None` on timeout (mode inactive/invalid).
+    pub fn wait_vsync_poll(spins: u32) -> Option<u64> {
+        clear_vsync();
+        for _ in 0..spins {
+            if status() & ST_VSYNC != 0 {
+                clear_vsync();
+                return Some(frame_count());
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    // -- drawing helpers (XRGB8888 only; caller presents) --------
+    /// # Safety: `m` must describe a writable framebuffer in RAM.
+    pub unsafe fn fill_rect(m: &Mode, x: u32, y: u32,
+                            w: u32, h: u32, xrgb: u32) {
+        for row in y..core::cmp::min(y + h, m.height) {
+            for col in x..core::cmp::min(x + w, m.width) {
+                let addr = m.fb_base + row as usize * m.stride as usize
+                    + col as usize * 4;
+                unsafe { core::ptr::write_volatile(addr as *mut u32, xrgb) }
+            }
+        }
+    }
+    /// Checkerboard + border test pattern (text-ish blocks).
+    /// # Safety: as `fill_rect`.
+    pub unsafe fn draw_test_pattern(m: &Mode) {
+        for row in 0..m.height {
+            for col in 0..m.width {
+                let border = row == 0 || col == 0
+                    || row + 1 == m.height || col + 1 == m.width;
+                let v = if border { 0x00FF_FFFF }
+                    else if ((row >> 3) ^ (col >> 3)) & 1 == 0 {
+                        0x00FF_0000
+                    } else { 0x0000_00FF };
+                let addr = m.fb_base + row as usize * m.stride as usize
+                    + col as usize * 4;
+                unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ Trap core
 pub mod trap {
-    use super::{csr, gpio, plic, ps2, sd, timer, uart};
+    use super::{csr, display, gpio, plic, ps2, sd, timer, uart};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -446,6 +608,7 @@ pub mod trap {
     static TICK_PERIOD: AtomicU64 = AtomicU64::new(0);
     pub static SD_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
     pub static GPIO_IRQS: AtomicUsize = AtomicUsize::new(0);
+    pub static VSYNC_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static SOFTWARE_IRQS: AtomicUsize = AtomicUsize::new(0);
     /// PLIC claim order of the most recent external dispatch(es),
     /// for bring-up verification; wraps at 16.
@@ -493,6 +656,10 @@ pub mod trap {
                     while ps2::rx_ready(ps2::Port::Mouse) {
                         MOUSE_RX.push(ps2::read_byte(ps2::Port::Mouse));
                     }
+                }
+                plic::SRC_DISPLAY => {
+                    VSYNC_IRQS.fetch_add(1, Ordering::Relaxed);
+                    display::clear_vsync();
                 }
                 _ => {}
             }
@@ -684,6 +851,7 @@ pub fn init() {
     sd::set_irq_enable(false);
     ps2::set_irq_enable(ps2::Port::Keyboard, false);
     ps2::set_irq_enable(ps2::Port::Mouse, false);
+    display::disable();
 }
 
 // Keep fmt linked for Uart users that only use uprintln!.

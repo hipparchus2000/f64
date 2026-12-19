@@ -52,6 +52,9 @@ from f64_model import (  # noqa: E402
     MTIME_FREQ_HZ, MTIMECMP, NOP, PLIC_BASE, PLIC_CLAIM, PLIC_ENABLE,
     PLIC_PENDING, PLIC_PRIORITY, PLIC_THRESHOLD, PS2_BASE, PS2_PORTS,
     DDR_BASE, DDR_RAM_BASE, DDR_SIZE, DDR_STATUS, RAM_SIZE_DEFAULT,
+    DISP_BASE, DISP_CAPS, DISP_CAPS_VALUE, DISP_CTRL, DISP_FB_BASE,
+    DISP_FORMAT, DISP_FRAME_COUNT, DISP_FRAME_HASH, DISP_HEIGHT,
+    DISP_PERIOD, DISP_STATUS, DISP_STRIDE, DISP_WIDTH, fnv1a32,
     SD_BASE, SD_BUFFER,
     SD_CAPACITY, SD_CLK_DIV, SD_CONTROL, SD_IRQ_ENABLE, SD_LBA,
     UART_DATA,
@@ -2933,6 +2936,104 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 4, 21: 3, 22: 7}}))
 
+    # 83. Display frame (DECISIONS #25): fill 64x48 XRGB8888 FB
+    #     (stride 288, padding hashed-out), cache-clean it (scanout
+    #     reads physical RAM, not D-cache coherent), enable with
+    #     vsync IRQ, WFI to the frame boundary (model fast-forwards,
+    #     RTL idles), then straight-line claim/count/hash/status.
+    #     Trace-exact: WFI is one commit in both.
+    fb, stride, height = 0x30000, 288, 48
+    fb_bytes = stride * height
+    pattern = bytearray()
+    for i in range(fb_bytes // 8):
+        pattern += ((i * 0x0101010101010101) & MASK64).to_bytes(8, "little")
+    visible = b"".join(bytes(pattern[r * stride:r * stride + 256])
+                       for r in range(height))
+    exp_hash = fnv1a32(visible)
+    p = Prog()
+    emit_li(p, 10, fb)
+    p.li20(11, fb_bytes).emit(enc_alu_r("ADD", 11, 10, 11))
+    p.li20(12, 0)
+    emit_li(p, 14, 0x0101010101010101)
+    p.label("fill").emit(enc_alu_r("MUL", 13, 12, 14))
+    p.emit(enc_s("SD", 13, 10, 0))
+    p.emit(enc_i("ADDI", 10, 10, 8)).emit(enc_i("ADDI", 12, 12, 1))
+    p.branch("BNE", 10, 11, "fill")
+    emit_li(p, 10, fb)
+    p.label("clean").emit(cache_op(0, 10))
+    p.emit(enc_i("ADDI", 10, 10, 32))
+    p.branch("BNE", 10, 11, "clean")
+    lui_base(p, 20, DISP_BASE)
+    for reg, val in ((DISP_FB_BASE, fb), (DISP_WIDTH, 64),
+                     (DISP_HEIGHT, height), (DISP_STRIDE, stride),
+                     (DISP_FORMAT, 0), (DISP_PERIOD, 0)):
+        p.li20(5, val).emit(enc_s("SD", 5, 20, reg - DISP_BASE))
+    lui_base(p, 21, PLIC_BASE)
+    p.li20(5, 5).emit(enc_s("SD", 5, 21, PLIC_PRIORITY[6] - PLIC_BASE))
+    p.li20(5, 1 << 6).emit(enc_s("SD", 5, 21, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(5, 1 << 9).emit(csrrw(0, "sie", 5))          # SE, SIE=0
+    p.li20(5, 3).emit(enc_s("SD", 5, 20, DISP_CTRL - DISP_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 1, 21, PLIC_CLAIM[0] - PLIC_BASE))   # 6
+    p.emit(enc_i("LD", 2, 20, DISP_FRAME_COUNT - DISP_BASE))  # 1
+    p.emit(enc_i("LD", 3, 20, DISP_FRAME_HASH - DISP_BASE))
+    p.emit(enc_i("LD", 4, 20, DISP_STATUS - DISP_BASE))     # act|vsy|val
+    p.emit(enc_s("SD", 1, 21, PLIC_CLAIM[0] - PLIC_BASE))   # complete
+    p.li20(5, 2).emit(enc_s("SD", 5, 20, DISP_STATUS - DISP_BASE))  # W1C
+    p.emit(enc_i("LD", 5, 20, DISP_STATUS - DISP_BASE))     # act|val
+    p.emit(enc_s("SD", 0, 20, DISP_CTRL - DISP_BASE))
+    p.emit(enc_i("LD", 6, 20, DISP_STATUS - DISP_BASE))     # val
+    p.emit(enc_i("LD", 7, 21, PLIC_PENDING - PLIC_BASE))    # 0
+    p.emit(enc_i("LD", 8, 20, DISP_CAPS - DISP_BASE))
+    p.emit(enc_i("LD", 9, 20, DISP_WIDTH - DISP_BASE))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="soc_disp_frame", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {1: 6, 2: 1, 3: exp_hash, 4: 0b111, 5: 0b101,
+                           6: 0b100, 7: 0, 8: DISP_CAPS_VALUE, 9: 64}}))
+
+    # 84. Display faults + invalid mode + underrun (DECISIONS #25):
+    #     RO store / undefined load fault precisely; enabling the
+    #     reset mode in the legacy 256 KiB config (FB at 16 MiB)
+    #     sticks ERROR without activating; a 500-tick period on a
+    #     1024-byte frame underruns (hash stays 0, ERROR sticky).
+    p = Prog()
+    p.li20_label(1, "handler").emit(csrrw(0, "stvec", 1))
+    lui_base(p, 18, DISP_BASE)
+    p.emit(enc_s("SD", 5, 18, DISP_FRAME_COUNT - DISP_BASE))  # RO: 7
+    p.emit(enc_i("ADDI", 22, 22, 1))
+    p.emit(enc_i("LD", 3, 18, 0x58))                          # undef: 5
+    p.emit(enc_i("ADDI", 22, 22, 2))
+    p.li20(5, 1).emit(enc_s("SD", 5, 18, DISP_CTRL - DISP_BASE))
+    p.emit(enc_i("LD", 3, 18, DISP_STATUS - DISP_BASE))       # error=8
+    p.emit(enc_s("SD", 0, 18, DISP_CTRL - DISP_BASE))
+    p.li20(5, 8).emit(enc_s("SD", 5, 18, DISP_STATUS - DISP_BASE))
+    p.emit(enc_i("LD", 4, 18, DISP_STATUS - DISP_BASE))       # 0
+    for reg, val in ((DISP_FB_BASE, fb), (DISP_WIDTH, 16),
+                     (DISP_HEIGHT, 16), (DISP_STRIDE, 64),
+                     (DISP_FORMAT, 0), (DISP_PERIOD, 500)):
+        p.li20(5, val).emit(enc_s("SD", 5, 18, reg - DISP_BASE))
+    lui_base(p, 19, PLIC_BASE)
+    p.li20(5, 5).emit(enc_s("SD", 5, 19, PLIC_PRIORITY[6] - PLIC_BASE))
+    p.li20(5, 1 << 6).emit(enc_s("SD", 5, 19, PLIC_ENABLE[0] - PLIC_BASE))
+    p.li20(5, 1 << 9).emit(csrrw(0, "sie", 5))
+    p.li20(5, 3).emit(enc_s("SD", 5, 18, DISP_CTRL - DISP_BASE))
+    p.emit(enc_i("SYSTEM", 0, 0, SYS_FUNCT["WFI"]))
+    p.emit(enc_i("LD", 5, 18, DISP_STATUS - DISP_BASE))   # act|vsy|val|err
+    p.emit(enc_i("LD", 9, 18, DISP_FRAME_COUNT - DISP_BASE))  # r9: handler owns r6
+    p.emit(enc_i("LD", 7, 18, DISP_FRAME_HASH - DISP_BASE))
+    p.emit(enc_s("SD", 0, 18, DISP_CTRL - DISP_BASE))
+    p.emit(EBREAK)
+    emit_handler(p)
+    progs.append(dict(
+        name="soc_disp_faults", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {3: 8, 4: 0, 5: 0b1111, 7: 0, 9: 1,
+                           20: 3, 21: 3, 22: 3}}))
+
     return progs
 
 
@@ -3350,7 +3451,8 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
     p = Prog()
     # Bases: r26 SD, r28 GPIO, r29 PLIC, r30 TIMER, r31 BOOTROM,
     # r27 scratch.
-    for rd, base in ((24, DDR_BASE), (25, PS2_BASE), (26, SD_BASE),
+    for rd, base in ((23, DISP_BASE), (24, DDR_BASE), (25, PS2_BASE),
+                     (26, SD_BASE),
                      (28, GPIO_BASE), (29, PLIC_BASE),
                      (30, TIMER_BASE), (31, BOOTROM_BASE)):
         p.emit(enc_u("LUI", rd, base >> 12))
@@ -3374,13 +3476,13 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
         elif kind < 0.32:                     # PLIC config
             sub = rng.random()
             if sub < 0.4:
-                src = rng.randint(1, 5)
+                src = rng.randint(1, 6)
                 p.li20(16, rng.randint(0, 7))
                 p.emit(enc_s("SD", 16, 29,
                              PLIC_PRIORITY[src] - PLIC_BASE))
             elif sub < 0.7:
                 ctx = rng.randint(0, 1)
-                p.li20(16, rng.randint(0, 0b111110))
+                p.li20(16, rng.randint(0, 0b1111110))
                 p.emit(enc_s("SD", 16, 29, PLIC_ENABLE[ctx] - PLIC_BASE))
             else:
                 ctx = rng.randint(0, 1)
@@ -3425,6 +3527,33 @@ def random_soc_program(rng, n_instr=120, ram_size=262144):
             else:
                 p.emit(enc_i("LD", rd, 24, rng.choice(
                     [DDR_STATUS, DDR_SIZE, DDR_RAM_BASE]) - DDR_BASE))
+        elif kind < 0.67:                     # display config (#25)
+            # Never enable (vsync timing is not trace-exact); config
+            # writes + status/count/hash/caps reads are exact, and
+            # STATUS.valid tracks the shadow mode vs RAM size.
+            sub = rng.random()
+            if sub < 0.55:
+                reg, vals = rng.choice([
+                    (DISP_FB_BASE, [0x30000, 0x1000000, 0x30004,
+                                    0x0FFFFFF8, 0]),
+                    (DISP_WIDTH, [16, 64, 1280, 1920, 1921, 0]),
+                    (DISP_HEIGHT, [16, 48, 720, 1200, 1201]),
+                    (DISP_STRIDE, [64, 256, 288, 5120, 16384, 16392]),
+                    (DISP_FORMAT, [0, 1, 2]),
+                    (DISP_PERIOD, [0, 500, 12288])])
+                emit_li(p, 16, rng.choice(vals))
+                p.emit(enc_s("SD", 16, 23, reg - DISP_BASE))
+            elif sub < 0.75:
+                p.li20(16, rng.choice([0, 2]))   # irq bit only
+                p.emit(enc_s("SD", 16, 23, DISP_CTRL - DISP_BASE))
+            elif sub < 0.85:
+                p.li20(16, rng.choice([0, 2, 8, 10]))  # W1C
+                p.emit(enc_s("SD", 16, 23, DISP_STATUS - DISP_BASE))
+            p.emit(enc_i("LD", rd, 23, rng.choice(
+                [DISP_CTRL, DISP_STATUS, DISP_WIDTH, DISP_HEIGHT,
+                 DISP_STRIDE, DISP_FORMAT, DISP_PERIOD,
+                 DISP_FRAME_COUNT, DISP_FRAME_HASH, DISP_CAPS])
+                - DISP_BASE))
         elif kind < 0.72:                     # ALU / RAM scratch
             if rng.random() < 0.5:
                 name = rng.choice(list(FUNCT_ALU))

@@ -41,7 +41,12 @@ Stage 6d (DECISIONS #24): RAM sized 256 MiB DDR-class at 0 with a
 read-only DDR discovery stub at `0x10007000` (status/size/base),
 sparse simulation storage in model and testbench, `RAM_SIZE_BYTES`
 RTL generic (legacy 256 KiB default for directed fault tests);
-no HDMI/Ethernet/audio/boot-ROM contents yet. Sv39-style paging: `ptbr` mode/ASID/root,
+no Ethernet/audio/boot-ROM contents yet. Stage 6e (DECISIONS
+#25): HDMI framebuffer display at `0x10008000` — shadow-latched
+mode registers (default 1280x720 XRGB8888, FB 16 MiB; RGB565
+also), scanout from physical RAM (not D-cache coherent, software
+cache-cleans), vsync sticky + PLIC source 6, frame counter and
+FNV-1a frame hash; no TMDS encoding yet (FPGA stage). Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting
@@ -73,9 +78,9 @@ mask file a third, vector/FP ops issue on the full lane over a
 128-bit ROB/IQ/LSQ datapath, and fcsr flags/FS/VS-Dirty update
 only at commit, so traps are precise and wrong-path work is
 invisible. Diffed against the Python golden model: model self-test
-631 checks, assembler 112, instruction suite 301 checks, 80
+657 checks, assembler 112, instruction suite 301 checks, 84
 directed GHDL programs (including 5 FP-specific, 6 SIMD-specific,
-10 paging-specific, 6 atomic-specific and 23 SoC-specific: the 9 Stage 6a programs
+10 paging-specific, 6 atomic-specific and 27 SoC-specific: the 9 Stage 6a programs
 plus 10 SD programs plus 4 PS/2 programs (kbd/mouse pop+TX,
 overflow/W1C/reset, PLIC sources 4/5, MMIO faults) — INIT/CMD17 pattern read, CMD24
 write/readback, error paths, empty slot, PLIC source-3
@@ -86,7 +91,7 @@ compared register-exact **and commit-trace-exact** (PC/rd/value per
 commit, v writes as rd = 32+vd with the 128-bit value, mask writes
 as rd = 64+kd, fcsr read back): 24 programs /
 7,131 commits in the standard suite, plus 8 randomised paging
-programs / 4,396 commits and 8 randomised SoC programs / 4,160
+programs / 4,396 commits and 8 randomised SoC programs / 4,371
 commits commit-trace-exact (SoC random subset is deterministic:
 no `mtime` reads, interrupts masked, SD commands followed by a
 timer/WFI settle so BUSY duration is never observed).

@@ -137,6 +137,7 @@ architecture rtl of f64_core is
   constant SD_BASE    : u64 := x"0000000010005000";
   constant PS2_BASE   : u64 := x"0000000010006000";
   constant DDR_BASE   : u64 := x"0000000010007000";
+  constant DISP_BASE  : u64 := x"0000000010008000";
   constant BOOTROM_BASE : u64 := x"0000000020000000";
 
   -- True when addr is an 8-byte-slot register at base+off for some
@@ -157,6 +158,7 @@ architecture rtl of f64_core is
     return addr = UART_DATA or addr = UART_STAT
       or reg_slot(addr, BOOTROM_BASE, 16#00#, 16#40#)      -- header
       or reg_slot(addr, DDR_BASE, 16#00#, 16#10#)          -- DDR RO
+      or reg_slot(addr, DISP_BASE, 16#00#, 16#50#)         -- display (#25)
       or reg_slot(addr, TIMER_BASE, 16#00#, 16#08#)        -- mtime/freq
       or reg_slot(addr, TIMER_BASE, 16#10#, 16#28#)        -- msip[0..3]
       or reg_slot(addr, TIMER_BASE, 16#40#, 16#58#)        -- mtimecmp
@@ -191,6 +193,7 @@ architecture rtl of f64_core is
           and (addr(5 downto 0) = "000000"
                or addr(5 downto 0) = "001000"
                or addr(5 downto 0) = "010000"))            -- complete
+      or reg_slot(addr, DISP_BASE, 16#00#, 16#38#)         -- disp RW/W1C
       or addr = SD_BASE                                    -- SD control
       or addr = SD_BASE + 16#08#                           -- SD status W1C
       or addr = SD_BASE + 16#10#                           -- SD lba

@@ -1355,3 +1355,43 @@ Stage 6 remainder slice 5, last (DDR #24 → HDMI #25 → boot ROM
   it), RMII/MII+PHY, I2S/codec, PS/2 wire protocol, real
   UART/SD clocking. Per Jeff's sequence: LenaOS compiling
   next, pause before the inference accelerator (step 6).
+
+## #29 LenaOS compiling on f64 — first boot (19 Dec 2026, flagged for Jeff)
+
+Jeff's sequence: Stage 6 remainder (#24–#28) → LenaOS compiling →
+Rust emulator (#23) → pause before inference accelerator. Audit and
+port plan: LenaOS `docs/PORT-F64.md` (214,900-line kernel+shared,
+67 asm sites all x86_64/aarch64, first cg_clif check 71 errors, all
+"third arch arm missing" class).
+
+- **Arch seam, not fork.** Third arch arm beside x86_64/aarch64:
+  rustc `target_arch = "riscv64"` interim shape + `CG_CLIF_F64=1`
+  (proper arch still #7), `kernel/src/arch/f64.rs` providing
+  cpu/interrupts/paging/gdt-shim/context/entry to the existing
+  common surface; f64 BSP vendored at `kernel/vendor/f64-bsp`
+  (re-sync from this repo, do not fork-edit). Common-code changes
+  are cfg arms: real where the SoC has the device (UART, timer,
+  PLIC, HDMI fb), absent stubs where it does not (PCI, USB, ATA,
+  ACPI, RTC, HW RNG; SD/PS/2/Ethernet/audio drivers not yet wired
+  into LenaOS subsystems).
+- **No inline asm on f64.** cg_clif cannot emit f64 asm; entry/trap
+  assembly is the BSP `boot.s` shim. Context switch is a struct
+  only — real switch needs an external .s shim; scheduler switch
+  call is cfg'd out. FP/vector context-save policy flagged.
+- **Boot contract bridge.** Entry shim synthesises LenaOS BootInfo
+  (identity map, 256 MiB, 1280x720 fb at 0xD000000, heap window
+  96..208 MiB, stack top 0x5F00000) and calls `kernel_entry`
+  unchanged. Flat payload at 0x100000, F64IMG1/LBA-64 compatible.
+- **Gate result (19 Dec 2026):** kernel check + full codegen clean
+  through cg_clif; flat image 63,862,312 bytes at opt-z/no-LTO
+  (77 MiB at opt-3 — unaligned-access dispatch expansion is the
+  dominant cost, aligned-marking is the known fix); golden model
+  direct-load boot: exact LenaOS banner ("Version 1.0-beta - f64")
+  complete by instret 2,670,000, init proceeds through mm/fs/
+  process/drivers/storage/net to browser instance creation, where
+  the 3 MiB framebuffer zeroing dominates Python-model time.
+  x86_64 kernel `cargo check` still clean. SD boot-ROM path not
+  yet exercised at this image size (FNV checksum over 61 MiB in
+  the Python model); direct load only. *Flagged: image-size
+  budget, heap window, fb carve-out, FP/vector save policy and
+  the riscv64-name-for-f64 interim are Jeff's to move.*

@@ -299,6 +299,17 @@ architecture rtl of f64_core is
   signal trace_mispredict_pc_r : u64 := (others => '0');
   signal trace_rob_full_r : std_logic := '0';
 
+  -- D-cache data RAM (DECISIONS #36): one synchronous read port
+  -- and one write port, arbitrated in the core process.  Index
+  -- is set*2+way (128 sets x 2 ways x 32 B).  Keeping the array
+  -- as a signal read only at the top of a cycle from the
+  -- previous cycle's registered request address is what lets
+  -- synthesis infer RAM instead of 64 Kibit of registers with
+  -- a read mux per client.
+  subtype dc_line_t is std_logic_vector(255 downto 0);
+  type dc_ram_t is array (0 to 255) of dc_line_t;
+  signal dc_ram : dc_ram_t := (others => (others => '0'));
+
   -- decode classification helpers (opcode = instr[31:25])
   function op_of(instr : std_logic_vector(31 downto 0)) return integer is
   begin
@@ -2500,7 +2511,33 @@ begin
     variable ic_valid_v : bit_array_t := (others => (others => false));
     variable ic_lru_v   : lru_array_t := (others => 0);
     variable dc_tag_v   : tag_array_t;
-    variable dc_data_v  : line_array_t;
+    -- D-cache read-port arbitration (DECISIONS #36): clients
+    -- 0 walker, 1 serial head, 2 load execute, 3 store commit,
+    -- 4 dirty-victim writeback.  A client that needs a line
+    -- registers (client, key, set, way) and stalls/retries;
+    -- the line is captured from dc_ram at the top of the next
+    -- cycle (synchronous read) and consumed by the matching
+    -- client, which re-checks tag/valid/dirty before using it.
+    -- dc_bypass_* forwards the most recent write so a line
+    -- written earlier in the consuming cycle is seen fresh.
+    -- dc_wr_used_v enforces one RAM write per cycle (fill,
+    -- store commit and serial AMO/SC serialise on it).
+    variable dc_pend_v       : boolean := false;
+    variable dc_pend_ready_v : boolean := false;
+    variable dc_pend_client_v : natural range 0 to 4 := 0;
+    variable dc_pend_key_v   : u64 := (others => '0');
+    variable dc_pend_set_v   : natural range 0 to 127 := 0;
+    variable dc_pend_way_v   : natural range 0 to 1 := 0;
+    variable dc_rd_data_v    : line_t := (others => '0');
+    variable dc_bypass_valid_v : boolean := false;
+    variable dc_bypass_set_v : natural range 0 to 127 := 0;
+    variable dc_bypass_way_v : natural range 0 to 1 := 0;
+    variable dc_bypass_data_v : line_t := (others => '0');
+    variable dc_wr_used_v    : boolean := false;
+    variable dc_wr_req_v     : boolean := false;
+    variable dc_wr_set_v     : natural range 0 to 127 := 0;
+    variable dc_wr_way_v     : natural range 0 to 1 := 0;
+    variable dc_wr_data_v    : line_t := (others => '0');
     variable dc_valid_v : bit_array_t := (others => (others => false));
     variable dc_dirty_v : bit_array_t := (others => (others => false));
     variable dc_lru_v   : lru_array_t := (others => 0);
@@ -2644,6 +2681,8 @@ begin
       i_missed_v := false;
       walk_active_v := false;
       walk_done_v := false;
+      dc_pend_v := false;
+      dc_pend_ready_v := false;
     end procedure;
 
     -- Flush everything younger than the ROB entry at keep_idx (the
@@ -2679,6 +2718,20 @@ begin
       i_missed_v := false;
       walk_active_v := false;
       walk_done_v := false;
+      -- Cancel a pending D-cache read whose requester is gone:
+      -- walker (cancelled above), dirty-victim (fill not yet
+      -- started; a surviving requester retries), or a flushed
+      -- younger load.  Serial/store-commit requesters are at
+      -- the commit head, older than the branch, and survive.
+      if dc_pend_v and (dc_pend_client_v = 0
+                        or dc_pend_client_v = 4
+                        or (dc_pend_client_v = 2
+                            and seq_lt(keep_seq,
+                                       to_integer(
+                                         dc_pend_key_v(11 downto 0))))) then
+        dc_pend_v := false;
+        dc_pend_ready_v := false;
+      end if;
       if slow_busy_v and seq_lt(keep_seq, slow_seq_v) then
         slow_busy_v := false;          -- flushed speculative op
       end if;
@@ -2759,22 +2812,102 @@ begin
       end if;
     end procedure;
 
-    -- Start a D-cache fill (dirty victim written back first).
-    procedure start_dfill(addr : u64; set : natural; victim : natural) is
+    -- Request/consume the single D-cache read port.  ready is
+    -- true only for the registered client/key/set/way once the
+    -- synchronous capture has landed; otherwise the request is
+    -- registered (if the port is free) and the caller stalls
+    -- and retries next cycle, as every client already does
+    -- for fills and walks.
+    procedure dc_read_req(client : natural; key : u64;
+                          set : natural; way : natural;
+                          ready : out boolean;
+                          data : out line_t) is
     begin
+      ready := false;
+      data := (others => '0');
+      if dc_pend_v and dc_pend_ready_v
+         and dc_pend_client_v = client and dc_pend_key_v = key
+         and dc_pend_set_v = set and dc_pend_way_v = way then
+        if dc_bypass_valid_v and dc_bypass_set_v = set
+           and dc_bypass_way_v = way then
+          data := dc_bypass_data_v;
+        else
+          data := dc_rd_data_v;
+        end if;
+        dc_pend_v := false;
+        dc_pend_ready_v := false;
+        ready := true;
+      elsif not dc_pend_v then
+        dc_pend_v := true;
+        dc_pend_ready_v := false;
+        dc_pend_client_v := client;
+        dc_pend_key_v := key;
+        dc_pend_set_v := set;
+        dc_pend_way_v := way;
+      end if;
+    end procedure;
+
+    -- Drop a stale pending request (context changed under it:
+    -- hit became miss, dirty became clean, and so on).
+    procedure dc_read_cancel(client : natural; key : u64) is
+    begin
+      if dc_pend_v and dc_pend_client_v = client
+         and dc_pend_key_v = key then
+        dc_pend_v := false;
+        dc_pend_ready_v := false;
+      end if;
+    end procedure;
+
+    -- The single D-cache RAM write port.  Callers check
+    -- dc_wr_used_v first and stall if it is already taken
+    -- this cycle.  The write itself is registered here and
+    -- applied at the single dc_ram assignment site in phase
+    -- H, so synthesis sees one write port (multiple call
+    -- sites assigning the RAM directly defeat RAM inference
+    -- in GHDL, measured: 64-Kibit flattened register).
+    procedure dc_write(set : natural; way : natural;
+                       data : line_t) is
+    begin
+      dc_wr_req_v := true;
+      dc_wr_set_v := set;
+      dc_wr_way_v := way;
+      dc_wr_data_v := data;
+      dc_bypass_valid_v := true;
+      dc_bypass_set_v := set;
+      dc_bypass_way_v := way;
+      dc_bypass_data_v := data;
+      dc_wr_used_v := true;
+    end procedure;
+
+    -- Start a D-cache fill (dirty victim written back first).
+    -- started is false while the dirty-victim line read is
+    -- queued on the read port; the caller stalls and retries.
+    procedure start_dfill(addr : u64; set : natural;
+                          victim : natural;
+                          started : out boolean) is
+      variable rd_ready : boolean;
+      variable rd_data : line_t;
+    begin
+      started := false;
+      if dc_valid_v(set, victim) and dc_dirty_v(set, victim) then
+        dc_read_req(4, addr, set, victim, rd_ready, rd_data);
+        if not rd_ready then
+          return;
+        end if;
+        wb_addr_v := resize(dc_tag_v(set, victim)
+                     & to_unsigned(set, 7) & "00000", 64);
+        wb_line_v := rd_data;
+        cstate_v := C_DWB;
+      else
+        dc_read_cancel(4, addr);
+        cstate_v := C_DFILL;
+      end if;
       fsm_set_v := set;
       fsm_way_v := victim;
       fsm_tag_v := addr(29 downto 12);
       fsm_addr_v := shift_left(shift_right(addr, 5), 5);
       beat_v := 0;
-      if dc_valid_v(set, victim) and dc_dirty_v(set, victim) then
-        wb_addr_v := resize(dc_tag_v(set, victim)
-                     & to_unsigned(set, 7) & "00000", 64);
-        wb_line_v := dc_data_v(set, victim);
-        cstate_v := C_DWB;
-      else
-        cstate_v := C_DFILL;
-      end if;
+      started := true;
     end procedure;
 
     procedure tlb_flush is
@@ -2867,6 +3000,8 @@ begin
       variable hit : boolean;
       variable way, victim, set : natural;
       variable line_v : line_t;
+      variable rd_ready : boolean;
+      variable dfill_started : boolean;
       variable pte : u64;
       variable ppn : unsigned(43 downto 0);
       variable shift : natural;
@@ -2892,13 +3027,19 @@ begin
       end if;
       cache_lookup(1, pte_pa, hit, way, victim, set);
       if not hit then
-        dc_misses_v := dc_misses_v + 1;
-        start_dfill(pte_pa, set, victim);
+        dc_read_cancel(0, pte_pa);
+        start_dfill(pte_pa, set, victim, dfill_started);
+        if dfill_started then
+          dc_misses_v := dc_misses_v + 1;
+        end if;
         return;
+      end if;
+      dc_read_req(0, pte_pa, set, way, rd_ready, line_v);
+      if not rd_ready then
+        return;                 -- read port queued; retry
       end if;
       if way = 0 then dc_lru_v(set) := 1;
       else dc_lru_v(set) := 0; end if;
-      line_v := dc_data_v(set, way);
       for i in 0 to 7 loop
         pte(i * 8 + 7 downto i * 8) := resize(shift_right(
           unsigned(line_v),
@@ -3135,6 +3276,8 @@ begin
       variable a_old, a_src, a_new, a_res : u64;
       variable a_line : line_t;
       variable a_success : boolean;
+      variable rd_ready : boolean;
+      variable dfill_started : boolean;
       procedure resume_commit is
       begin
         commit_pop;
@@ -3297,16 +3440,20 @@ begin
             -- clean/flush of a dirty line: write back first, then
             -- this same head entry commits on a later cycle.
             if cstate_v = C_IDLE then
-              fsm_set_v := set;
-              fsm_way_v := way;
-              cwb_op_v := funct15 + 1;
-              wb_addr_v := shift_left(shift_right(tpa, 5), 5);
-              wb_line_v := dc_data_v(set, way);
-              beat_v := 0;
-              cstate_v := C_CWB;
+              dc_read_req(1, to_unsigned(e.seq, 64), set, way,
+                          rd_ready, wb_line_v);
+              if rd_ready then
+                fsm_set_v := set;
+                fsm_way_v := way;
+                cwb_op_v := funct15 + 1;
+                wb_addr_v := shift_left(shift_right(tpa, 5), 5);
+                beat_v := 0;
+                cstate_v := C_CWB;
+              end if;
             end if;
             action := 1;
           else
+            dc_read_cancel(1, to_unsigned(e.seq, 64));
             if hit and funct15 /= 0 then   -- invalidate / flush
               dc_valid_v(set, way) := false;
               dc_dirty_v(set, way) := false;
@@ -3378,21 +3525,28 @@ begin
               else
                 cache_lookup(1, tpa, hit, way, victim, set);
                 if not hit then
+                  dc_read_cancel(1, to_unsigned(e.seq, 64));
                   if cstate_v = C_IDLE then
-                    if not e.mem_missed then
+                    start_dfill(tpa, set, victim, dfill_started);
+                    if dfill_started and not e.mem_missed then
                       dc_misses_v := dc_misses_v + 1;
                       rob_v(rob_head_v).mem_missed := true;
                     end if;
-                    start_dfill(tpa, set, victim);
                   end if;
                   action := 1;              -- fill, then retry head
+                elsif dc_wr_used_v and op /= 16#48# then
+                  action := 1;    -- RAM write port taken; retry
                 else
+                  dc_read_req(1, to_unsigned(e.seq, 64), set, way,
+                              rd_ready, a_line);
+                  if not rd_ready then
+                    action := 1;  -- read port queued; retry head
+                  else
                   if not e.mem_missed then
                     dc_hits_v := dc_hits_v + 1;
                   end if;
                   if way = 0 then dc_lru_v(set) := 1;
                   else dc_lru_v(set) := 0; end if;
-                  a_line := dc_data_v(set, way);
                   a_old := (others => '0');
                   for i in 0 to 7 loop
                     if i < a_size then
@@ -3432,7 +3586,7 @@ begin
                                  a_src(i * 8 + 7 downto i * 8));
                         end if;
                       end loop;
-                      dc_data_v(set, way) := a_line;
+                      dc_write(set, way, a_line);
                       dc_dirty_v(set, way) := true;
                     else
                       a_res := to_unsigned(1, 64);
@@ -3480,7 +3634,7 @@ begin
                                a_new(i * 8 + 7 downto i * 8));
                       end if;
                     end loop;
-                    dc_data_v(set, way) := a_line;
+                    dc_write(set, way, a_line);
                     dc_dirty_v(set, way) := true;
                     if res_valid_v
                        and shift_right(tpa, 5)
@@ -3491,6 +3645,7 @@ begin
                   rob_v(rob_head_v).result := resize(a_res, 128);
                   rob_v(rob_head_v).result_ready := true;
                   resume_commit;
+                  end if;
                 end if;
               end if;
             end if;
@@ -3957,6 +4112,8 @@ begin
       variable va : u64;
       variable tstatus : integer;
       variable tpa : u64;
+      variable rd_ready : boolean;
+      variable dfill_started : boolean;
       procedure set_result(v : u64) is
       begin
         rob_v(ri).result := resize(v, 128);
@@ -4148,19 +4305,26 @@ begin
           if not hit then
             -- Blocking fill for the memory port; this load waits in
             -- the IQ, younger ALU work continues around it.
+            dc_read_cancel(2, to_unsigned(e.seq, 64));
             if cstate_v = C_IDLE then
-              dc_misses_v := dc_misses_v + 1;
-              rob_v(ri).mem_missed := true;
-              start_dfill(addr, set, victim);
+              start_dfill(addr, set, victim, dfill_started);
+              if dfill_started then
+                dc_misses_v := dc_misses_v + 1;
+                rob_v(ri).mem_missed := true;
+              end if;
             end if;
             keep_iq := true;
           else
+            dc_read_req(2, to_unsigned(e.seq, 64), set, way,
+                        rd_ready, line_v);
+            if not rd_ready then
+              keep_iq := true;  -- read port queued; retry
+            else
             if not e.mem_missed then
               dc_hits_v := dc_hits_v + 1;
             end if;
             if way = 0 then dc_lru_v(set) := 1;
             else dc_lru_v(set) := 0; end if;
-            line_v := dc_data_v(set, way);
             -- Address-aligned 16 bytes from the line (loads never
             -- cross a 32-byte line: alignment rules, size <= 16).
             raw128 := resize(shift_right(unsigned(line_v),
@@ -4241,6 +4405,7 @@ begin
               when others =>
                 set_result(raw);
             end case;
+            end if;
             end if;
           end if;
         end if;
@@ -4528,6 +4693,8 @@ begin
     variable cap_wait_v : boolean;
     variable tstatus_v : integer;
     variable fpa_v : u64;
+    variable rd_ready_v : boolean;
+    variable dfill_started_v : boolean;
 
   begin
     if rising_edge(clk) then
@@ -4577,6 +4744,8 @@ begin
         dtlb_v := (others => TLB_EMPTY);
         itlb_rr_v := 0; dtlb_rr_v := 0;
         walk_active_v := false; walk_done_v := false;
+        dc_pend_v := false; dc_pend_ready_v := false;
+        dc_bypass_valid_v := false; dc_wr_used_v := false;
         imem_addr_r <= std_logic_vector(to_unsigned(RESET_PC, 64));
         dmem_addr_r <= (others => '0');
         dmem_wdata_r <= (others => '0');
@@ -4604,6 +4773,15 @@ begin
       else
         ----------------------------------------------------------
         bc_count_v := 0;
+        dc_wr_used_v := false;
+        dc_wr_req_v := false;
+        -- Synchronous D-cache RAM read: capture the line for
+        -- the request registered last cycle.  This is the only
+        -- dc_ram read in the design.
+        if dc_pend_v and not dc_pend_ready_v then
+          dc_rd_data_v := dc_ram(dc_pend_set_v * 2 + dc_pend_way_v);
+          dc_pend_ready_v := true;
+        end if;
         -- Phase A: cache miss/writeback FSM beat.  The address for
         -- this beat was driven at the end of last cycle, so the
         -- combinational backing data is valid now.  Other phases
@@ -4634,7 +4812,7 @@ begin
           end loop;
           fill_line_v := line_v;
           if beat_v = 3 then
-            dc_data_v(fsm_set_v, fsm_way_v) := line_v;
+            dc_write(fsm_set_v, fsm_way_v, line_v);
             dc_tag_v(fsm_set_v, fsm_way_v) := fsm_tag_v;
             dc_valid_v(fsm_set_v, fsm_way_v) := true;
             dc_dirty_v(fsm_set_v, fsm_way_v) := false;
@@ -4798,13 +4976,19 @@ begin
               committed_v := committed_v + 1;
             elsif e_v.is_store then
               cache_lookup(1, e_v.addr, hit_v, way_v, victim_v, set_v);
-              if hit_v then
+              if hit_v and dc_wr_used_v then
+                exit;   -- RAM write port taken this cycle; retry
+              elsif hit_v then
+                dc_read_req(3, to_unsigned(e_v.seq, 64), set_v,
+                            way_v, rd_ready_v, line_v);
+                if not rd_ready_v then
+                  exit; -- read port queued; retry next cycle
+                end if;
                 if not e_v.mem_missed then
                   dc_hits_v := dc_hits_v + 1;
                 end if;
                 if way_v = 0 then dc_lru_v(set_v) := 1;
                 else dc_lru_v(set_v) := 0; end if;
-                line_v := dc_data_v(set_v, way_v);
                 for i in 0 to 15 loop
                   if i < e_v.size and e_v.lsq >= 0
                      and lsq_v(e_v.lsq).mask(i) = '1' then
@@ -4815,7 +4999,7 @@ begin
                            lsq_v(e_v.lsq).data(i * 8 + 7 downto i * 8));
                   end if;
                 end loop;
-                dc_data_v(set_v, way_v) := line_v;
+                dc_write(set_v, way_v, line_v);
                 dc_dirty_v(set_v, way_v) := true;
                 if res_valid_v
                    and shift_right(e_v.addr, 5)
@@ -4825,9 +5009,13 @@ begin
                 commit_pop;
                 committed_v := committed_v + 1;
               elsif cstate_v = C_IDLE then
-                dc_misses_v := dc_misses_v + 1;
-                rob_v(rob_head_v).mem_missed := true;
-                start_dfill(e_v.addr, set_v, victim_v);
+                dc_read_cancel(3, to_unsigned(e_v.seq, 64));
+                start_dfill(e_v.addr, set_v, victim_v,
+                            dfill_started_v);
+                if dfill_started_v then
+                  dc_misses_v := dc_misses_v + 1;
+                  rob_v(rob_head_v).mem_missed := true;
+                end if;
                 exit;
               else
                 exit;   -- memory port busy; ALU work continues
@@ -4925,6 +5113,24 @@ begin
                and (lane_b_v = -1
                     or seq_lt(iq_v(i).seq, lane_b_seq_v)) then
               lane_b_v := i; lane_b_seq_v := iq_v(i).seq;
+            end if;
+          end loop;
+        end if;
+        -- A load holding the D-cache read grant issues first:
+        -- every other D-cache client is queued behind it, and
+        -- an older load selected instead would deadlock (it
+        -- cannot request while the grant is held).
+        if dc_pend_v and dc_pend_ready_v
+           and dc_pend_client_v = 2 then
+          for i in 0 to IQ_N - 1 loop
+            if iq_v(i).valid
+               and iq_v(i).seq = to_integer(
+                     dc_pend_key_v(11 downto 0)) then
+              if lane_b_v = i then
+                lane_b_v := -1; lane_b_seq_v := 0;
+              end if;
+              lane_a_v := i;
+              lane_a_seq_v := iq_v(i).seq;
             end if;
           end loop;
         end if;
@@ -5381,6 +5587,10 @@ begin
         else
           dbg_pc_r <= std_logic_vector(pc_fetch_v);
           dbg_halted_r <= '0';
+        end if;
+        -- Single D-cache RAM write site (see dc_write).
+        if dc_wr_req_v then
+          dc_ram(dc_wr_set_v * 2 + dc_wr_way_v) <= dc_wr_data_v;
         end if;
         dbg_cause_r <= std_logic_vector(cause_v);
         ic_hits_r <= ic_hits_v; ic_misses_r <= ic_misses_v;

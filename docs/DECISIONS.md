@@ -1756,3 +1756,34 @@ are still variable arrays (registers + muxes), not inferred
 synchronous BRAM: that decomposition (pipelined fetch/load cache
 read ports) is the next slice, then Yosys+nextpnr and a real
 Fmax on a named part.  No board chosen, nothing bought.
+
+## 37. D-cache synchronous-RAM decomposition (20 Dec 2026)
+
+Jeff ordered a Tang Mega 138K (GW5AST-LV138PG484A) for f64;
+Gowin place-and-route and board steps are conditional on Jeff,
+so this stream stops after the synchronous-RAM slice and the
+pipeline moves to Rattle.  No LUT/Fmax claimed without PnR.
+
+`dc_data_v` (128 sets x 2 ways x 32 B variable array, five
+combinational read clients) is now `dc_ram`, a signal array
+with one synchronous read port and one write port.  Clients
+(walker, serial head, load execute, store commit, dirty-victim
+writeback) register (client, key, set, way) and stall/retry;
+the line is captured at the top of the next cycle and consumed
+after re-checking tag/valid/dirty.  A last-write bypass forwards
+a line written earlier in the consuming cycle; one RAM write
+per cycle is enforced (fill/store-commit/serial AMO-SC
+serialise, second store commit defers).  A granted load issues
+first on lane A to avoid grant deadlock; flushes cancel pending
+requests whose requester is gone.  The write is registered and
+applied at a single assignment site in phase H: multiple
+call-site RAM assignments defeated GHDL RAM inference
+(measured 64-Kibit flattened register), the single site infers
+RAM 256 bits x 256.
+
+Gate: GHDL harness SELF-TEST PASS, 97 directed + 4 randomised
+(1,197 commits) + 8 paging-randomised (4,344 commits) + 8
+SoC-randomised (4,638 commits), trace-diff vs golden model.
+GHDL `--synth` memory figures in rtl/SYNTHESIS.md.  One directed counter expectation
+moved (cache_eviction_lru 3h/4m -> 4h/3m) from the added read
+latency shifting access order; values/trace unchanged.

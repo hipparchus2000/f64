@@ -7,6 +7,6 @@
     "4": 10,
     "5": 30
   },
-  "dcache_misses": 4,
-  "dcache_hits": 3
+  "dcache_misses": 3,
+  "dcache_hits": 4
 }

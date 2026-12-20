@@ -88,3 +88,21 @@ ROB, IQ and LSQ remain variable arrays, not synchronous BRAM.
 Next slice is that decomposition (pipelined cache read ports),
 then Yosys+nextpnr place-and-route on a named part.  Board
 choice is Jeff's; nothing bought.
+
+## Update 20 Dec 2026 (DECISIONS #37, slice 4h)
+
+D-cache data array is now a synchronous-read RAM: `dc_ram`
+256 entries x 256 bits, one arbitrated read port (walker /
+serial / load / store-commit / dirty-victim, stall-and-retry,
+last-write bypass) and one write port applied at a single
+assignment site.  GHDL `--synth` notes: found RAM "dc_ram"
+256x256 and RAM "core.ic_data_v" 256x256 (I-cache data already
+inferred); tag arrays still register/mux ("uses different
+widths").  First attempt with multiple call-site RAM writes
+flattened dc_ram to a 64-Kibit register; the single-site write
+fixed inference.  Synthesis ran 900 s to timeout writing a
+346 MB flattened netlist at ~473 MiB RSS observed (no OOM;
+shared 1.5-CPU box) — netlist completion and any LUT/FF/BRAM/
+Fmax figures await Gowin PnR for the ordered Tang Mega 138K
+(GW5AST-LV138PG484A), which needs Jeff.  ROB/IQ/LSQ and tag
+arrays remain variable arrays.

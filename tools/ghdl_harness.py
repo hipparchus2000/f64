@@ -723,6 +723,9 @@ def directed_programs():
     #     (different addresses, forwarding check passes), and hit the
     #     lines that in-order execution would already have evicted.
     #     Values are identical; only the access order changed.
+    #     DECISIONS #36 pipelined D-cache read adds a cycle to the
+    #     LD A hit, shifting one later access from miss to hit
+    #     (4h/3m); values and trace are unchanged.
     p = Prog()
     p.li20(10, 0x10000).li20(11, 0x11000).li20(12, 0x12000)
     p.li20(1, 10).emit(enc_s("SD", 1, 10, 0))           # A miss, dirty
@@ -737,7 +740,7 @@ def directed_programs():
         name="cache_eviction_lru", words=p.build(), input=b"",
         expected={"halted": 1, "cause": 3,
                   "regs": {2: 10, 3: 20, 4: 10, 5: 30},
-                  "dcache_misses": 4, "dcache_hits": 3}))
+                  "dcache_misses": 3, "dcache_hits": 4}))
 
     # 14. UART MMIO is never cached: consecutive RX loads consume
     #     distinct bytes, status reflects the queue, no D-cache access

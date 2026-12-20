@@ -1704,3 +1704,55 @@ fallback, quad core replication + coherence, FPGA DMA/L2 and
 board work.  BSP gained `accel`/`inference`/`blitter` drivers
 (direct poll + ring producer, cache clean/flush) and PLIC 9/10
 trap handling.
+
+## 36. Core synthesis slices 4a-4f: slow unit, lane B, broadcast (19-20 Dec 2026)
+
+Jeff's pipeline order after LenaOS Beta 1.01: f64 next (possibly
+overnight), Rattle last, Godot/Unity/Unreal FPS only after both.
+Board choice remains Jeff's; nothing bought; no LUT/Fmax claimed
+until place-and-route evidence exists.
+
+**What changed** (rtl/f64_core.vhd only; architectural trace
+unchanged, cycle counts move):
+
+- **Lane B simple-only execute** (4a): `execute_simple_b` is a
+  separate procedure so synthesis no longer replicates lane A's
+  full datapath; mul/div functs and ALU_R3 leave the simple set.
+- **Shared multi-cycle slow unit** (4b): integer div/rem iterate
+  restoring division (32/64 cycles); FP div/sqrt iterate with
+  normalised mantissas (117/59 cycles, exact guard+sticky
+  rounding through the existing `fp_round`); scalar FP
+  add/sub/mul/min/max/FMA run as a synthetic one-lane vector op
+  sharing the vector lane datapath (f32 NaN-boxing pre-checked);
+  vector ops step one lane per cycle (16 cycles) through
+  `vec_step`, replacing 16 replicated lanes.  Issue select holds
+  slow ops while the unit is busy; flushes cancel a younger
+  in-flight op by seq.  Combinational `fp_div`/`fp_sqrt` and the
+  alu_r dividers are deleted.
+- **Narrowing** (4c): cache tags 52->18 bits (cached addresses
+  are RAM <=256 MiB or boot ROM), BTB tags to pc[29:8], ROB/IQ/
+  LSQ seq to 12-bit serial numbers.
+- **Dispatch capture** (4d): one read port per source slot.
+- **Store-to-load forwarding** (4e): shift/mask merge per older
+  store instead of a 96x16x16 byte-compare array.
+- **Queued result broadcast** (4f): wakeup() queues tag/value;
+  one wakeup array applies them after execute, before dispatch.
+- IQ mask operand val4 narrowed 128->16 bits.
+
+**Verification.** Each slice gated by the GHDL harness trace-diff
+vs the golden model: 97 directed + randomised/paging/SoC
+programs pass at every slice (8+4+4 randomised at 4b/4e/4f).
+Two bugs were caught by the gate and fixed in-slice: synthetic
+vector-op field positions, FP-div dividend alignment, and scalar
+f32 NaN-boxing through the vector lane.
+
+**Synthesis.** GHDL 4.1 `--synth` on f64_core previously OOMed at
+the 6 GiB cell limit (~2 min, #33).  After 4a-4f it runs at
+~450 MiB peak RSS in the first 100 s (stub-profiled: forwarding
+and wakeup replication were the two largest contributors) and no
+longer OOMs; netlist completion time on this shared box and the
+full result are recorded in rtl/SYNTHESIS.md.  Caches/ROB/IQ/LSQ
+are still variable arrays (registers + muxes), not inferred
+synchronous BRAM: that decomposition (pipelined fetch/load cache
+read ports) is the next slice, then Yosys+nextpnr and a real
+Fmax on a named part.  No board chosen, nothing bought.

@@ -65,3 +65,26 @@ SoC-randomised at `--random 8`).
   SDRAM PHY, HDMI TMDS serialiser, SD/PS2/Ethernet pin-level
   hardware slice, constraints, or bitstream exists yet
   (release procedure steps 2–4).
+
+## Update 20 Dec 2026 (DECISIONS #36, slices 4a-4f)
+
+Multi-cycle slow unit (iterative int/FP div+sqrt, lane-serial
+vector, scalar FP via vector lane), lane-B simple-only execute,
+cache/BTB tag narrowing, 12-bit seq, dispatch-capture port
+reduction, shift/mask store-to-load forwarding, and queued
+result broadcast are in, each trace-diff gated (97 directed +
+8 randomised + 4 paging + 4 SoC at the final slices).
+
+GHDL `--synth` f64_core no longer OOMs: ~450 MiB peak RSS over
+the first 100 s, versus killed at the 6 GiB cell limit after
+~2 min before.  Stub profiling (100 s caps) attributed the
+largest shares to store-to-load forwarding (956->643 MiB when
+removed) and wakeup replication (649->313 MiB when removed);
+both are restructured above.  Netlist completion on this shared
+1.5-CPU box is slow (the flattened register/mux netlist is
+tens of MB); the long-run result is appended here when it
+lands.  Still no LUT/FF/BRAM count and no Fmax claimed: caches,
+ROB, IQ and LSQ remain variable arrays, not synchronous BRAM.
+Next slice is that decomposition (pipelined cache read ports),
+then Yosys+nextpnr place-and-route on a named part.  Board
+choice is Jeff's; nothing bought.

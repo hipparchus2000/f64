@@ -147,6 +147,13 @@ closure has been attempted.
   (simulation only): a miss counts when a fill starts, a hit when an
   access needing no fill completes (fetch pushed, load executed,
   store committed); speculative accesses count, as in Stage 2.
+  The D-cache RAM has one synchronous read port arbitrated
+  between walker, serial head, load execute, store commit and
+  dirty-victim writeback (#37); a load-read lookahead (#40)
+  registers the next hitting load's read in the cycle the port
+  frees, so back-to-back hits sustain 1 load/cycle instead of
+  0.5 (paging-on, MMIO, miss and trapping loads keep the normal
+  request path; execute re-checks everything before consuming).
   Because loads now execute out of order, D-cache hit/miss counts
   can legitimately differ from Stage 2 on the same program: in
   `cache_eviction_lru` the loads after `SD C` bypass the uncommitted

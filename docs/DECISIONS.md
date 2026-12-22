@@ -1844,3 +1844,66 @@ kernel: 12,853 cycles, `perf_slow_busy` 12,800.  No LUT/Fmax
 claim: Gowin place-and-route on the Tang Mega 138K still
 needs Jeff, and the extra subtractor chain is exactly what
 PnR must judge.
+
+## 40. D-cache load-read lookahead (22 Dec 2026)
+
+Next single-core slice from the #38 counters.  The #37
+synchronous D-cache RAM has one arbitrated read port: a hitting
+load requested it in cycle N, the line captured at the top of
+N+1, the load consumed in N+1 and the next load could only
+request in N+2 -- 0.5 loads/cycle sustained, however ready the
+IQ was.  Measured on the load-stream kernel
+(`tools/perf_loadstream.py`: 256 iterations x 8 LD stride 16
+from 0x8000, four lines, 2,048 loads + ADDI/BLT, counters read
+into r20-r27): 4,407 cycles, `perf_iq_full` 1,784,
+`perf_dcache_miss` 4.
+
+Fix is a lookahead registration, not a second port or a deeper
+queue: in phase E, after both lanes execute and broadcasts
+apply, if the read port is free (typically because lane A just
+consumed a grant), register the next load's read in that same
+cycle so it captures and consumes next cycle.  Candidate is
+the oldest ready load (sources woken, every older store's
+address known) and only when execute would take the plain hit
+path -- paging off, FS/VS gates open, VLD mask nonzero,
+aligned, fully in RAM, PMP endpoints clear, cache hit.
+Paging-on, MMIO, miss, misaligned and illegal loads are
+skipped and keep the normal request path; duplicating TLB/walk
+rules for a timing optimisation was not worth the divergence
+risk.  Arbitration guards keep the lookahead from starving
+the clients phase order prefers: no registration while the
+fill/writeback FSM is busy, a page walk is active, or the ROB
+head is a store/serialising instruction, and an older ready
+branch/store/slow op keeps lane A next cycle (a ready loop
+branch is never delayed by a speculative load chain).  A
+higher-priority client that appears after registration waits
+at most the one consume cycle, because the guard then blocks
+the next registration.
+
+Optimisation only; correctness does not depend on it.
+Execute re-checks translation, traps, PMP, bus decode and
+tag/way before consuming, store forwarding still merges over
+the captured line, and a store commit cannot write the line
+in the consume cycle (it needs the same read port first, in
+phase D).  Every non-consume load outcome (FS/VS illegal,
+VLD mask=0, misalign, walk stall, page/PMP/bus fault, MMIO,
+miss) now cancels a grant registered for that load, as do
+mispredict/trap/interrupt flushes (existing client-2 handling);
+a grant whose set/way no longer matches the execute lookup
+(line evicted and refilled in the other way) is dropped and
+re-registered instead of holding the port.  Selection is one
+pass over IQ and LSQ, not a second IQxLSQ product.
+
+After: load-stream kernel 2,365 cycles (9 cycles/iteration:
+8 load consumes + 1 branch; setup/counter reads/EBREAK make
+up the rest), `perf_iq_full` 0, `perf_dcache_miss` still 4,
+dcache hits 2,044 both sides.  Directed regression
+`dcache_load_prefetch` (program 100) covers back-to-back hits
+same-line and different sets behind uncommitted stores
+(forwarding over the prefetched line), a store between loads,
+a miss between hits (CACHE flush), a mispredicted loop exit,
+and a trapping load with younger hitting loads behind it,
+golden commit trace compared.  Gate: GHDL harness SELF-TEST PASS, 100 directed + 24 randomised (7,139 commits) + 8 paging-randomised (4,344 commits) + 8 SoC-randomised (4,638 commits), trace-diff vs golden model.  No LUT/Fmax
+claim: the extra IQ/LSQ scan and PMP endpoint checks are
+combinational area/timing PnR must judge on the Tang Mega
+138K, as with #39.

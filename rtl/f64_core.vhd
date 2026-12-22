@@ -3272,6 +3272,158 @@ begin
       if mode_s_v then return '1'; else return '0'; end if;
     end function;
 
+    -- D-cache load-read lookahead (DECISIONS #40).  Without it a
+    -- hitting load requests the read port in cycle N, the line
+    -- captures at the top of N+1 and the load consumes in N+1,
+    -- so the next load can only request in N+2: 0.5 loads/cycle.
+    -- Called in phase E after both lanes execute and broadcasts
+    -- apply, when the port is free (typically because lane A just
+    -- consumed a grant): register the next load's read now, so it
+    -- captures at the top of next cycle and consumes then --
+    -- 1 load/cycle sustained on hits.
+    --
+    -- Optimisation only; correctness never depends on it.  The
+    -- candidate is the oldest ready load (sources woken, every
+    -- older store's address known, as issue select requires) and
+    -- only when execute would take the plain hit path: paging
+    -- off (identity translation; paging loads keep the old
+    -- timing rather than duplicating TLB/walk rules here), FS/VS
+    -- gates open, VLD mask nonzero, aligned, fully in RAM (no
+    -- MMIO), no PMP fault, cache hit.  Anything else is skipped
+    -- and takes the normal request path next cycle.  Execute
+    -- re-checks every condition before consuming, and cancels a
+    -- stale grant on any non-consume outcome (trap/MMIO/miss/
+    -- walk stall), so a line evicted or invalidated between
+    -- registration and consume, or a state change under the
+    -- candidate, degrades to a retry, never wrong data: the
+    -- grant only supplies the line for the set/way execute
+    -- itself looked up, store forwarding still merges over it,
+    -- and a store commit cannot write the line in the consume
+    -- cycle (it needs this same read port first, phase D).
+    --
+    -- Arbitration guards, so the lookahead cannot starve the
+    -- higher-priority clients phase order normally prefers: no
+    -- registration while a fill/writeback FSM is busy, a page
+    -- walk is active, or the ROB head is a store/serialising
+    -- instruction (the clients that need the port in phases
+    -- B2/D next cycle).  A client that becomes head/active
+    -- after registration waits at most the one consume cycle,
+    -- because the guard then blocks the next registration.
+    -- Likewise an older ready non-simple non-load (branch,
+    -- store, slow op with the unit free) keeps lane A next
+    -- cycle: the candidate must be older than it, so a ready
+    -- loop branch is not delayed by a speculative load chain.
+    procedure dc_load_prefetch is
+      variable cand     : integer := -1;
+      variable cand_seq : natural := 0;
+      variable lane_a_seq : natural := 0;
+      variable lane_a_valid : boolean := false;
+      variable unknown_store_seq : natural := 0;
+      variable unknown_store_valid : boolean := false;
+      variable e        : rob_entry_t;
+      variable op       : integer;
+      variable size     : natural;
+      variable addr     : u64;
+      variable hit      : boolean;
+      variable way, victim, set : natural;
+      variable rd_ready : boolean;
+      variable rd_data  : line_t;
+    begin
+      if dc_pend_v or cstate_v /= C_IDLE or ptbr_v(63) = '1'
+         or walk_active_v then
+        return;
+      end if;
+      if rob_count_v > 0
+         and (rob_v(rob_head_v).is_store
+              or rob_v(rob_head_v).serial) then
+        return;
+      end if;
+      -- One pass each over IQ and LSQ (not the IQxLSQ product
+      -- issue select already pays): oldest ready load, oldest
+      -- ready lane-A non-load, oldest address-unknown store.
+      -- A load is blocked by an older unknown store iff the
+      -- oldest unknown store is older than it, and if the
+      -- oldest ready load is blocked every younger load is
+      -- blocked by the same store, so one candidate suffices.
+      for i in 0 to IQ_N - 1 loop
+        if iq_v(i).valid and iq_v(i).rdy1 and iq_v(i).rdy2
+           and iq_v(i).rdy3 and iq_v(i).rdy4 then
+          if rob_v(iq_v(i).rob_idx).is_load then
+            if cand = -1 or seq_lt(iq_v(i).seq, cand_seq) then
+              cand := i;
+              cand_seq := iq_v(i).seq;
+            end if;
+          elsif not is_simple_alu(rob_v(iq_v(i).rob_idx).instr)
+             and not (slow_busy_v
+                      and is_slow_op(rob_v(iq_v(i).rob_idx).instr))
+             and (not lane_a_valid
+                  or seq_lt(iq_v(i).seq, lane_a_seq)) then
+            lane_a_seq := iq_v(i).seq;
+            lane_a_valid := true;
+          end if;
+        end if;
+      end loop;
+      if cand = -1 then
+        return;
+      end if;
+      if lane_a_valid and seq_lt(lane_a_seq, cand_seq) then
+        return;                 -- older lane-A work goes first
+      end if;
+      for s in 0 to LSQ_N - 1 loop
+        if lsq_v(s).valid and lsq_v(s).is_store
+           and not lsq_v(s).addr_known
+           and (not unknown_store_valid
+                or seq_lt(lsq_v(s).seq, unknown_store_seq)) then
+          unknown_store_seq := lsq_v(s).seq;
+          unknown_store_valid := true;
+        end if;
+      end loop;
+      if unknown_store_valid
+         and seq_lt(unknown_store_seq, cand_seq) then
+        return;                 -- older store address unknown
+      end if;
+      e := rob_v(iq_v(cand).rob_idx);
+      op := op_of(e.instr);
+      size := mem_size_of(op);
+      if op = 16#38# then
+        addr := iq_v(cand).val1(63 downto 0)
+          + unsigned(shift_left(resize(
+              signed(e.instr(14 downto 3)), 64), 4));
+      else
+        addr := iq_v(cand).val1(63 downto 0)
+          + unsigned(resize(signed(e.instr(14 downto 0)), 64));
+      end if;
+      if ((op = 16#30# or op = 16#31#)
+           and sstatus_v(6 downto 5) = "00")
+         or (op = 16#38# and sstatus_v(8 downto 7) = "00")
+         or (op = 16#38# and iq_v(cand).val4 = 0)
+         or (size = 2 and addr(0) = '1')
+         or (size = 4 and addr(1 downto 0) /= "00")
+         or (size = 8 and addr(2 downto 0) /= "000")
+         or (size = 16 and addr(3 downto 0) /= "0000") then
+        return;                 -- illegal/misaligned/mask=0
+      end if;
+      if addr >= to_unsigned(RAM_SIZE, 64)
+         or addr > to_unsigned(RAM_SIZE - size, 64) then
+        return;                 -- MMIO / bus fault / wrap
+      end if;
+      -- PMP endpoints only: execute re-checks every active VLD
+      -- lane and cancels the grant if it traps, so a mid-access
+      -- region here costs a retry, never correctness -- and
+      -- avoids replicating pmp_fault sixteen ways.
+      if pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl, addr, 0)
+         or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
+                      addr + to_unsigned(size - 1, 64), 0) then
+        return;
+      end if;
+      cache_lookup(1, addr, hit, way, victim, set);
+      if not hit then
+        return;                 -- miss: normal fill path
+      end if;
+      dc_read_req(2, to_unsigned(cand_seq, 64), set, way,
+                  rd_ready, rd_data);
+    end procedure;
+
     -- Serialising instruction at the ROB head: execute and commit it
     -- now (action 0), stall commit (1: WFI waiting, CACHE writeback
     -- in flight), or trap/halt (2: already dispatched/frozen).
@@ -4311,28 +4463,44 @@ begin
               or pmp_fault(pmpcfg_v, pmpaddr_v, mode_sl,
                            addr + to_unsigned(size - 1, 64), 0);
         end if;
+        -- Any non-consume outcome below cancels a lookahead
+        -- grant registered for this load (DECISIONS #40); the
+        -- miss path already cancels.  Without this a stale
+        -- grant would hold the read port for a load that is
+        -- done/trapping/serialising at commit.
         if (op = 16#30# or op = 16#31#)
            and sstatus_v(6 downto 5) = "00" then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_illegal;                 -- FLW/FLD with FS = 0
         elsif op = 16#38# and sstatus_v(8 downto 7) = "00" then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_illegal;                 -- VLD with VS = 0
         elsif op = 16#38# and kmask_v = 0 then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_result128(q.val3);       -- no active lanes: no fault,
                                        -- vd undisturbed
         elsif (size = 2 and va(0) = '1')
            or (size = 4 and va(1 downto 0) /= "00")
            or (size = 8 and va(2 downto 0) /= "000")
            or (size = 16 and va(3 downto 0) /= "0000") then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_trap(to_unsigned(4, 64), va);
         elsif tstatus = 2 then
-          keep_iq := true;              -- page-table walk in flight
+          -- Page-table walk in flight; drop any grant so the
+          -- walker (client 0) is not blocked behind this load.
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
+          keep_iq := true;
         elsif tstatus = 1 then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_trap(to_unsigned(13, 64), va);   -- load page fault
         elsif pmp_bad then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_trap(to_unsigned(5, 64), va);
         elsif not bus_ok then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           set_trap(to_unsigned(5, 64), va);
         elsif addr >= to_unsigned(RAM_SIZE, 64) then
+          dc_read_cancel(2, to_unsigned(e.seq, 64));
           -- MMIO load: address known, side effect serialised at
           -- commit; result (and wakeup) only exist then.
           rob_v(ri).mmio := true;
@@ -4352,6 +4520,16 @@ begin
             end if;
             keep_iq := true;
           else
+            -- A lookahead grant for a different set/way (line
+            -- evicted and refilled in the other way since
+            -- registration) would never match: drop it and
+            -- register fresh instead of holding the port.
+            if dc_pend_v and dc_pend_client_v = 2
+               and dc_pend_key_v = to_unsigned(e.seq, 64)
+               and (dc_pend_set_v /= set
+                    or dc_pend_way_v /= way) then
+              dc_read_cancel(2, to_unsigned(e.seq, 64));
+            end if;
             dc_read_req(2, to_unsigned(e.seq, 64), set, way,
                         rd_ready, line_v);
             if not rd_ready then
@@ -5198,6 +5376,11 @@ begin
 
         ----------------------------------------------------------
         apply_broadcasts;
+
+        -- Register the next hitting load's D-cache read in the
+        -- cycle the port frees (DECISIONS #40), so it captures
+        -- and consumes next cycle instead of requesting then.
+        dc_load_prefetch;
 
         -- Phase F: rename/dispatch, up to 2 per cycle in program
         -- order.  Sources capture from the architectural file, a

@@ -3800,6 +3800,87 @@ def directed_programs():
                   "regs": {20: 0, 21: 0x55667788, 22: 0, 23: 0,
                            24: 0xFFFFFFFF00000000, 25: 0}}))
 
+    # 100. D-cache load-read lookahead (#40): back-to-back hitting
+    #      loads (same line, different sets) behind uncommitted
+    #      stores (forwarding must merge over the prefetched
+    #      line), a store between loads, a miss between hits
+    #      (CACHE flush invalidates one line), a mispredicted
+    #      loop exit flushing speculative loads, and a trapping
+    #      load with younger hitting loads behind it.  Values
+    #      and the golden commit trace must be exactly as if
+    #      every load had requested the read port itself; a
+    #      stale lookahead grant would hang or corrupt a load.
+    p = Prog()
+    p.li20(10, 0x2000)
+    for off, val in ((0, 0x1111111111111111), (8, 0x5555555555555555),
+                     (32, 0x2222222222222222), (64, 0x3333333333333333),
+                     (96, 0x4444444444444444)):
+        emit_li(p, 1, val)
+        p.emit(enc_s("SD", 1, 10, off))
+    # DIV commit head: stores stay uncommitted while loads run.
+    emit_li(p, 1, 0xA5A5A5A5A5A5A5A5)
+    p.li20(2, 3).emit(enc_alu_r("DIV", 3, 1, 2))
+    p.emit(enc_s("SD", 1, 10, 0))
+    p.emit(enc_i("LD", 20, 10, 0))       # forwarded A5..
+    p.emit(enc_i("LD", 21, 10, 32))      # 222.. different set
+    p.emit(enc_s("SD", 1, 10, 32))       # store between loads
+    p.emit(enc_i("LD", 22, 10, 32))      # forwarded A5..
+    p.emit(enc_i("LD", 23, 10, 64))      # 333..
+    p.emit(enc_i("LD", 24, 10, 8))       # 555.. same line as +0
+    p.emit(enc_i("LD", 25, 10, 0))       # forwarded A5..
+    # Miss between hits: flush (writeback+invalidate) the +64
+    # line, then hit / miss / hit / hit back to back.
+    p.li20(11, 0x2040).emit(cache_op(2, 11))
+    p.emit(enc_i("LD", 26, 10, 0))       # A5.. hit
+    p.emit(enc_i("LD", 27, 10, 64))      # 333.. miss, from memory
+    p.emit(enc_i("LD", 28, 10, 32))      # A5.. hit
+    p.emit(enc_i("LD", 29, 10, 96))      # 444.. hit
+    # Mispredicted loop exit: speculative loads flush, then
+    # correct-path loads must still get fresh values.
+    p.li20(1, 0).li20(2, 4)
+    p.label("pf_loop")
+    p.emit(enc_i("LD", 30, 10, 0))
+    p.emit(enc_i("LD", 31, 10, 32))
+    p.emit(enc_i("LD", 30, 10, 64))
+    p.emit(enc_i("ADDI", 1, 1, 1))
+    p.branch("BLT", 1, 2, "pf_loop")
+    p.emit(enc_i("LD", 30, 10, 96))      # 444..
+    p.emit(enc_i("LD", 31, 10, 8))       # 555..
+    p.emit(enc_i("LD", 26, 10, 64))      # 333..
+    # Trapping load with younger hitting loads behind it; the
+    # handler counts (r16), skips it, and the younger loads
+    # re-execute on the correct path.
+    p.li20(16, 0)
+    p.li20_label(13, "pf_handler").emit(csrrw(0, "stvec", 13))
+    p.emit(enc_i("LD", 14, 10, 1))       # misaligned: trap
+    p.emit(enc_i("LD", 17, 10, 0))       # A5..
+    p.emit(enc_i("LD", 18, 10, 32))      # A5..
+    p.emit(enc_i("LD", 19, 10, 96))      # 444..
+    p.emit(csrrw(0, "stvec", 0)).emit(EBREAK)
+    p.label("pf_handler")
+    p.emit(enc_i("ADDI", 16, 16, 1))
+    p.emit(csrrs(13, "sepc")).emit(enc_i("ADDI", 13, 13, 4))
+    p.emit(csrrw(0, "sepc", 13)).emit(ERET)
+    progs.append(dict(
+        name="dcache_load_prefetch", words=p.build(), input=b"",
+        trace_dispatch=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {16: 1, 17: 0xA5A5A5A5A5A5A5A5,
+                           18: 0xA5A5A5A5A5A5A5A5,
+                           19: 0x4444444444444444,
+                           20: 0xA5A5A5A5A5A5A5A5,
+                           21: 0x2222222222222222,
+                           22: 0xA5A5A5A5A5A5A5A5,
+                           23: 0x3333333333333333,
+                           24: 0x5555555555555555,
+                           25: 0xA5A5A5A5A5A5A5A5,
+                           26: 0x3333333333333333,
+                           27: 0x3333333333333333,
+                           28: 0xA5A5A5A5A5A5A5A5,
+                           29: 0x4444444444444444,
+                           30: 0x4444444444444444,
+                           31: 0x5555555555555555}}))
+
     return progs
 
 

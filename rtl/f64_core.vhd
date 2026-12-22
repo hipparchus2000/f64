@@ -481,10 +481,10 @@ architecture rtl of f64_core is
   end function;
 
 
-  -- Simple ALU_R subset (no multiply/divide): lane B's datapath and
-  -- the non-mul/div part of lane A's alu_r.  Mul/div functs return
-  -- zero here; is_simple_alu keeps them off lane B and alu_r
-  -- handles them on lane A (multi-cycle slow unit, DECISIONS #36).
+  -- Simple ALU_R subset (no multiply/divide): the non-mul/div
+  -- part of alu_r.  Mul/div functs return zero here; alu_r
+  -- handles multiply on both lanes (DECISIONS #41) and divide
+  -- functs return zero there too (slow unit, DECISIONS #36).
   function alu_simple(funct : integer; a : u64; b : u64) return u64 is
     variable sa   : signed(63 downto 0) := signed(a);
     variable sb   : signed(63 downto 0) := signed(b);
@@ -2071,7 +2071,9 @@ architecture rtl of f64_core is
   end function;
 
   -- Simple-ALU lane (issue lane B) eligibility: same set as the
-  -- Stage 2 slot-1 lane.  FP always issues on lane A.
+  -- Stage 2 slot-1 lane, plus integer multiply (DECISIONS #41:
+  -- lane B has its own multiplier; div/rem stay on lane A's
+  -- slow unit).  FP always issues on lane A.
   function is_simple_alu(instr : std_logic_vector(31 downto 0))
     return boolean is
     variable op : integer := op_of(instr);
@@ -2080,10 +2082,11 @@ architecture rtl of f64_core is
       return false;
     end if;
     if op = 16#00# then
-      -- mul/div functs go to lane A's slow unit (DECISIONS #36)
-      return not ((to_integer(unsigned(instr(9 downto 0))) >= 10
+      -- div/rem functs go to lane A's slow unit (DECISIONS #36);
+      -- multiply functs 10-13/33 issue on either lane (#41)
+      return not ((to_integer(unsigned(instr(9 downto 0))) >= 14
                    and to_integer(unsigned(instr(9 downto 0))) <= 17)
-                  or (to_integer(unsigned(instr(9 downto 0))) >= 33
+                  or (to_integer(unsigned(instr(9 downto 0))) >= 34
                       and to_integer(unsigned(instr(9 downto 0))) <= 37));
     end if;
     return op >= 16#01# and op <= 16#10#;
@@ -4824,7 +4827,7 @@ begin
         elsif is_unary(funct) and instr(14 downto 10) /= "00000" then
           set_illegal_b;
         else
-          set_result_b(alu_simple(funct, opa, opb));
+          set_result_b(alu_r(funct, opa, opb));
         end if;
       elsif op >= 16#01# and op <= 16#06# then                 -- imm ALU
         case op is

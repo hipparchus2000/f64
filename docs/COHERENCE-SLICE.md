@@ -36,3 +36,30 @@ Jeff sequence: counters -> single-core -> 2-core coherence -> replicate.
   (Tang Mega 138K PnR with Jeff decides). Directory only if >8 or
   measured snoop traffic offends.
 - Little-core replication: same coherence port, N instances.
+
+## C1 status (22 Dec 2026)
+
+C1 coherence point implemented simulation-grade in
+rtl/coherence/: f64_coherence_pkg (MESI/transaction/port
+contract), f64_l2_directory (present-mask directory,
+round-robin arbitration, one transaction serialised to
+completion, BusRd share/flush, BusRdX/BusUpgr invalidate-
+then-grant, writeback/evict, AMO serialised at L2 returning
+old value, reservation-clear pulse on invalidate-class
+transactions, N_HARTS 2..8), tb_coherence self-checking
+(SWMR after every op, MP/SB/LB transaction sequences,
+LR/SC lock ping-pong, reservation lost on snoop, AMO
+serialisation, directory conflict, 200-op pseudo-random
+mix vs shadow memory, 8-hart parameterisation):
+TB_COHERENCE PASS checks=1712 via tools/run_coherence_tb.py.
+
+Honest limits: not yet wired into f64_core (L1s do not
+speak the protocol; payload one 64-bit word slot per line,
+widening at integration), litmus is transaction-sequence
+level (core TSO store-buffer outcomes are C2), no MSHRs/
+pipelining, no IPI/mailbox/boot release, TLB shootdown or
+DMA coherence yet, backing store is a DRAM stand-in.
+C2: extract memory port in f64_core behind this contract
+with single-core gate byte-identical, MESI bits in L1
+D-tags, I-cache invalidate on snoop, 2-core SoC + IPI.
+No LUT/Fmax claim.

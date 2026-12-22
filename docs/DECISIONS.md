@@ -1907,3 +1907,38 @@ golden commit trace compared.  Gate: GHDL harness SELF-TEST PASS, 100 directed +
 claim: the extra IQ/LSQ scan and PMP endpoint checks are
 combinational area/timing PnR must judge on the Tang Mega
 138K, as with #39.
+
+## 41. Multiply on lane B (22 Dec 2026)
+
+Next single-core slice from the #38 counters.  Integer
+multiply was single-cycle combinational in alu_r but
+is_simple_alu excluded functs 10-17/33-37, so MUL/MULH/
+MULHSU/MULHU/MULW issued on lane A only: independent
+multiplies capped at 1/cycle however ready the IQ was.
+Measured on tools/perf_mul.py (256 iterations x 8
+independent MUL + ADDI + BLT, counters in r20-r27):
+2,349 cycles, no structural stalls -- pure issue width.
+
+Fix: lane B gets its own multiplier.  is_simple_alu now
+admits multiply functs 10-13/33; execute_simple_b calls
+alu_r instead of alu_simple for ALU_R.  Div/rem functs
+14-17/34-37 stay excluded and keep lane A's slow unit
+(alu_r returns zero for them, so a lane-B DIV would be a
+correctness bug -- directed program 101 interleaves DIV/REM
+between MUL pairs to pin this).  The D-cache load lookahead
+(#40) reads is_simple_alu for older lane-A work, so an older
+ready MUL no longer blocks prefetch registration: it can
+issue on lane B while the load takes lane A.
+
+After: perf_mul 1,329 cycles (5 cycles/iteration, the
+2-wide fetch/dispatch/commit floor for 10 instructions),
+load-stream unchanged 2,365.  Directed regression
+mul_lane_b (program 101): boundary operands INT64_MIN x -1
+and INT64_MAX x 2 across MUL/MULH/MULHSU/MULHU, MULW sign
+extension, dependent chain, WAW pair, DIV/REM interleaved,
+golden commit trace compared.  No LUT/Fmax claim: a second
+64x64 multiplier (128-bit products for the H forms) is
+exactly the area/timing cost Gowin place-and-route on the
+Tang Mega 138K must judge, as with #39/#40.  If PnR says
+the second multiplier does not fit the clock, the fallback
+is MUL-only (low 64 bits) on lane B with H forms lane A.

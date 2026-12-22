@@ -3881,6 +3881,55 @@ def directed_programs():
                            30: 0x4444444444444444,
                            31: 0x5555555555555555}}))
 
+    # 101. Multiply on lane B (#41): independent MUL/MULH/MULHSU/
+    #      MULHU/MULW pairs issue across both lanes; boundary
+    #      operands (INT64_MIN x -1, INT64_MAX x 2, MULW sign
+    #      extension), a dependent MUL chain, WAW pair, and DIV
+    #      interleaved (div/rem stay on lane A's slow unit --
+    #      a lane-B DIV would return alu_r's zero).  Golden
+    #      commit trace compared.
+    p = Prog()
+    emit_li(p, 1, 0x8000000000000000)          # INT64_MIN
+    emit_li(p, 2, 0xFFFFFFFFFFFFFFFF)          # -1
+    p.emit(enc_alu_r("MUL", 20, 1, 2))        # INT64_MIN
+    p.emit(enc_alu_r("MULH", 21, 1, 2))       # 0
+    p.emit(enc_alu_r("MULHSU", 22, 1, 2))     # INT64_MIN
+    p.emit(enc_alu_r("MULHU", 23, 1, 2))      # 0x7FFF...F
+    emit_li(p, 3, 0x7FFFFFFFFFFFFFFF)          # INT64_MAX
+    p.li20(4, 2)
+    p.emit(enc_alu_r("MUL", 24, 3, 4))        # 0xFFFF...FE
+    p.emit(enc_alu_r("MULH", 25, 3, 4))       # 0
+    emit_li(p, 5, 0xFFFFFFFF80000000)
+    emit_li(p, 6, 0x00000000FFFFFFFF)
+    p.emit(enc_alu_r("MULW", 26, 5, 6))       # sext32(0x80000000)
+    p.emit(enc_alu_r("MUL", 27, 5, 6))
+    # Dependent chain + WAW: rename/wakeup across lanes.
+    p.li20(7, 12345).li20(8, 6789)
+    p.emit(enc_alu_r("MUL", 28, 7, 8))        # 0x4FED79D
+    p.emit(enc_alu_r("MUL", 29, 28, 4))       # 2x
+    p.emit(enc_alu_r("MUL", 30, 7, 8))
+    p.emit(enc_alu_r("MUL", 30, 7, 4))        # WAW wins: 24690
+    # DIV between MUL pairs: slow unit result, MULs around it.
+    p.emit(enc_alu_r("DIV", 31, 28, 4))
+    p.emit(enc_alu_r("MUL", 16, 7, 4))        # 24690
+    p.emit(enc_alu_r("MUL", 17, 8, 4))        # 13578
+    p.emit(enc_alu_r("REM", 18, 28, 4))       # odd: 1
+    p.emit(enc_alu_r("MULW", 19, 7, 8))       # 0x4FED79D
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="mul_lane_b", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {16: 24690, 17: 13578, 18: 1,
+                           19: 0x4FED79D,
+                           20: 0x8000000000000000, 21: 0,
+                           22: 0x8000000000000000,
+                           23: 0x7FFFFFFFFFFFFFFF,
+                           24: 0xFFFFFFFFFFFFFFFE, 25: 0,
+                           26: 0xFFFFFFFF80000000,
+                           28: 0x4FED79D, 29: 0x9FDAF3A,
+                           30: 24690, 31: 0x27F6BCE}}))
+
     return progs
 
 

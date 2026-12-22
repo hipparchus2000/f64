@@ -1,5 +1,7 @@
 # f64 — 64-bit successor to the f00 CPU
 
+**[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
+
 Bespoke 64-bit out-of-order speculative processor, successor to Jeff
 Davies' f00 16-bit CPU (1999): https://github.com/hipparchus2000/f00
 

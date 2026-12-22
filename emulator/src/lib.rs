@@ -1003,7 +1003,8 @@ const CSR_TIME: usize = 21;
 const CSR_INSTRET: usize = 22;
 const CSR_HARTID: usize = 23;
 const CSR_SARCH: usize = 24;
-const NCSR: usize = 25;
+const CSR_PERF0: usize = 25; // 0xC03..=0xC0A perf counters (#38), read zero
+const NCSR: usize = 33;
 
 fn csr_by_num(num: u64) -> Option<usize> {
     Some(match num {
@@ -1023,6 +1024,7 @@ fn csr_by_num(num: u64) -> Option<usize> {
         0xC00 => CSR_CYCLE,
         0xC01 => CSR_TIME,
         0xC02 => CSR_INSTRET,
+        0xC03..=0xC0A => CSR_PERF0 + (num - 0xC03) as usize,
         0xF14 => CSR_HARTID,
         0xF15 => CSR_SARCH,
         _ => return None,
@@ -1030,12 +1032,13 @@ fn csr_by_num(num: u64) -> Option<usize> {
 }
 fn csr_read_only(idx: usize) -> bool {
     matches!(idx, CSR_CYCLE | CSR_TIME | CSR_INSTRET | CSR_HARTID | CSR_SARCH)
+        || idx >= CSR_PERF0
 }
 fn csr_u_accessible(idx: usize) -> bool {
     matches!(
         idx,
         CSR_FCSR | CSR_CYCLE | CSR_TIME | CSR_INSTRET | CSR_HARTID | CSR_SARCH
-    )
+    ) || idx >= CSR_PERF0
 }
 
 #[derive(Clone, Copy)]

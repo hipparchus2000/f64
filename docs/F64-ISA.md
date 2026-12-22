@@ -630,6 +630,9 @@ numbering echoes RISC-V supervisor space deliberately.
 | `pmpcfg0` | 0x3A0 | PMP config bytes |
 | `pmpaddr0–7` | 0x3B0–0x3B7 | PMP region addresses |
 | `cycle` / `time` / `instret` | 0xC00–0xC02 | counters, read-only, U-readable |
+| `perf_rob_full` / `perf_iq_full` / `perf_lsq_full` | 0xC03–0xC05 | dispatch-stall cycles by first blocking structure, read-only, U-readable |
+| `perf_icache_miss` / `perf_dcache_miss` | 0xC06–0xC07 | cache miss events, read-only, U-readable |
+| `perf_mispredict` / `perf_fetch_bubble` / `perf_slow_busy` | 0xC08–0xC0A | mispredict events / fetch-bubble cycles / slow-unit busy cycles, read-only, U-readable |
 | `hartid` | 0xF14 | core id (0 until SMP) |
 | `sarch` | 0xF15 | feature discovery, read-only: bit0 FP, bit1 SIMD, bit2 atomics, bit3 crypto, bit4 paging, bits[15:8] VLEN bytes (value 0x1017) |
 
@@ -645,11 +648,20 @@ NOPs.
 The golden model implements this CSR file (including
 `stimecmp`, `pmpcfg0`/`pmpaddr0–7` and read-only `sarch` = 0x1017),
 read-only/unknown-CSR traps, U-mode CSR rules (`s*`/privileged CSRs
-trap illegal in U; `fcsr`/`cycle`/`time`/`instret`/`hartid`/`sarch`
+trap illegal in U; `fcsr`/`cycle`/`time`/`instret`/`perf_*`/`hartid`/`sarch`
 are U-readable), mode switching, ERET, interrupt delivery, PMP
 and paging/TLB. `sstatus.CFREEZE`
 (bit 9) freezes `cycle`/`time` for deterministic runs (DECISIONS #9);
-`instret` still counts.
+`instret` still counts. The `perf_*` counters (DECISIONS #38)
+are 64-bit, wrap silently, reset to zero and are not frozen by
+CFREEZE; dispatch-stall counters count cycles where dispatch
+made no progress and the named structure was the first blocker
+(ROB, then IQ, then LSQ), a fetch bubble is a cycle fetch
+produced nothing while the fetch queue had room and fetch was
+not stopped (I-cache miss / page walk), and slow-busy counts
+cycles the shared multi-cycle unit was occupied. They are
+microarchitectural: the golden model and emulator read them as
+zero, and values must not be compared across implementations.
 
 ## 12. Atomics and memory model
 

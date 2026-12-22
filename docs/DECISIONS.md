@@ -1787,3 +1787,30 @@ SoC-randomised (4,638 commits), trace-diff vs golden model.
 GHDL `--synth` memory figures in rtl/SYNTHESIS.md.  One directed counter expectation
 moved (cache_eviction_lru 3h/4m -> 4h/3m) from the added read
 latency shifting access order; values/trace unchanged.
+
+## 38. Performance counters (22 Dec 2026)
+
+Jeff called the counters slice forward (sequence: counters ->
+single-core improvements -> 2-core coherence -> replicate,
+shoot for 8 cores).  Eight read-only U-readable CSRs beside
+cycle/time/instret, chosen over an MMIO page so they work in U
+mode, need no SoC decode and read through the existing serial
+CSR path: 0xC03 perf_rob_full, 0xC04 perf_iq_full, 0xC05
+perf_lsq_full (dispatch-stall cycles, first blocking structure
+in ROB/IQ/LSQ order, counted once per cycle dispatch makes no
+progress), 0xC06 perf_icache_miss, 0xC07 perf_dcache_miss
+(the existing debug miss counters, now architectural),
+0xC08 perf_mispredict (events), 0xC09 perf_fetch_bubble
+(cycles fetch produced nothing with queue room and fetch not
+stopped), 0xC0A perf_slow_busy (cycles the shared multi-cycle
+unit was occupied).  64-bit, wrap silently, reset zero, not
+frozen by CFREEZE (only cycle/time freeze, #9).
+
+Microarchitectural, not architectural state: golden model and
+Rust emulator expose the CSRs read-only/U-readable reading
+zero; trace-diff programs must not observe them.  Directed
+harness program 98 (perf_counters) forces each stall/event --
+dependent ADDs behind a DIV fill the IQ, hitting loads behind
+a DIV fill the LSQ, PREFETCHes behind a DIV fill the ROB --
+and reduces each counter to a moved/not-moved flag, so no
+exact timing value is baked into the gate.

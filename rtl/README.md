@@ -191,7 +191,13 @@ closure has been attempted.
   read/written serially at commit, so counter reads see the count
   as of the commit cycle. Unknown CSR, write to a read-only CSR and
   U-mode access to supervisor CSRs trap illegal. `cycle`/`time`
-  count every clock unless `sstatus.CFREEZE`.
+  count every clock unless `sstatus.CFREEZE`. Performance
+  counters (#38) `perf_rob_full`/`perf_iq_full`/`perf_lsq_full`
+  (0xC03-0xC05, dispatch-stall cycles by first blocker),
+  `perf_icache_miss`/`perf_dcache_miss` (0xC06/0xC07, the debug
+  miss counters), `perf_mispredict`/`perf_fetch_bubble`/
+  `perf_slow_busy` (0xC08-0xC0A) are read-only and U-readable;
+  see ISA §11 for exact semantics.
 - **ISA coverage.** All integer ops in the golden model, including
   MUL/divide corners, rotates, CLZ/CTZ/POPCNT, MIN/MAX, REV8, W ops,
   ALU_R3, all load/store widths, branches, JAL/JALR (no target

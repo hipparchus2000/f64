@@ -3700,6 +3700,69 @@ def directed_programs():
                            9: ACCEL_CAPS_VALUE, 20: 6, 21: 3,
                            22: 31}}))
 
+
+    # 98. Performance counters (#38): each counter must move when
+    # its stall/event is forced.  Values are microarchitectural,
+    # so the program reduces each to a 0/1 flag (delta > 0 for the
+    # dispatch-stall counters) and there is no golden trace diff.
+    # r20 icache_miss, r21 dcache_miss, r22 mispredict,
+    # r23 fetch_bubble, r24 slow_busy, r25 iq_full, r26 lsq_full,
+    # r27 rob_full.
+    p = Prog()
+    # Cold D-cache miss + a taken branch loop (first iteration
+    # mispredicts: BTB cold).  Cold fetch already missed/bubbled.
+    p.li20(10, 0x8000).emit(enc_i("LD", 4, 10, 0))
+    p.li20(1, 0).li20(2, 10)
+    p.label("perf_loop").emit(enc_i("ADDI", 1, 1, 1))
+    p.branch("BLT", 1, 2, "perf_loop")
+    # IQ full: DIV occupies the slow unit/commit head while 48
+    # dependent ADDs pile into the 32-entry IQ.
+    p.emit(csrrs(28, "perf_iq_full"))
+    emit_li(p, 1, 0x123456789ABCDEF)
+    p.li20(2, 3).emit(enc_alu_r("DIV", 3, 1, 2))
+    for _ in range(48):
+        p.emit(enc_alu_r("ADD", 4, 3, 3))
+    p.emit(csrrs(5, "perf_iq_full"))
+    p.emit(enc_alu_r("SLTU", 25, 28, 5))
+    # LSQ full: warm one line, then DIV head + 48 hitting loads;
+    # loads execute (freeing IQ) but LSQ entries wait for commit.
+    p.li20(10, 0x9000).emit(enc_i("LD", 4, 10, 0))
+    p.emit(csrrs(28, "perf_lsq_full"))
+    emit_li(p, 1, 0x123456789ABCDEF)
+    p.li20(2, 3).emit(enc_alu_r("DIV", 3, 1, 2))
+    for _ in range(48):
+        p.emit(enc_i("LD", 4, 10, 0))
+    p.emit(csrrs(5, "perf_lsq_full"))
+    p.emit(enc_alu_r("SLTU", 26, 28, 5))
+    # ROB full: four queued DIVs block commit for ~4x the slow
+    # latency (one DIV is not enough: I-cache misses throttle
+    # fetch of the PREFETCH flood below ROB depth), then 160
+    # PREFETCHes (no IQ entry, done at dispatch) fill the
+    # 96-entry ROB behind the blocked commit.
+    p.emit(csrrs(28, "perf_rob_full"))
+    emit_li(p, 1, 0x123456789ABCDEF)
+    p.li20(2, 3)
+    for _ in range(4):
+        p.emit(enc_alu_r("DIV", 3, 1, 2))
+    for _ in range(160):
+        p.emit(enc_i("PREFETCH", 0, 10, 0))
+    p.emit(csrrs(5, "perf_rob_full"))
+    p.emit(enc_alu_r("SLTU", 27, 28, 5))
+    # Event counters simply nonzero by now.
+    for reg, csr in ((20, "perf_icache_miss"),
+                     (21, "perf_dcache_miss"),
+                     (22, "perf_mispredict"),
+                     (23, "perf_fetch_bubble"),
+                     (24, "perf_slow_busy")):
+        p.emit(csrrs(5, csr))
+        p.emit(enc_alu_r("SLTU", reg, 0, 5))
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="perf_counters", words=p.build(), input=b"",
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 1, 21: 1, 22: 1, 23: 1, 24: 1,
+                           25: 1, 26: 1, 27: 1}}))
+
     return progs
 
 

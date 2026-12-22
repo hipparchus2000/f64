@@ -787,14 +787,30 @@ CSR = {
     "pmpcfg0": 0x3A0,
     **{f"pmpaddr{i}": 0x3B0 + i for i in range(8)},
     "cycle": 0xC00, "time": 0xC01, "instret": 0xC02,
+    # Performance counters (DECISIONS #38): microarchitectural,
+    # read-only, U-readable.  The golden model has no pipeline,
+    # so they read as zero here; RTL values are timing-dependent
+    # and trace-diff programs must not observe them.
+    "perf_rob_full": 0xC03, "perf_iq_full": 0xC04,
+    "perf_lsq_full": 0xC05, "perf_icache_miss": 0xC06,
+    "perf_dcache_miss": 0xC07, "perf_mispredict": 0xC08,
+    "perf_fetch_bubble": 0xC09, "perf_slow_busy": 0xC0A,
     "hartid": 0xF14,
     # Feature discovery: SARCH above (Stage 4b: FP+SIMD, VLEN 16).
     "sarch": 0xF15,
 }
 CSR_BY_NUM = {v: k for k, v in CSR.items()}
-CSR_READ_ONLY = {"cycle", "time", "instret", "hartid", "sarch"}
+CSR_READ_ONLY = {"cycle", "time", "instret", "hartid", "sarch",
+                 "perf_rob_full", "perf_iq_full", "perf_lsq_full",
+                 "perf_icache_miss", "perf_dcache_miss",
+                 "perf_mispredict", "perf_fetch_bubble",
+                 "perf_slow_busy"}
 # CSRs readable/writable from U mode; every other CSR traps illegal in U.
-CSR_U_ACCESSIBLE = {"fcsr", "cycle", "time", "instret", "hartid", "sarch"}
+CSR_U_ACCESSIBLE = {"fcsr", "cycle", "time", "instret", "hartid", "sarch",
+                    "perf_rob_full", "perf_iq_full", "perf_lsq_full",
+                    "perf_icache_miss", "perf_dcache_miss",
+                    "perf_mispredict", "perf_fetch_bubble",
+                    "perf_slow_busy"}
 
 # Paging (Stage 5, F64-ISA.md section 10, DECISIONS #16).  ptbr =
 # {mode[63], ASID[59:44], root PPN[43:0]} (bits [62:60] read zero);
@@ -4540,6 +4556,18 @@ def self_test():
     check(cpu.regs[11] == 0, "hartid=0")
     expect_trap([enc_i("CSRRW", 1, 2, CSR["sarch"])],
                 CAUSE["ILLEGAL"], "sarch is read-only")
+    # Perf counters (#38): present, read zero in the model,
+    # read-only.  Boundary CSR numbers 0xC03/0xC0A included.
+    cpu = _run_words([enc_i("CSRRS", 10 + i, 0, 0xC03 + i)
+                      for i in range(8)])
+    check(all(cpu.regs[10 + i] == 0 for i in range(8)),
+          "perf counters read zero in golden model")
+    expect_trap([enc_i("CSRRW", 1, 2, CSR["perf_rob_full"])],
+                CAUSE["ILLEGAL"], "perf_rob_full is read-only")
+    expect_trap([enc_i("CSRRW", 1, 2, CSR["perf_slow_busy"])],
+                CAUSE["ILLEGAL"], "perf_slow_busy is read-only")
+    expect_trap([enc_i("CSRRS", 1, 0, 0xC0B)],
+                CAUSE["ILLEGAL"], "CSR 0xC0B unknown (above perf range)")
     cpu = F64(mem_size=1 << 20)
     cpu.mode = "U"
     cpu.load_program([enc_i("CSRRS", 10, 0, CSR["sstatus"])])

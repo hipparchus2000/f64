@@ -29,6 +29,16 @@
 --     WAW/WAR false dependences are eliminated; RAW waits on the tag.
 --   * 96-entry ROB, in-order commit up to 2/cycle, precise traps and
 --     interrupts at the commit head, exact instret.
+--   * Performance counters (DECISIONS #38): read-only U-readable
+--     CSRs 0xC03-0xC0A beside cycle/time/instret -- dispatch stall
+--     cycles by first blocking structure (ROB/IQ/LSQ full), I/D
+--     cache miss events, mispredict events, fetch-bubble cycles
+--     (fetch produced nothing while the queue had room and fetch
+--     was not stopped: miss/walk), slow-unit busy cycles.  64-bit,
+--     wrap silently, reset to zero, not frozen by CFREEZE (only
+--     cycle/time freeze, #9).  Microarchitectural: the golden
+--     model reads them as zero and no trace-diff program may
+--     observe them.
 --   * 32-entry unified issue queue, wakeup on result broadcast (tag
 --     match), oldest-ready select, 2-wide issue: lane A is the full
 --     datapath (ALU/load/store/branch/jump), lane B a simple-ALU lane.
@@ -2543,6 +2553,14 @@ begin
     variable dc_lru_v   : lru_array_t := (others => 0);
     variable ic_hits_v, ic_misses_v : u64 := (others => '0');
     variable dc_hits_v, dc_misses_v : u64 := (others => '0');
+    -- Performance counters (#38); ic/dc misses above double as
+    -- the 0xC06/0xC07 event counters.
+    variable perf_rob_full_v  : u64 := (others => '0');
+    variable perf_iq_full_v   : u64 := (others => '0');
+    variable perf_lsq_full_v  : u64 := (others => '0');
+    variable perf_mispred_v   : u64 := (others => '0');
+    variable perf_fetch_bub_v : u64 := (others => '0');
+    variable perf_slow_busy_v : u64 := (others => '0');
 
     variable cstate_v   : cache_state_t := C_IDLE;
     variable beat_v     : natural range 0 to 7 := 0;
@@ -3376,6 +3394,14 @@ begin
           when 16#C00# => csr_old := cycle_v; csr_ro := true; csr_sup := false;
           when 16#C01# => csr_old := time_v; csr_ro := true; csr_sup := false;
           when 16#C02# => csr_old := instret_v; csr_ro := true; csr_sup := false;
+          when 16#C03# => csr_old := perf_rob_full_v; csr_ro := true; csr_sup := false;
+          when 16#C04# => csr_old := perf_iq_full_v; csr_ro := true; csr_sup := false;
+          when 16#C05# => csr_old := perf_lsq_full_v; csr_ro := true; csr_sup := false;
+          when 16#C06# => csr_old := ic_misses_v; csr_ro := true; csr_sup := false;
+          when 16#C07# => csr_old := dc_misses_v; csr_ro := true; csr_sup := false;
+          when 16#C08# => csr_old := perf_mispred_v; csr_ro := true; csr_sup := false;
+          when 16#C09# => csr_old := perf_fetch_bub_v; csr_ro := true; csr_sup := false;
+          when 16#C0A# => csr_old := perf_slow_busy_v; csr_ro := true; csr_sup := false;
           when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
           when 16#F15# => csr_old := to_unsigned(16#1017#, 64); csr_ro := true; csr_sup := false;
             -- sarch: FP+SIMD+atomics+paging, VLEN 16 (#21)
@@ -4733,6 +4759,12 @@ begin
         dc_dirty_v := (others => (others => false));
         ic_hits_v := (others => '0'); ic_misses_v := (others => '0');
         dc_hits_v := (others => '0'); dc_misses_v := (others => '0');
+        perf_rob_full_v := (others => '0');
+        perf_iq_full_v := (others => '0');
+        perf_lsq_full_v := (others => '0');
+        perf_mispred_v := (others => '0');
+        perf_fetch_bub_v := (others => '0');
+        perf_slow_busy_v := (others => '0');
         cstate_v := C_IDLE; beat_v := 0;
         btb_v := (others => (valid => false, tag => (others => '0'),
                              target => (others => '0')));
@@ -5037,6 +5069,9 @@ begin
         -- cycle's executes makes dependents issuable next cycle
         -- (1-cycle execute latency, no same-cycle bypass chains).
         ----------------------------------------------------------
+        if slow_busy_v then
+          perf_slow_busy_v := perf_slow_busy_v + 1;
+        end if;
         slow_step;
         lane_a_v := -1; lane_b_v := -1;
         lane_a_seq_v := 0; lane_b_seq_v := 0;
@@ -5161,6 +5196,9 @@ begin
           op_v := op_of(fq_e_v.instr);
           if rob_count_v = ROB_N then
             trace_rob_full_v := true;
+            if dispatch_iter = 0 then
+              perf_rob_full_v := perf_rob_full_v + 1;
+            end if;
             exit;
           end if;
           if serial_in_rob_v then
@@ -5180,11 +5218,17 @@ begin
           end loop;
           if not fq_e_v.ffault and not is_serial_op(op_v)
              and op_v /= 16#1F# and iq_free_v = -1 then
+            if dispatch_iter = 0 then
+              perf_iq_full_v := perf_iq_full_v + 1;
+            end if;
             exit;
           end if;
           if not fq_e_v.ffault
              and (is_load_op(op_v) or is_store_op(op_v))
              and lsq_free_v = -1 then
+            if dispatch_iter = 0 then
+              perf_lsq_full_v := perf_lsq_full_v + 1;
+            end if;
             exit;
           end if;
           -- Serialising operands (CSR register form / CACHE
@@ -5535,6 +5579,17 @@ begin
         if sstatus_v(9) = '0' then                          -- CFREEZE
           cycle_v := cycle_v + 1;
           time_v := time_v + 1;
+        end if;
+        -- Perf events sampled once per cycle (#38).  Dispatch
+        -- stalls and slow-busy are counted at their phases below/
+        -- above; mispredict and fetch bubble land here so each
+        -- counts at most once per cycle.
+        if trace_mispredict_v then
+          perf_mispred_v := perf_mispred_v + 1;
+        end if;
+        if fetched_v = 0 and fq_count_v < FQ_N
+           and not fetch_stop_v and not halted_v then
+          perf_fetch_bub_v := perf_fetch_bub_v + 1;
         end if;
 
         if cstate_v = C_IFILL then

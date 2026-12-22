@@ -3715,26 +3715,30 @@ def directed_programs():
     p.li20(1, 0).li20(2, 10)
     p.label("perf_loop").emit(enc_i("ADDI", 1, 1, 1))
     p.branch("BLT", 1, 2, "perf_loop")
-    # IQ full: DIV occupies the slow unit/commit head while 48
-    # dependent ADDs pile into the 32-entry IQ.
+    # IQ full: DIV occupies the slow unit/commit head while 64
+    # dependent ADDs pile into the 32-entry IQ.  (Flood counts
+    # doubled in #39: radix-4 divider halves DIV latency.)
     p.emit(csrrs(28, "perf_iq_full"))
     emit_li(p, 1, 0x123456789ABCDEF)
-    p.li20(2, 3).emit(enc_alu_r("DIV", 3, 1, 2))
-    for _ in range(48):
+    # Two queued DIVs: ADDs wait on the second, restoring the
+    # pre-#39 head-block window fetch needs to fill the IQ.
+    p.li20(2, 3).emit(enc_alu_r("DIV", 6, 1, 2))
+    p.emit(enc_alu_r("DIV", 3, 1, 2))
+    for _ in range(64):
         p.emit(enc_alu_r("ADD", 4, 3, 3))
     p.emit(csrrs(5, "perf_iq_full"))
     p.emit(enc_alu_r("SLTU", 25, 28, 5))
-    # LSQ full: warm one line, then DIV head + 48 hitting loads;
+    # LSQ full: warm one line, then DIV head + 96 hitting loads;
     # loads execute (freeing IQ) but LSQ entries wait for commit.
     p.li20(10, 0x9000).emit(enc_i("LD", 4, 10, 0))
     p.emit(csrrs(28, "perf_lsq_full"))
     emit_li(p, 1, 0x123456789ABCDEF)
     p.li20(2, 3).emit(enc_alu_r("DIV", 3, 1, 2))
-    for _ in range(48):
+    for _ in range(96):
         p.emit(enc_i("LD", 4, 10, 0))
     p.emit(csrrs(5, "perf_lsq_full"))
     p.emit(enc_alu_r("SLTU", 26, 28, 5))
-    # ROB full: four queued DIVs block commit for ~4x the slow
+    # ROB full: eight queued DIVs block commit for ~8x the slow
     # latency (one DIV is not enough: I-cache misses throttle
     # fetch of the PREFETCH flood below ROB depth), then 160
     # PREFETCHes (no IQ entry, done at dispatch) fill the
@@ -3742,7 +3746,7 @@ def directed_programs():
     p.emit(csrrs(28, "perf_rob_full"))
     emit_li(p, 1, 0x123456789ABCDEF)
     p.li20(2, 3)
-    for _ in range(4):
+    for _ in range(8):
         p.emit(enc_alu_r("DIV", 3, 1, 2))
     for _ in range(160):
         p.emit(enc_i("PREFETCH", 0, 10, 0))
@@ -3762,6 +3766,39 @@ def directed_programs():
         expected={"halted": 1, "cause": 3,
                   "regs": {20: 1, 21: 1, 22: 1, 23: 1, 24: 1,
                            25: 1, 26: 1, 27: 1}}))
+
+    # 99. Scalar store forwarding must respect store size (seed-6
+    #     FLW regression): LSQ mask was all-ones for non-VST
+    #     stores, so a younger load adjacent to an uncommitted
+    #     SB/SH/SW/FSW forwarded poison upper bytes of the store
+    #     data register.  A DIV head blocks commit while the
+    #     stores/loads execute, forcing the forwarding path.
+    #     Boundary sizes 1/2/4 plus FSW, loads above and below.
+    p = Prog()
+    enable_fs(p)
+    p.li20(10, 0x2000).emit(enc_i("LD", 4, 10, 0))     # warm line
+    emit_li(p, 1, 0x1122334455667788)
+    p.li20(2, 3).emit(enc_alu_r("DIV", 3, 1, 2))       # commit head
+    p.emit(enc_s("SW", 1, 10, 0))
+    p.emit(enc_i("LWU", 20, 10, 4))                    # above: 0
+    p.emit(enc_i("LWU", 21, 10, 0))                    # exact word
+    p.emit(enc_s("SB", 1, 10, 8))
+    p.emit(enc_i("LBU", 22, 10, 9))                    # above: 0
+    p.emit(enc_s("SH", 1, 10, 16))
+    p.emit(enc_i("LHU", 23, 10, 18))                   # above: 0
+    p.emit(enc_fp_mv("FMV.D.X", 1, 1))
+    p.emit(enc_s("FSW", 1, 10, 24))
+    p.emit(enc_i("FLW", 2, 10, 28))                    # above: +0.0f
+    p.emit(enc_fp_mv("FMV.X.D", 24, 2))                # NaN-boxed 0
+    p.emit(enc_s("SW", 1, 10, 32))
+    p.emit(enc_i("LWU", 25, 10, 28))                   # below: 0
+    p.emit(EBREAK)
+    progs.append(dict(
+        name="ooo_store_forward_size", words=p.build(), input=b"",
+        trace_golden=True,
+        expected={"halted": 1, "cause": 3,
+                  "regs": {20: 0, 21: 0x55667788, 22: 0, 23: 0,
+                           24: 0xFFFFFFFF00000000, 25: 0}}))
 
     return progs
 

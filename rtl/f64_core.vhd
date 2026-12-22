@@ -4017,16 +4017,27 @@ begin
       end if;
       case slow_kind_v is
         when 0 | 1 =>                                  -- restoring div
-          rem_next := slow_rem_v(126 downto 0) & slow_dvd_v(127);
-          slow_dvd_v := shift_left(slow_dvd_v, 1);
-          slow_quot_v := shift_left(slow_quot_v, 1);
-          if rem_next >= slow_dvs_v then
-            slow_rem_v := rem_next - slow_dvs_v;
-            slow_quot_v(0) := '1';
-          else
-            slow_rem_v := rem_next;
-          end if;
-          slow_i_v := slow_i_v - 1;
+          -- Two restoring steps per cycle (radix-4 equivalent,
+          -- DECISIONS #39): counters showed slow_busy dominating
+          -- divide kernels (25,600 of 25,653 cycles).  The loop
+          -- is combinational unrolling of the same recurrence,
+          -- so quotient/remainder are bit-identical; an odd
+          -- remaining count (FP div, 117) takes a single step.
+          for step in 0 to 1 loop
+            if slow_i_v > 0 then
+              rem_next := slow_rem_v(126 downto 0)
+                          & slow_dvd_v(127);
+              slow_dvd_v := shift_left(slow_dvd_v, 1);
+              slow_quot_v := shift_left(slow_quot_v, 1);
+              if rem_next >= slow_dvs_v then
+                slow_rem_v := rem_next - slow_dvs_v;
+                slow_quot_v(0) := '1';
+              else
+                slow_rem_v := rem_next;
+              end if;
+              slow_i_v := slow_i_v - 1;
+            end if;
+          end loop;
           if slow_i_v = 0 then
             if slow_kind_v = 1 then
               fres_v := fp_round(slow_fmt_v, slow_sign_v,
@@ -4513,6 +4524,12 @@ begin
             lsq_v(e.lsq).size := size;
             if op = 16#39# then
               lsq_v(e.lsq).mask := kmask_v;
+            else
+              -- Scalar store: active bytes are exactly size.
+              -- (Mask was left all-ones, so forwarding leaked
+              -- upper data bytes into adjacent loads: seed 6.)
+              lsq_v(e.lsq).mask :=
+                shift_left(to_unsigned(1, 16), size) - 1;
             end if;
           end if;
           if size <= 8 and addr >= to_unsigned(RAM_SIZE, 64) then

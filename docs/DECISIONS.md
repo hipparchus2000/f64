@@ -1814,3 +1814,33 @@ dependent ADDs behind a DIV fill the IQ, hitting loads behind
 a DIV fill the LSQ, PREFETCHes behind a DIV fill the ROB --
 and reduces each counter to a moved/not-moved flag, so no
 exact timing value is baked into the gate.
+
+## 39. Store-forward size fix + radix-4 divider (22 Dec 2026)
+
+Jeff kicked off F64 work in parallel with LenaOS 1.1.  First the
+latent random seed-6 FLW divergence (pc 0x3a0, RTL
+`ffffffffebffffff` vs golden NaN-box `ffffffff00000000`),
+reproduced before fixing: the LSQ byte mask was initialised
+all-ones and only VST set it, so scalar stores forwarded all
+16 bytes; a younger FLW adjacent above an uncommitted FSW
+received the store register's upper bytes.  Fix: scalar stores
+set mask to exactly `size` active bytes at execute.  Directed
+regression `ooo_store_forward_size` (program 99) covers
+SB/SH/SW/FSW with poison upper bytes and loads above/below
+behind a DIV commit head; it failed on every size before the
+fix and passes after.  Randomised seeds 1-24 all pass,
+seed 6 included.
+
+Single-core improvement chosen from the #38 counters, measured
+on kernels: ALU loop 3,048 cycles (no structural stalls),
+load stream 1,639 (32 D-cache misses), branchy 8,068
+(7 mispredicts), DIV/REM loop 25,653 cycles with
+`perf_slow_busy` 25,600 and `perf_iq_full` 23,461 -- the
+shared restoring divider was the bottleneck.  It now takes
+two restoring steps per cycle (radix-4 equivalent, same
+recurrence unrolled, bit-identical quotient/remainder;
+odd FP-div count 117 takes a final single step).  DIV/REM
+kernel: 12,853 cycles, `perf_slow_busy` 12,800.  No LUT/Fmax
+claim: Gowin place-and-route on the Tang Mega 138K still
+needs Jeff, and the extra subtractor chain is exactly what
+PnR must judge.

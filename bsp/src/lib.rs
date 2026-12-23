@@ -8,7 +8,7 @@
 //! #35 (inference accelerator + blitter: DMA command rings,
 //! PLIC sources 9/10). `smp` is the quad-readiness software
 //! contract (per-hart timer/IPI/PLIC, mailbox release, locks,
-//! shootdown stub; docs/SMP-BSP.md) — the map shapes four
+//! shootdown protocol; docs/SMP-BSP.md) — the map shapes four
 //! harts, only hart 0 is wired today.
 //! Every
 //! address is flagged-for-Jeff simulation map, not a frozen board

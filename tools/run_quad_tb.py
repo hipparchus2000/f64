@@ -8,12 +8,13 @@ rtl/quad/tb_quad_top.vhd under GHDL, requires TB_QUAD_TOP PASS.
 Program: private stack/result slot per hart; hart 0 releases
 secondaries via RAM mailboxes + msip IPI (sip SS bit polled,
 cleared inside the turn section so MMIO stays serialised);
-turn-sequenced AMO counter (one amoadd per hart, snoop
-invalidate must make each see the previous value); done slots;
+turn-sequenced AMO counter (one amoadd per hart, MESI
+ownership must make each see the previous value); done slots;
+NO cache clean/invalidate/fence anywhere: C2 coherence must
+make mailbox/turn/done/AMO/DMA handover work unaided;
 hart 0 then runs one shared inference job and one blitter fill
-through the SoC MMIO and records results.  MMIO conflicts must
-stay zero.  This is simulation bring-up, not finished MESI
-coherence (docs/QUAD-READINESS.md).
+through the SoC MMIO and records results.  MMIO conflicts (dropped accesses) must stay zero; MMIO
+requesters stall on the grant lock instead.
 """
 import os
 import subprocess
@@ -36,8 +37,6 @@ start:
     li   t2, 0xA000
     add  t2, t2, s0
     sd   t2, 0(t1)
-    cache clean, 0(t1)
-    fence
     bnez s0, secondary
     # hart 0: mailbox + IPI release for harts 1..3
     li   t1, 0x10040
@@ -45,12 +44,8 @@ start:
     sd   t2, 0(t1)
     sd   t2, 0x40(t1)
     sd   t2, 0x80(t1)
-    cache clean, 0(t1)
     li   t3, 0x10080
-    cache clean, 0(t3)
     li   t3, 0x100C0
-    cache clean, 0(t3)
-    fence
     li   t1, msip1
     li   t2, 1
     sd   t2, 0(t1)
@@ -82,20 +77,14 @@ turn_poll:
     li   t1, 0x14000
     li   t2, 1
     amoadd.d t3, t2, (t1)
-    cache clean, 0(t1)
-    fence
     li   t1, 0x13000
     addi t2, s0, 1
     sd   t2, 0(t1)
-    cache clean, 0(t1)
-    fence
     li   t1, 0x15000
     slli t0, s0, 6
     add  t1, t1, t0
     li   t2, 1
     sd   t2, 0(t1)
-    cache clean, 0(t1)
-    fence
     bnez s0, halt
     # hart 0: wait done 1..3
     li   t1, 0x15040
@@ -115,9 +104,7 @@ done_poll:
     li   t2, 0xF40B0AF70807
     sd   t2, 0(t1)
     li   t1, 0x8000
-    cache clean, 0(t1)
     li   t1, 0x8020
-    cache clean, 0(t1)
     li   s1, 0x1000C000
     li   t2, 0x8000
     sd   t2, 0x10(s1)
@@ -140,20 +127,16 @@ inf_poll:
     andi t3, t3, 1
     beqz t3, inf_poll
     li   t1, 0x8040
-    cache invalidate, 0(t1)
     ld   t3, 0(t1)
     li   t1, 0x16000
     sd   t3, 0(t1)
-    cache clean, 0(t1)
     li   t1, 0x8048
     ld   t3, 0(t1)
     li   t1, 0x16008
     sd   t3, 0(t1)
-    cache clean, 0(t1)
     ld   t3, 0xA8(s1)
     li   t1, 0x16010
     sd   t3, 0(t1)
-    cache clean, 0(t1)
     # blitter fill 2x2 at 0x8180
     li   s1, 0x1000D000
     li   t2, 0x8100
@@ -177,12 +160,24 @@ blit_poll:
     andi t3, t3, 1
     beqz t3, blit_poll
     li   t1, 0x8180
-    cache invalidate, 0(t1)
     lw   t3, 0(t1)
     li   t1, 0x16018
     sd   t3, 0(t1)
+    # coherent readback copies for TB RAM inspection (no clean)
+    li   t1, 0x14000
+    ld   t3, 0(t1)
+    li   t1, 0x16100
+    sd   t3, 0(t1)
+    li   t1, 0x13000
+    ld   t3, 0(t1)
+    li   t1, 0x16108
+    sd   t3, 0(t1)
+    # inspection only: land hart0 copy line in TB RAM; all
+    # handover above is coherence-only, no clean/fence
+    li   t1, 0x16000
     cache clean, 0(t1)
-    fence
+    li   t1, 0x16100
+    cache clean, 0(t1)
 halt:
     ebreak
 """
@@ -213,15 +208,24 @@ def main():
             for w in words:
                 f.write(f"{w:08x}\n")
         for rel in files:
-            subprocess.run([ghdl, "-a", "--std=08",
-                            f"--workdir={td}",
-                            os.path.join(ROOT, rel)],
-                           check=True, capture_output=True, text=True)
-        subprocess.run([ghdl, "-e", "--std=08", f"--workdir={td}",
-                        "tb_quad_top"], check=True, cwd=td,
-                       capture_output=True, text=True)
+            r = subprocess.run([ghdl, "-a", "--std=08",
+                                f"--workdir={td}",
+                                os.path.join(ROOT, rel)],
+                               capture_output=True, text=True)
+            if r.returncode:
+                print(r.stdout, r.stderr)
+                return r.returncode
+        r = subprocess.run([ghdl, "-e", "--std=08", f"--workdir={td}",
+                            "tb_quad_top"], cwd=td,
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(r.stdout, r.stderr)
+            return r.returncode
+        max_cycles = os.environ.get("QUAD_MAX_CYCLES", "300000")
         r = subprocess.run([ghdl, "-r", "--std=08",
                             f"--workdir={td}", "tb_quad_top",
+                            f"-gMAX_CYCLES={max_cycles}",
+                            "-gCOH_TRACE=" + os.environ.get("QUAD_COH_TRACE","false"),
                             "--stop-time=5ms", "--ieee-asserts=disable"],
                            capture_output=True, text=True, cwd=td,
                            timeout=600)

@@ -394,7 +394,8 @@ def emit_enable_paging(p, asid=0, reg=28):
 
 def emit_sd_settle(p, tbase=30, scratch=16):
     """Wait out an SD transfer deterministically (DECISIONS #19):
-    zero mtime, arm mtimecmp[0] 12000 cycles out, WFI with sie=ST
+    zero mtime, arm mtimecmp[0] 1200 ticks out (12000 cycles at
+    the TB 100 MHz clk / 10 MHz mtime prescaler, DECISIONS #43), WFI with sie=ST
     and sstatus.SIE=0 (RTL idles until the timer pends; the golden
     model treats WFI as a NOP and has already completed the command
     functionally), then disarm.  Commit traces stay identical and
@@ -403,7 +404,7 @@ def emit_sd_settle(p, tbase=30, scratch=16):
     longest modelled transfer (~530 SPI bytes at clk_div=0,
     ~9600 cycles)."""
     p.emit(enc_s("SD", 0, tbase, MTIME - TIMER_BASE))
-    p.li20(scratch, 12000)
+    p.li20(scratch, 1200)
     p.emit(enc_s("SD", scratch, tbase, MTIMECMP[0] - TIMER_BASE))
     p.li20(scratch, 1 << 5)
     p.emit(csrrw(0, "sie", scratch))
@@ -4717,13 +4718,16 @@ def trace_errors(rtl_trace, gold_trace):
     return errors
 
 
-def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
+def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8,
+                  only=None):
     ghdl = Ghdl()
     failures = 0
 
     tests_dir = ROOT / "rtl" / "tests"
     tests_dir.mkdir(exist_ok=True)
     directed = directed_programs()
+    if only:
+        directed = [p for p in directed if only in p['name']]
     for prog in directed:
         (tests_dir / f"{prog['name']}.hex").write_text(
             "".join(f"{w:08x}\n" for w in prog["words"]))
@@ -4893,6 +4897,8 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--only", default=None,
+                    help="only directed programs matching substring")
     ap.add_argument("--random", type=int, default=24,
                     help="randomised programs in self-test (default 24)")
     ap.add_argument("--paging-random", type=int, default=8,
@@ -4922,7 +4928,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.self_test:
-        return run_self_test(n_random=args.random,
+        return run_self_test(n_random=args.random, only=args.only,
                              n_paging=args.paging_random,
                              n_soc=args.soc_random)
     if not args.hex:

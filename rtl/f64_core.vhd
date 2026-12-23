@@ -105,7 +105,8 @@ entity f64_core is
     RAM_SIZE_BYTES : natural := 262144;  -- see header (#24)
     RESET_PC : natural := 536870912;  -- 0x20000000 boot ROM (#26);
                                 -- TB passes 0 for RAM-loaded tests
-    HART_ID : natural := 0      -- quad top passes 0..3; hartid CSR
+    HART_ID : natural := 0;     -- quad top passes 0..3; hartid CSR
+    COHERENT : boolean := false -- C2 MESI fabric handshake (quad)
   );
   port (
     clk : in std_logic;
@@ -159,9 +160,21 @@ entity f64_core is
     store_commit_addr  : out std_logic_vector(63 downto 0);
     snoop_valid : in std_logic := '0';
     snoop_addr  : in std_logic_vector(63 downto 0) := (others => '0');
+    snoop_share : in std_logic := '0';  -- 1=share/downgrade, 0=invalidate
+    snoop_ack   : out std_logic;
     snoop_flush_valid : out std_logic;
     snoop_flush_addr  : out std_logic_vector(63 downto 0);
-    snoop_flush_data  : out std_logic_vector(255 downto 0)
+    snoop_flush_data  : out std_logic_vector(255 downto 0);
+    -- C2 coherence request/grant + MMIO stall handshake.
+    coh_req_valid : out std_logic;
+    coh_req_write : out std_logic;  -- ownership (RdX/Upgr) vs shared (Rd)
+    coh_req_addr  : out std_logic_vector(63 downto 0);
+    coh_req_id_o  : out std_logic;
+    coh_install_ack_o : out std_logic;
+    coh_grant_valid : in std_logic := '0';
+    coh_grant_state : in std_logic_vector(1 downto 0) := "01";
+    mmio_req_o    : out std_logic;
+    mmio_grant_i  : in std_logic := '1'
   );
 end entity f64_core;
 
@@ -323,6 +336,13 @@ architecture rtl of f64_core is
   signal store_commit_valid_r : std_logic := '0';
   signal store_commit_addr_r : u64 := (others => '0');
   signal snoop_flush_valid_r : std_logic := '0';
+  signal snoop_ack_r : std_logic := '0';
+  signal coh_req_valid_r : std_logic := '0';
+  signal coh_req_write_r : std_logic := '0';
+  signal coh_req_addr_r : u64 := (others => '0');
+  signal coh_req_id_r : std_logic := '0';
+  signal coh_install_ack_r : std_logic := '0';
+  signal mmio_req_r : std_logic := '0';
   signal snoop_flush_addr_r : u64 := (others => '0');
   signal snoop_flush_data_r : std_logic_vector(255 downto 0)
     := (others => '0');
@@ -2250,6 +2270,18 @@ architecture rtl of f64_core is
 begin
 
   imem_addr  <= imem_addr_r;
+  snoop_ack <= snoop_ack_r;
+  coh_req_valid <= coh_req_valid_r;
+  coh_req_write <= coh_req_write_r;
+  coh_req_addr <= std_logic_vector(coh_req_addr_r);
+  coh_req_id_o <= coh_req_id_r;
+  coh_install_ack_o <= coh_install_ack_r;
+  store_commit_valid <= store_commit_valid_r;
+  store_commit_addr <= std_logic_vector(store_commit_addr_r);
+  snoop_flush_valid <= snoop_flush_valid_r;
+  snoop_flush_addr <= std_logic_vector(snoop_flush_addr_r);
+  snoop_flush_data <= snoop_flush_data_r;
+  mmio_req_o <= mmio_req_r;
   dmem_addr  <= dmem_addr_r;
   dmem_wdata <= dmem_wdata_r;
   dmem_we    <= dmem_we_r;
@@ -2395,6 +2427,8 @@ begin
     type tag_array_t  is array (0 to 127, 0 to 1) of tag_t;
     type line_array_t is array (0 to 127, 0 to 1) of line_t;
     type bit_array_t  is array (0 to 127, 0 to 1) of boolean;
+    type mesi_array_t is array (0 to 127, 0 to 1)
+      of natural range 0 to 3;  -- 0=I 1=S 2=E 3=M (C2)
     type lru_array_t  is array (0 to 127) of natural range 0 to 1;
 
     type btb_entry_t is record
@@ -2571,6 +2605,8 @@ begin
     variable dc_wr_data_v    : line_t := (others => '0');
     variable dc_valid_v : bit_array_t := (others => (others => false));
     variable dc_dirty_v : bit_array_t := (others => (others => false));
+    variable dc_mesi_v : mesi_array_t := (others => (others => 0));
+    variable fsm_mesi_v : natural range 0 to 3 := 1;
     variable dc_lru_v   : lru_array_t := (others => 0);
     variable ic_hits_v, ic_misses_v : u64 := (others => '0');
     variable dc_hits_v, dc_misses_v : u64 := (others => '0');
@@ -2652,6 +2688,23 @@ begin
       := (others => '0');
     variable snoop_pending_v : boolean := false;
     variable snoop_pending_addr_v : u64 := (others => '0');
+    variable snoop_pending_share_v : boolean := false;
+    variable snoop_ack_v : boolean := false;
+    -- C2 grant token: fabric grant captured, consumed by the
+    -- fill/store/atomic that requested it.  A snoop to the same
+    -- line before consumption cancels it (pending-install race).
+    variable coh_token_valid_v : boolean := false;
+    variable coh_token_write_v : boolean := false;
+    variable coh_token_addr_v : u64 := (others => '0');
+    variable coh_token_state_v : natural range 0 to 3 := 1;
+    variable coh_req_valid_v : boolean := false;
+    variable coh_req_write_v : boolean := false;
+    variable coh_req_addr_v : u64 := (others => '0');
+    variable coh_req_id_v : boolean := false;
+    variable coh_install_ack_v : boolean := false;
+    variable coh_req_spec_v : boolean := false;
+    variable coh_token_spec_v : boolean := false;
+    variable mmio_req_v : boolean := false;
 
     ----------------------------------------------------------------
     -- procedures (access the process variables above)
@@ -2763,6 +2816,14 @@ begin
       fq_count_v := 0;
       fetch_stop_v := false;
       i_missed_v := false;
+      if coh_token_valid_v and coh_token_spec_v then
+        coh_token_valid_v := false;
+        coh_install_ack_v := true;
+      end if;
+      if coh_req_valid_v and coh_req_spec_v then
+        coh_req_valid_v := false;
+        coh_install_ack_v := true;
+      end if;
       walk_active_v := false;
       walk_done_v := false;
       -- Cancel a pending D-cache read whose requester is gone:
@@ -2929,13 +2990,59 @@ begin
     -- Start a D-cache fill (dirty victim written back first).
     -- started is false while the dirty-victim line read is
     -- queued on the read port; the caller stalls and retries.
+    procedure coh_acquire(addr : u64; write : boolean;
+                          ready : out boolean;
+                          state : out natural;
+                          spec : boolean := false) is
+    begin
+      ready := true; state := 1;
+      if write then state := 3; end if;
+      if not COHERENT then
+        return;
+      end if;
+      if coh_token_valid_v
+         and shift_right(coh_token_addr_v, 5)
+             = shift_right(addr, 5)
+         and (coh_token_write_v or not write) then
+        state := coh_token_state_v;
+        return;
+      end if;
+      ready := false;
+      if not coh_req_valid_v then
+        coh_req_valid_v := true;
+        coh_req_write_v := write;
+        coh_req_addr_v := shift_left(shift_right(addr, 5), 5);
+        coh_req_id_v := not coh_req_id_v;
+        coh_req_spec_v := spec;
+      end if;
+    end procedure;
+
+    procedure coh_consume is
+    begin
+      coh_token_valid_v := false;
+    end procedure;
+
+    procedure coh_installed is
+    begin
+      coh_token_valid_v := false;
+      coh_install_ack_v := true;
+    end procedure;
+
     procedure start_dfill(addr : u64; set : natural;
                           victim : natural;
-                          started : out boolean) is
+                          started : out boolean;
+                          write_intent : boolean := false;
+                          spec : boolean := false) is
       variable rd_ready : boolean;
       variable rd_data : line_t;
+      variable coh_ready : boolean;
+      variable coh_state : natural;
     begin
       started := false;
+      coh_acquire(addr, write_intent, coh_ready, coh_state, spec);
+      if not coh_ready then
+        return;
+      end if;
       if dc_valid_v(set, victim) and dc_dirty_v(set, victim) then
         dc_read_req(4, addr, set, victim, rd_ready, rd_data);
         if not rd_ready then
@@ -2953,8 +3060,87 @@ begin
       fsm_way_v := victim;
       fsm_tag_v := addr(29 downto 12);
       fsm_addr_v := shift_left(shift_right(addr, 5), 5);
+      fsm_mesi_v := coh_state;
       beat_v := 0;
       started := true;
+      coh_consume;
+    end procedure;
+
+    -- C2 snoop processing, shared by running and halted cores
+    -- (a halted hart must still ack/flush or peers deadlock).
+    procedure coh_process_snoop is
+      variable set_i : natural;
+    begin
+      if snoop_valid = '1' then
+        snoop_pending_v := true;
+        snoop_pending_addr_v := unsigned(snoop_addr);
+        snoop_pending_share_v := snoop_share = '1';
+      end if;
+      if not snoop_pending_v then
+        return;
+      end if;
+      -- Defer only while a dirty writeback for the snooped
+      -- line is in flight (aborting it would lose data); a
+      -- pending fill for the line is cancelled instead.
+      if (cstate_v = C_DWB or cstate_v = C_CWB)
+         and shift_right(fsm_addr_v, 5)
+             = shift_right(snoop_pending_addr_v, 5) then
+        return;
+      end if;
+      snoop_pending_v := false;
+      snoop_ack_v := true;
+      set_i := to_integer(snoop_pending_addr_v(11 downto 5));
+      if coh_token_valid_v
+         and shift_right(coh_token_addr_v, 5)
+             = shift_right(snoop_pending_addr_v, 5) then
+        coh_token_valid_v := false;
+      end if;
+      if (cstate_v = C_DFILL or cstate_v = C_IFILL)
+         and shift_right(fsm_addr_v, 5)
+             = shift_right(snoop_pending_addr_v, 5) then
+        cstate_v := C_IDLE; beat_v := 0;
+      end if;
+      if not snoop_pending_share_v and res_valid_v
+         and shift_right(res_line_v, 5)
+             = shift_right(snoop_pending_addr_v, 5) then
+        res_valid_v := false;
+      end if;
+      for way_i in 0 to 1 loop
+        if not snoop_pending_share_v
+           and ic_valid_v(set_i, way_i)
+           and ic_tag_v(set_i, way_i)
+               = snoop_pending_addr_v(29 downto 12) then
+          ic_valid_v(set_i, way_i) := false;
+        end if;
+        if dc_valid_v(set_i, way_i)
+           and dc_tag_v(set_i, way_i)
+               = snoop_pending_addr_v(29 downto 12) then
+          if dc_mesi_v(set_i, way_i) = 3
+             or dc_dirty_v(set_i, way_i) then
+            snoop_flush_valid_v := true;
+            snoop_flush_addr_v :=
+              snoop_pending_addr_v(63 downto 5) & "00000";
+            if dc_bypass_valid_v
+               and dc_bypass_set_v = set_i
+               and dc_bypass_way_v = way_i then
+              snoop_flush_data_v := dc_bypass_data_v;
+            else
+              snoop_flush_data_v := dc_ram(set_i * 2 + way_i);
+            end if;
+          end if;
+          if snoop_pending_share_v then
+            if dc_mesi_v(set_i, way_i) = 3
+               or dc_mesi_v(set_i, way_i) = 2 then
+              dc_mesi_v(set_i, way_i) := 1;
+            end if;
+            dc_dirty_v(set_i, way_i) := false;
+          else
+            dc_valid_v(set_i, way_i) := false;
+            dc_dirty_v(set_i, way_i) := false;
+            dc_mesi_v(set_i, way_i) := 0;
+          end if;
+        end if;
+      end loop;
     end procedure;
 
     procedure tlb_flush is
@@ -3075,7 +3261,7 @@ begin
       cache_lookup(1, pte_pa, hit, way, victim, set);
       if not hit then
         dc_read_cancel(0, pte_pa);
-        start_dfill(pte_pa, set, victim, dfill_started);
+        start_dfill(pte_pa, set, victim, dfill_started, false, true);
         if dfill_started then
           dc_misses_v := dc_misses_v + 1;
         end if;
@@ -3152,6 +3338,7 @@ begin
     procedure trap_dispatch(cause : u64; tval : u64; epc : u64;
                             vector_index : natural) is
     begin
+      coh_install_ack_v := true;  -- release fabric install hold
       res_valid_v := false;      -- trap/irq entry loses reservation
       sepc_v := epc;
       scause_v := cause;
@@ -3358,8 +3545,10 @@ begin
       variable rd_ready : boolean;
       variable rd_data  : line_t;
     begin
-      if dc_pend_v or cstate_v /= C_IDLE or ptbr_v(63) = '1'
-         or walk_active_v then
+      if COHERENT or dc_pend_v or cstate_v /= C_IDLE
+         or ptbr_v(63) = '1' or walk_active_v then
+        -- Coherent: no lookahead capture; it would sample a
+        -- line before an older load/branch resolves (MP).
         return;
       end if;
       if rob_count_v > 0
@@ -3469,6 +3658,8 @@ begin
       variable csr_src, csr_new : u64;
       variable hit : boolean;
       variable way, victim, set : natural;
+      variable coh_ready : boolean;
+      variable coh_state : natural;
       variable tstatus : integer;
       variable tpa : u64;
       variable a_size : natural;
@@ -3664,6 +3855,7 @@ begin
             if hit and funct15 /= 0 then   -- invalidate / flush
               dc_valid_v(set, way) := false;
               dc_dirty_v(set, way) := false;
+              dc_mesi_v(set, way) := 0;
             end if;
             resume_commit;
           end if;
@@ -3731,16 +3923,24 @@ begin
                 end if;
               else
                 cache_lookup(1, tpa, hit, way, victim, set);
+                coh_ready := true;
+                if hit and op /= 16#48# and COHERENT
+                   and dc_mesi_v(set, way) = 1 then
+                  coh_acquire(tpa, true, coh_ready, coh_state);
+                end if;
                 if not hit then
                   dc_read_cancel(1, to_unsigned(e.seq, 64));
                   if cstate_v = C_IDLE then
-                    start_dfill(tpa, set, victim, dfill_started);
+                    start_dfill(tpa, set, victim, dfill_started,
+                                op /= 16#48#);
                     if dfill_started and not e.mem_missed then
                       dc_misses_v := dc_misses_v + 1;
                       rob_v(rob_head_v).mem_missed := true;
                     end if;
                   end if;
                   action := 1;              -- fill, then retry head
+                elsif not coh_ready then
+                  action := 1;    -- BusUpgr in flight; retry head
                 elsif dc_wr_used_v and op /= 16#48# then
                   action := 1;    -- RAM write port taken; retry
                 else
@@ -3795,6 +3995,7 @@ begin
                       end loop;
                       dc_write(set, way, a_line);
                       dc_dirty_v(set, way) := true;
+                      dc_mesi_v(set, way) := 3; coh_installed;
                       store_commit_valid_v := true;
                       store_commit_addr_v := tpa;
                     else
@@ -3845,6 +4046,7 @@ begin
                     end loop;
                     dc_write(set, way, a_line);
                     dc_dirty_v(set, way) := true;
+                    dc_mesi_v(set, way) := 3; coh_installed;
                       store_commit_valid_v := true;
                       store_commit_addr_v := tpa;
                     if res_valid_v
@@ -4545,7 +4747,7 @@ begin
             -- the IQ, younger ALU work continues around it.
             dc_read_cancel(2, to_unsigned(e.seq, 64));
             if cstate_v = C_IDLE then
-              start_dfill(addr, set, victim, dfill_started);
+              start_dfill(addr, set, victim, dfill_started, false, true);
               if dfill_started then
                 dc_misses_v := dc_misses_v + 1;
                 rob_v(ri).mem_missed := true;
@@ -4948,6 +5150,8 @@ begin
     variable tstatus_v : integer;
     variable fpa_v : u64;
     variable rd_ready_v : boolean;
+    variable coh_ready_v : boolean;
+    variable coh_state_v : natural;
     variable dfill_started_v : boolean;
 
   begin
@@ -4985,6 +5189,9 @@ begin
         ic_valid_v := (others => (others => false));
         dc_valid_v := (others => (others => false));
         dc_dirty_v := (others => (others => false));
+        dc_mesi_v := (others => (others => 0));
+        coh_token_valid_v := false; coh_req_valid_v := false;
+        snoop_ack_v := false; mmio_req_v := false;
         ic_hits_v := (others => '0'); ic_misses_v := (others => '0');
         dc_hits_v := (others => '0'); dc_misses_v := (others => '0');
         perf_rob_full_v := (others => '0');
@@ -5021,12 +5228,24 @@ begin
         trace_valid_r <= "00"; trace_wide_r <= "00";
         trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
         store_commit_valid_r <= '0'; snoop_flush_valid_r <= '0';
+        snoop_ack_r <= '0'; coh_req_valid_r <= '0'; coh_install_ack_r <= '0';
+        mmio_req_r <= '0';
         snoop_pending_v := false;
 
       elsif halted_v then
         trace_valid_r <= "00"; trace_wide_r <= "00";
         trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
-        store_commit_valid_r <= '0'; snoop_flush_valid_r <= '0';
+        store_commit_valid_r <= '0';
+        snoop_flush_valid_v := false; snoop_ack_v := false;
+        coh_process_snoop;
+        if snoop_flush_valid_v then
+          snoop_flush_valid_r <= '1';
+        else snoop_flush_valid_r <= '0'; end if;
+        snoop_flush_addr_r <= snoop_flush_addr_v;
+        snoop_flush_data_r <= snoop_flush_data_v;
+        if snoop_ack_v then snoop_ack_r <= '1';
+        else snoop_ack_r <= '0'; end if;
+        coh_req_valid_r <= '0'; mmio_req_r <= '0';
         dmem_we_r <= '0';
         dmem_re_r <= '0';
         dbg_halted_r <= '1';
@@ -5038,62 +5257,22 @@ begin
         bc_count_v := 0;
         store_commit_valid_v := false;
         snoop_flush_valid_v := false;
-        -- Snoop invalidate (quad bring-up): drop I/D lines for
-        -- the peer/DMA-written line and lose any reservation on
-        -- it.  A dirty D line is exported as a flush for the
-        -- fabric; if a fill/writeback for the same line is in
-        -- flight, defer to a later cycle via snoop_pending_v.
-        if snoop_valid = '1' then
-          snoop_pending_v := true;
-          snoop_pending_addr_v := unsigned(snoop_addr);
+        -- C2: capture fabric grant as token, then process
+        -- snoop share/invalidate with ack (+dirty flush).
+        snoop_ack_v := false;
+        mmio_req_v := false;
+        if COHERENT and coh_grant_valid = '1'
+           and coh_req_valid_v then
+          coh_token_valid_v := true;
+          coh_token_write_v := coh_req_write_v;
+          coh_token_addr_v := coh_req_addr_v;
+          coh_token_state_v :=
+            to_integer(unsigned(coh_grant_state));
+          coh_token_spec_v := coh_req_spec_v;
+          coh_install_ack_v := false;
+          coh_req_valid_v := false;
         end if;
-        if snoop_pending_v
-           and not (cstate_v /= C_IDLE
-                    and shift_right(fsm_addr_v, 5)
-                        = shift_right(snoop_pending_addr_v, 5)) then
-          snoop_pending_v := false;
-          if res_valid_v
-             and shift_right(res_line_v, 5)
-                 = shift_right(snoop_pending_addr_v, 5) then
-            res_valid_v := false;
-          end if;
-          for way_i in 0 to 1 loop
-            if ic_valid_v(to_integer(
-                 snoop_pending_addr_v(11 downto 5)), way_i)
-               and ic_tag_v(to_integer(
-                     snoop_pending_addr_v(11 downto 5)), way_i)
-                   = snoop_pending_addr_v(29 downto 12) then
-              ic_valid_v(to_integer(
-                snoop_pending_addr_v(11 downto 5)), way_i) := false;
-            end if;
-            if dc_valid_v(to_integer(
-                 snoop_pending_addr_v(11 downto 5)), way_i)
-               and dc_tag_v(to_integer(
-                     snoop_pending_addr_v(11 downto 5)), way_i)
-                   = snoop_pending_addr_v(29 downto 12) then
-              if dc_dirty_v(to_integer(
-                   snoop_pending_addr_v(11 downto 5)), way_i) then
-                snoop_flush_valid_v := true;
-                snoop_flush_addr_v :=
-                  snoop_pending_addr_v(63 downto 5) & "00000";
-                if dc_bypass_valid_v
-                   and dc_bypass_set_v = to_integer(
-                         snoop_pending_addr_v(11 downto 5))
-                   and dc_bypass_way_v = way_i then
-                  snoop_flush_data_v := dc_bypass_data_v;
-                else
-                  snoop_flush_data_v := dc_ram(
-                    to_integer(snoop_pending_addr_v(11 downto 5))
-                    * 2 + way_i);
-                end if;
-              end if;
-              dc_valid_v(to_integer(
-                snoop_pending_addr_v(11 downto 5)), way_i) := false;
-              dc_dirty_v(to_integer(
-                snoop_pending_addr_v(11 downto 5)), way_i) := false;
-            end if;
-          end loop;
-        end if;
+        coh_process_snoop;
         dc_wr_used_v := false;
         dc_wr_req_v := false;
         -- Synchronous D-cache RAM read: capture the line for
@@ -5119,6 +5298,7 @@ begin
             ic_data_v(fsm_set_v, fsm_way_v) := line_v;
             ic_tag_v(fsm_set_v, fsm_way_v) := fsm_tag_v;
             ic_valid_v(fsm_set_v, fsm_way_v) := true;
+            coh_install_ack_v := true;
             if fsm_way_v = 0 then ic_lru_v(fsm_set_v) := 1;
             else ic_lru_v(fsm_set_v) := 0; end if;
             cstate_v := C_IDLE; beat_v := 0;
@@ -5136,7 +5316,9 @@ begin
             dc_write(fsm_set_v, fsm_way_v, line_v);
             dc_tag_v(fsm_set_v, fsm_way_v) := fsm_tag_v;
             dc_valid_v(fsm_set_v, fsm_way_v) := true;
-            dc_dirty_v(fsm_set_v, fsm_way_v) := false;
+            dc_mesi_v(fsm_set_v, fsm_way_v) := fsm_mesi_v;
+            coh_install_ack_v := true;
+            dc_dirty_v(fsm_set_v, fsm_way_v) := fsm_mesi_v = 3;
             if fsm_way_v = 0 then dc_lru_v(fsm_set_v) := 1;
             else dc_lru_v(fsm_set_v) := 0; end if;
             cstate_v := C_IDLE; beat_v := 0;
@@ -5155,6 +5337,9 @@ begin
             dc_dirty_v(fsm_set_v, fsm_way_v) := false;
             if cwb_op_v = 3 then          -- flush: clean+invalidate
               dc_valid_v(fsm_set_v, fsm_way_v) := false;
+              dc_mesi_v(fsm_set_v, fsm_way_v) := 0;
+            elsif dc_mesi_v(fsm_set_v, fsm_way_v) = 3 then
+              dc_mesi_v(fsm_set_v, fsm_way_v) := 2;  -- M->E clean
             end if;
             cstate_v := C_IDLE; beat_v := 0;
           else
@@ -5278,7 +5463,11 @@ begin
               exit;
             elsif e_v.mmio and cstate_v /= C_IDLE then
               exit;   -- memory port busy with a fill; retry
+            elsif e_v.mmio and COHERENT and mmio_grant_i = '0' then
+              mmio_req_v := true;  -- stall, never drop (C2)
+              exit;
             elsif e_v.mmio then
+              mmio_req_v := true;
               -- drive the port for next cycle; commit completes in
               -- phase B of that cycle, exactly one side effect.
               mmio_inflight_v := true;
@@ -5297,7 +5486,15 @@ begin
               committed_v := committed_v + 1;
             elsif e_v.is_store then
               cache_lookup(1, e_v.addr, hit_v, way_v, victim_v, set_v);
-              if hit_v and dc_wr_used_v then
+              coh_ready_v := true;
+              if hit_v and COHERENT
+                 and dc_mesi_v(set_v, way_v) = 1 then
+                coh_acquire(e_v.addr, true,
+                            coh_ready_v, coh_state_v);
+              end if;
+              if hit_v and not coh_ready_v then
+                exit;   -- BusUpgr in flight; retry commit
+              elsif hit_v and dc_wr_used_v then
                 exit;   -- RAM write port taken this cycle; retry
               elsif hit_v then
                 dc_read_req(3, to_unsigned(e_v.seq, 64), set_v,
@@ -5322,6 +5519,14 @@ begin
                 end loop;
                 dc_write(set_v, way_v, line_v);
                 dc_dirty_v(set_v, way_v) := true;
+                dc_mesi_v(set_v, way_v) := 3; coh_installed;
+                for wi in 0 to 1 loop
+                  if ic_valid_v(set_v, wi)
+                     and ic_tag_v(set_v, wi)
+                         = e_v.addr(29 downto 12) then
+                    ic_valid_v(set_v, wi) := false;
+                  end if;
+                end loop;
                 store_commit_valid_v := true;
                 store_commit_addr_v := e_v.addr;
                 if res_valid_v
@@ -5334,7 +5539,7 @@ begin
               elsif cstate_v = C_IDLE then
                 dc_read_cancel(3, to_unsigned(e_v.seq, 64));
                 start_dfill(e_v.addr, set_v, victim_v,
-                            dfill_started_v);
+                            dfill_started_v, true);
                 if dfill_started_v then
                   dc_misses_v := dc_misses_v + 1;
                   rob_v(rob_head_v).mem_missed := true;
@@ -5383,6 +5588,25 @@ begin
               end if;
             end if;
             if e_v.is_load then
+              if COHERENT then
+                -- TSO load-load order: a younger load must not
+                -- perform before an older load/branch resolves,
+                -- else MP reads stale data speculatively and a
+                -- correct-direction branch keeps the result.
+                for oi in 0 to ROB_N - 1 loop
+                  if oi < rob_count_v
+                     and seq_lt(rob_v((rob_head_v + oi)
+                                      mod ROB_N).seq, e_v.seq)
+                     and (rob_v((rob_head_v + oi)
+                                mod ROB_N).is_load
+                          or rob_v((rob_head_v + oi)
+                                   mod ROB_N).is_cond)
+                     and not rob_v((rob_head_v + oi)
+                                   mod ROB_N).done then
+                    ready_v := false;
+                  end if;
+                end loop;
+              end if;
               if op_of(e_v.instr) = 16#38# then
                 addr_v := iq_v(i).val1(63 downto 0)
                   + unsigned(shift_left(resize(
@@ -5800,14 +6024,20 @@ begin
           cache_lookup(0, fpa_v, hit_v, way_v, victim_v, set_v);
           if not hit_v then
             if cstate_v = C_IDLE then
-              ic_misses_v := ic_misses_v + 1;
-              i_missed_v := true;
-              fsm_set_v := set_v;
-              fsm_way_v := victim_v;
-              fsm_tag_v := fpa_v(29 downto 12);
-              fsm_addr_v := shift_left(shift_right(fpa_v, 5), 5);
-              beat_v := 0;
-              cstate_v := C_IFILL;
+              coh_acquire(fpa_v, false, coh_ready_v, coh_state_v, true);
+              if coh_ready_v then
+                coh_consume;
+                if not i_missed_v then
+                  ic_misses_v := ic_misses_v + 1;
+                end if;
+                i_missed_v := true;
+                fsm_set_v := set_v;
+                fsm_way_v := victim_v;
+                fsm_tag_v := fpa_v(29 downto 12);
+                fsm_addr_v := shift_left(shift_right(fpa_v, 5), 5);
+                beat_v := 0;
+                cstate_v := C_IFILL;
+              end if;
             end if;
             exit;
           end if;
@@ -5970,6 +6200,19 @@ begin
         else snoop_flush_valid_r <= '0'; end if;
         snoop_flush_addr_r <= snoop_flush_addr_v;
         snoop_flush_data_r <= snoop_flush_data_v;
+        if snoop_ack_v then snoop_ack_r <= '1';
+        else snoop_ack_r <= '0'; end if;
+        if coh_req_valid_v then coh_req_valid_r <= '1';
+        else coh_req_valid_r <= '0'; end if;
+        if coh_req_write_v then coh_req_write_r <= '1';
+        else coh_req_write_r <= '0'; end if;
+        coh_req_addr_r <= coh_req_addr_v;
+        if coh_req_id_v then coh_req_id_r <= '1';
+        else coh_req_id_r <= '0'; end if;
+        if coh_install_ack_v then coh_install_ack_r <= '1';
+        else coh_install_ack_r <= '0'; end if;
+        if mmio_req_v then mmio_req_r <= '1';
+        else mmio_req_r <= '0'; end if;
       end if;
     end if;
   end process core;

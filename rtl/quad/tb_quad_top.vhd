@@ -13,7 +13,8 @@ use std.textio.all;
 entity tb_quad_top is
   generic (PROG_FILE : string := "quad_prog.hex";
            MAX_CYCLES : natural := 300000;
-           RELEASE_ALL : boolean := true);
+           RELEASE_ALL : boolean := true;
+           COH_TRACE : boolean := false);
 end entity;
 
 architecture sim of tb_quad_top is
@@ -56,6 +57,10 @@ architecture sim of tb_quad_top is
   signal mmio_conflicts : std_logic_vector(31 downto 0) := (others => '0');
   signal soc_rdata : std_logic_vector(63 downto 0) := (others => '0');
   signal mmio_grant : std_logic_vector(1 downto 0) := (others => '0');
+  signal dbg_coh_req, dbg_coh_grant, dbg_snoop_valid, dbg_snoop_ack, dbg_mmio_req, dbg_mmio_grant : std_logic_vector(3 downto 0);
+  signal dbg_coh_state : std_logic_vector(7 downto 0);
+  signal dbg_coh_addr, dbg_snoop_addr : std_logic_vector(255 downto 0);
+  signal dbg_coh_write : std_logic_vector(3 downto 0);
   signal gpio_out, gpio_oe : std_logic_vector(31 downto 0);
   signal sd_cs_n, sd_sck, sd_mosi : std_logic;
   signal ps2_kbd_tx_data, ps2_mouse_tx_data
@@ -87,6 +92,13 @@ begin
       halted_o => halted, dbg_pc_o => dbg_pc,
       dbg_cause_o => dbg_cause,
       mmio_conflicts_o => mmio_conflicts,
+      mmio_stalls_o => open,
+      dbg_coh_req_o => dbg_coh_req, dbg_coh_grant_o => dbg_coh_grant,
+      dbg_snoop_valid_o => dbg_snoop_valid, dbg_snoop_ack_o => dbg_snoop_ack,
+      dbg_mmio_req_o => dbg_mmio_req, dbg_mmio_grant_o => dbg_mmio_grant,
+      dbg_coh_state_o => dbg_coh_state,
+      dbg_coh_addr_o => dbg_coh_addr, dbg_coh_write_o => dbg_coh_write,
+      dbg_snoop_addr_o => dbg_snoop_addr,
       soc_rdata_o => soc_rdata, mmio_grant_o => mmio_grant,
       uart_rx_ready_i => '0',
       gpio_in_i => (others => '0'),
@@ -206,6 +218,26 @@ begin
     end if;
   end process;
 
+  coh_trace_p : process(clk)
+  begin
+    if rising_edge(clk) and COH_TRACE then
+      for h in 0 to 3 loop
+        if dbg_coh_grant(h) = '1' then
+          report "COH grant hart=" & integer'image(h)
+            & " write=" & to_string(dbg_coh_write(h))
+            & " addr=" & to_hstring(dbg_coh_addr(64*h+63 downto 64*h));
+        end if;
+        if dbg_snoop_ack(h) = '1' then
+          report "COH ack hart=" & integer'image(h)
+            & " addr=" & to_hstring(dbg_snoop_addr(64*h+63 downto 64*h))
+            & " flush=" & to_string(flush_valid(h))
+            & " faddr=" & to_hstring(flush_addr(h*64+63 downto h*64))
+            & " fdata=" & to_hstring(flush_data(h*256+63 downto h*256));
+        end if;
+      end loop;
+    end if;
+  end process;
+
   clk_gen : process
   begin
     while not done loop
@@ -265,7 +297,14 @@ begin
           & " pc0=" & to_hstring(dbg_pc(63 downto 0))
           & " pc1=" & to_hstring(dbg_pc(127 downto 64))
           & " pc2=" & to_hstring(dbg_pc(191 downto 128))
-          & " pc3=" & to_hstring(dbg_pc(255 downto 192));
+          & " pc3=" & to_hstring(dbg_pc(255 downto 192))
+          & " coh_req=" & to_string(dbg_coh_req)
+          & " grant=" & to_string(dbg_coh_grant)
+          & " snoop=" & to_string(dbg_snoop_valid)
+          & " ack=" & to_string(dbg_snoop_ack)
+          & " mmio_req=" & to_string(dbg_mmio_req)
+          & " mmio_grant=" & to_string(dbg_mmio_grant)
+          & " coh_state=" & to_hstring(dbg_coh_state);
       end if;
     end loop;
     wait for 100 ns;
@@ -281,9 +320,9 @@ begin
       check(ram64(16#15000# + h*16#40#)
             = x"0000000000000001", "hart done slot");
     end loop;
-    check(ram64(16#14000#) = x"0000000000000004",
-          "AMO counter = 4");
-    check(ram64(16#13000#) = x"0000000000000004", "turn = 4");
+    check(ram64(16#16100#) = x"0000000000000004",
+          "AMO counter = 4 got " & to_hstring(ram64(16#16100#)));
+    check(ram64(16#16108#) = x"0000000000000004", "turn = 4 got " & to_hstring(ram64(16#16108#)));
     check(ram64(16#16000#) = x"000000000000001D",
           "inference C[0,0]=29 got " & to_hstring(ram64(16#16000#)));
     check(ram64(16#16008#) = x"0000004D00000000",

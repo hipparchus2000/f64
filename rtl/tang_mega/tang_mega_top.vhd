@@ -61,7 +61,8 @@ entity tang_mega_top is
   generic (
     -- TODO UNVERIFIED: board oscillator frequency.  Baud rate,
     -- heartbeat and (via the SoC) mtime all scale with this.
-    -- f64_soc reports MTIME_FREQ_HZ = 10 MHz and ticks mtime
+    -- f64_soc prescales mtime to its reported 10 MHz from
+    -- CLK_FREQ_HZ (C2 mtime fix).
     -- every clk, so at 50 MHz mtime runs 5x fast vs its own
     -- reported frequency -- either run clk_sys at 10 MHz for
     -- first SoC tests or parameterise f64_soc (README gate).
@@ -390,7 +391,8 @@ begin
   gen_soc : if INCLUDE_SOC generate
     soc : entity work.f64_soc
       generic map (SD_BLOCKS => SD_BLOCKS,
-                   RAM_SIZE_BYTES => RAM_BYTES)
+                   RAM_SIZE_BYTES => RAM_BYTES,
+                   CLK_FREQ_HZ => CLK_FREQ_HZ)
       port map (
         clk => clk_sys, rst => rst_sys,
         bus_addr => dmem_addr, bus_wdata => dmem_wdata,

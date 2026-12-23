@@ -1974,3 +1974,37 @@ no LenaOS SMP dispatch yet, no LUT/Fmax/fit claim -- 4x OOO
 on Tang Mega 138K is unproven and probably too big;
 1 OOO + 3 little is the fallback shape.  C2 (stalling
 memory port + MESI L1s) is the next RTL slice.
+
+
+## 43. C2 MESI coherence wired into L1s (23 Dec 2026)
+
+Jeff: "can you fix coherence", then "continue with f64
+after c2".  Core gains COHERENT generic (default false,
+single-core gate unchanged), MESI D-tag state, blocking
+BusRd/BusRdX/BusUpgr acquisition before fill/store-
+upgrade/atomic, snoop share/invalidate with dirty flush
+export (flush outputs were previously unassigned -- U in
+simulation, now driven), reservation loss on invalidate,
+MMIO stall request.  Quad top gains a direct-mapped
+directory fabric (8192 entries, one transaction
+serialised, ack+flush-land before grant, install-ack
+ownership hold, speculative cancel on flush, halted-hart
+snoop service), DMA as pseudo-hart, MMIO grant lock
+(stall, never drop).  BSP shootdown generation-tagged,
+c2-coherent default, TSO litmus checker
+(tools/tso_litmus.py: MP forbids (1,0), SB allows (0,0),
+SB+FENCE forbids it, LB forbids (1,1)).  SoC mtime
+prescaled to reported 10 MHz from CLK_FREQ_HZ.
+
+Verified: quad TB PASS checks=20 cycles=1192 with no
+CACHE clean/invalidate/fence in handover (final clean is
+TB readback inspection only), coherence C1 TB 1712,
+golden 724, assembler 112, BSP cargo 16/16 both feature
+modes, smp_boot_check 38, litmus 10.  Single-core harness
+gate re-run recorded in the slice report.
+
+Honest limits: serialising directory, no MSHRs, stale-
+conservative sharer bits after clean eviction, external
+RAM combinational simulation only, no LenaOS SMP dispatch
+yet, no LUT/Fmax/fit claim.  Quad shape analysis in
+docs/QUAD-SHAPE.md, decision Jeff's / Gowin's.

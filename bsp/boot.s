@@ -92,6 +92,10 @@ _secondary_entry:
     li    t1, 0x360000
     add   s1, t1, t0            ; mailbox slot
 _secondary_poll:
+    ; Cache flush/clean in this park loop are the pre-C2
+    ; fallback (docs/SMP-BSP.md coherence contract): required
+    ; until dirty lines are peer-visible, harmless
+    ; over-maintenance under C2, kept so one shim serves both.
     cache flush, 0(s1)          ; pre-coherence: see RAM, not stale
     ld    t0, 48(s1)            ; magic
     li    t1, 0x0031504d53343646

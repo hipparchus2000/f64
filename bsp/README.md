@@ -3,7 +3,7 @@
 Rust `no_std` crate for the f64 SoC simulation map
 (DECISIONS #17/#19/#20/#21/#24/#25/#26/#27/#28), plus `boot.s`, the hand-assembled
 boot/trap/CSR shim. Gate-verified 19 Dec 2026 on the golden model
-(toolchain `hello-bsp/`, exact UART, instret 319863).
+(toolchain `hello-bsp/`, exact UART, instret 311499, re-run 23 Dec 2026).
 
 ## Why here, why assembly
 
@@ -57,7 +57,7 @@ placed by the flat linker. Everything else is Rust.
   direct-register variants. See docs/SMP-BSP.md cache contract.
 - `smp` — quad-readiness software contract (docs/SMP-BSP.md):
   hartid/layout, IPI inbox over msip, spinlock/barrier,
-  secondary release mailbox, TLB-shootdown stub. Map shapes
+  secondary release mailbox, TLB-shootdown protocol. Map shapes
   four harts; only hart 0 is wired today.
 - `trap` — dispatcher called from the shim, per receiving hart:
   external IRQ claim loop on that hart's PLIC context routing

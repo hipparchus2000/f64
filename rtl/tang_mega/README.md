@@ -72,7 +72,7 @@ must not be hand-waved as false paths when they land.
 
 | Domain | Source | Notes |
 |---|---|---|
-| `clk_sys` | `clk_in` direct (PLL stub) | Core, SoC, UART baud divider, SD SPI generation, PS/2 sampling. **SoC `mtime` ticks every clk but reports `MTIME_FREQ_HZ`=10 MHz** — at 50 MHz time runs 5× fast vs its own report. Gate: run sys at 10 MHz for first SoC tests, or parameterise `f64_soc`. |
+| `clk_sys` | `clk_in` direct (PLL stub) | Core, SoC, UART baud divider, SD SPI generation, PS/2 sampling. SoC `mtime` prescaled to reported `MTIME_FREQ_HZ`=10 MHz from `CLK_FREQ_HZ` (Bresenham, C2 fix). |
 | Async inputs | UART RX, PS/2 clk/data, reset button, buttons/switches, SD MISO | 2-flop synchronisers in UART/PS2/reset; GPIO levels and MISO sampled in `clk_sys` (SPI mode timing is SoC-generated). |
 | Pixel + TMDS serial (future) | PLL | 720p60 pixel clock and 5×/10× serialiser clock; framebuffer crossing needs a FIFO/line buffer, not a false path. |
 | Ethernet ref/RX (future) | PHY | RMII ref (direction TBD) or RGMII RX clock; byte-stream shim crosses into `clk_sys`. |
@@ -211,7 +211,7 @@ Bring-up first; do not start with the core configuration.
 - Board facts in gate 1 (or the schematic/docs to extract
   them from).
 - Target `clk_sys` for first core PnR, and whether to fix
-  `mtime` by 10 MHz sys clock or parameterising `f64_soc`.
+  `mtime` prescaler (done, C2).
 - Quad shape after single-core PnR numbers: 4× OOO attempt,
   1 OOO + 3 little (new core design), 2× OOO, or single-core
   board + quad elsewhere.

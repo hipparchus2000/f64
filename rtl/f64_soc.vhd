@@ -102,10 +102,12 @@
 -- once.  Four harts/contexts are shaped in the map; per-hart irq
 -- vectors drive all four harts, legacy pins are hart 0.
 --
--- mtime ticks every clock (not frozen by sstatus.CFREEZE, which is a
--- core-counter freeze).  In the golden model it ticks per retired
--- instruction, so exact mtime values are timing-dependent and are
--- not compared across model/RTL; expiry and compare registers are.
+-- mtime ticks at MTIME_FREQ_HZ (10 MHz) via a Bresenham
+-- prescaler from CLK_FREQ_HZ, matching the reported frequency
+-- (not frozen by sstatus.CFREEZE, a core-counter freeze).  In
+-- the golden model it ticks per retired instruction, so exact
+-- mtime values are timing-dependent and are not compared
+-- across model/RTL; expiry and compare registers are.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -117,8 +119,10 @@ entity f64_soc is
     SD_BLOCKS : natural := 1024;  -- modelled card capacity (512B blocks);
                                 -- CAPACITY reads this after INIT, in
                                 -- place of a CSD parse (DECISIONS #19)
-    RAM_SIZE_BYTES : natural := 262144  -- configured RAM (#24);
+    RAM_SIZE_BYTES : natural := 262144; -- configured RAM (#24);
                                 -- DDR SIZE / boot-ROM +0x48 report it
+    CLK_FREQ_HZ : natural := 100_000_000  -- clk rate; mtime
+                                -- prescaled to MTIME_FREQ_HZ
   );
   port (
     clk : in std_logic;
@@ -223,6 +227,7 @@ architecture rtl of f64_soc is
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
   signal mtime_r    : u64 := (others => '0');
+  signal mtime_acc_r : natural := 0;
   signal msip_r     : std_logic_vector(3 downto 0) := (others => '0');
   signal mtimecmp_r : u64_arr4 := (others => (others => '1'));
   signal gpio_out_r : u32 := (others => '0');
@@ -1489,6 +1494,7 @@ begin
     if rising_edge(clk) then
       if rst = '1' then
         mtime_r <= (others => '0');
+        mtime_acc_r <= 0;
         msip_r <= (others => '0');
         mtimecmp_r <= (others => (others => '1'));
         gpio_out_r <= (others => '0');
@@ -1565,7 +1571,14 @@ begin
         aud_remain_r <= (others => '0');
         aud_valid_r <= '0'; aud_len_r <= (others => '0');
       else
-        mtime_r <= mtime_r + 1;          -- write below overrides
+        -- Bresenham prescaler: average tick rate exactly
+        -- MTIME_FREQ_HZ for any CLK_FREQ_HZ >= MTIME_FREQ_HZ.
+        if mtime_acc_r + 10_000_000 >= CLK_FREQ_HZ then
+          mtime_r <= mtime_r + 1;        -- write below overrides
+          mtime_acc_r <= mtime_acc_r + 10_000_000 - CLK_FREQ_HZ;
+        else
+          mtime_acc_r <= mtime_acc_r + 10_000_000;
+        end if;
         addr := unsigned(bus_addr);
         wdata := unsigned(bus_wdata);
         size := to_integer(unsigned(bus_size));

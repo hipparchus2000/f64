@@ -5,4 +5,15 @@ edition = "2021"
 description = "Board support package for the f64 SoC (simulation map, DECISIONS #17/#19/#20)"
 license = "MIT"
 
+[features]
+# C2 coherence contract (docs/SMP-BSP.md "Coherence contract"):
+# dirty writer visible to peers without CACHE clean, DMA coherent,
+# MMIO accesses stall rather than drop. Enabling this removes the
+# CACHE clean/flush maintenance from the mailbox path. ON by
+# default since C2 RTL proved the guarantees (quad TB handover
+# with no clean/fence, DECISIONS #43); build with
+# --no-default-features for the pre-coherence fallback.
+default = ["c2-coherent"]
+c2-coherent = []
+
 [dependencies]

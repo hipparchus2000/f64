@@ -18,6 +18,14 @@
 //!    inbox below are only as coherent as the RAM they sit in;
 //!    the mailbox protocol therefore does explicit cache
 //!    clean/flush so it also works on a non-coherent bring-up.
+//!    Under the C2 coherence contract (`C2_COHERENT`, Cargo
+//!    feature `c2-coherent`, default on since C2 proof) none of
+//!    mailbox/lock/barrier/inbox needs any CACHE clean/flush:
+//!    a dirty writer is visible to peers, DMA is coherent and
+//!    MMIO stalls instead of dropping. The `fence` before an
+//!    `msip` store stays in both modes — it is store ordering
+//!    (publish RAM state before ringing), not cache maintenance,
+//!    and "MMIO stalls" alone does not order it.
 //! 2. `hartid` CSR returns the real core id (0 until SMP, ISA §9).
 //! 3. Secondary harts reach `bsp/boot.s` `_boot_entry` (held in
 //!    reset and released there, or parked by the boot ROM) with
@@ -42,6 +50,49 @@ pub const WIRED_HARTS: usize = 1;
 
 pub fn valid_hart(hart: usize) -> bool {
     hart < MAX_HARTS
+}
+
+// ------------------------------------------------- Coherence contract
+/// True only when built with the `c2-coherent` Cargo feature,
+/// i.e. the consumer asserts the C2 RTL guarantees in
+/// docs/SMP-BSP.md ("Coherence contract"): (a) a dirty line in
+/// one hart's D-cache is visible to peer loads/atomics and to
+/// peer page-table walks without CACHE clean, (b) DMA masters
+/// (inference/blitter/SD/display scanout) read/write through the
+/// coherence point, (c) simultaneous MMIO stalls/serialises
+/// instead of dropping the loser, (d) LR/SC reservation is lost
+/// on snoop invalidate and AMOs serialise at the coherence
+/// point, (e) CACHE clean/flush/invalidate stay legal (harmless
+/// over-maintenance) so the boot shim fallback can remain.
+///
+/// Default false: the pre-coherence fallback protocol is active
+/// (mailbox writer cleans, reader flushes; locks/barrier/inbox
+/// are not cross-hart safe). Do not enable until the RTL litmus
+/// and quad tests prove (a)-(e); enabling it on non-coherent RTL
+/// reintroduces exactly the stale-mailbox deadlock the quad TB
+/// showed without cleans.
+pub const C2_COHERENT: bool = cfg!(feature = "c2-coherent");
+
+/// Whether shared-RAM handover (mailbox slots today; lock/
+/// barrier/inbox never had maintenance to remove) still needs
+/// explicit CACHE clean/flush. Pure so both modes are host-
+/// testable in one build.
+pub const fn cache_maintenance_required(c2_coherent: bool) -> bool {
+    !c2_coherent
+}
+
+/// Mailbox clean, skipped under the C2 contract. The fence that
+/// follows at call sites is ordering, kept in both modes.
+fn mailbox_clean(addr: usize) {
+    if cache_maintenance_required(C2_COHERENT) {
+        cache_clean_range(addr, MAILBOX_BYTES);
+    }
+}
+/// Mailbox flush (clean+invalidate), skipped under C2.
+fn mailbox_flush(addr: usize) {
+    if cache_maintenance_required(C2_COHERENT) {
+        cache_flush_range(addr, MAILBOX_BYTES);
+    }
 }
 
 /// This hart's id from the `hartid` CSR. 0 on every current
@@ -100,7 +151,11 @@ pub const fn hart_layout(hart: usize) -> Option<HartLayout> {
 /// this lock. Interrupt handlers may take a lock only if every
 /// non-handler holder disables interrupts while holding it
 /// (`lock_irqsave`), otherwise the handler deadlocks against
-/// the interrupted holder on the same hart.
+/// the interrupted holder on the same hart. No CACHE
+/// maintenance in either mode: cross-hart correctness rests
+/// entirely on coherent atomics (C2 contract); pre-C2 this is
+/// single-hart/host logic only, there is no clean/flush
+/// fallback that makes a spinlock safe on incoherent RAM.
 pub struct SpinLockRaw {
     locked: AtomicBool,
 }
@@ -230,6 +285,8 @@ impl<T> Drop for IrqSpinGuard<'_, T> {
 /// a hart that never arrives blocks the rest forever (by design
 /// — a timeout here would hide a dead hart, and callers that
 /// need one should poll `generation` with their own bound).
+/// Like the spinlock: no CACHE maintenance, coherent atomics
+/// or nothing cross-hart.
 pub struct Barrier {
     parties: usize,
     arrived: AtomicUsize,
@@ -274,7 +331,7 @@ impl Barrier {
 /// `msip` line itself is one bit (level), so messages are bits
 /// in RAM published before the `msip` store; several sends
 /// coalesce into one interrupt, which every handler below
-/// tolerates (shootdown counts generations, reschedule and
+/// tolerates (shootdown acks are generation-tagged, reschedule and
 /// accel-complete are level-like "look again" hints).
 pub mod ipi_kind {
     pub const RESCHEDULE: u64 = 1 << 0;
@@ -404,57 +461,165 @@ pub fn inbox_drains(hart: usize) -> u64 {
 }
 
 // ------------------------------------------------------- TLB shootdown
-/// Software TLB-shootdown protocol state. STUB, labelled as
-/// such: `SFENCE.VMA` on f64 is flush-all with no VA/ASID
-/// operand (ISA §10), the BSP sets up no paging yet, and no
-/// second hart exists to receive the IPI. What is real here is
-/// the generation/ack accounting and the handler wiring in
-/// `trap::f64_trap_dispatch`; what is not proven is any of it
-/// across harts. LenaOS (single address space, rare shootdowns)
-/// is the expected consumer and may replace the wait policy.
+/// Software TLB-shootdown protocol. `SFENCE.VMA` on f64 is
+/// flush-all with no VA/ASID operand (ISA §10) and the BSP sets
+/// up no paging yet, so the consumer is LenaOS (single address
+/// space, rare shootdowns); what is complete here is the
+/// protocol itself — generation publish, IPI, handler
+/// `SFENCE.VMA`, per-hart generation-tagged ack, bounded wait —
+/// wired through `trap::f64_trap_dispatch`. What is not proven
+/// is any of it across real harts: that needs the C2 RTL
+/// (coherent inbox/ack slots, per-hart `msip` pins) and is
+/// labelled as such in docs/SMP-BSP.md.
+///
+/// Ack design (why not a counter): acks are per-hart slots
+/// holding the generation that hart last flushed for. A bare
+/// count is wrong under timeout+retry — a late ack for
+/// generation N landing after generation N+1 began would count
+/// towards N+1 although that hart may not have flushed for
+/// N+1's PTE changes. With slots, completion is "every target
+/// hart's slot == current generation", so late, duplicate,
+/// coalesced and non-target acks are all harmless:
+/// - late ack (read gen N, flushed, acked after N+1 began):
+///   slot = N, does not satisfy N+1; the N+1 IPI re-rings it.
+/// - delayed drain (handler first runs after N+1 began): it
+///   reads generation N+1, flushes after N+1's PTE publish,
+///   acks N+1 — valid, one flush covers both.
+/// - duplicate/spurious TLB bit: re-flush + same slot rewrite,
+///   idempotent. Generation 0 means "no shootdown yet" and is
+///   never a valid ack target (`begin` skips 0 on wrap).
 pub struct ShootdownState {
     generation: AtomicU64,
-    acked: AtomicU32,
-    expected: AtomicU32,
+    targets: AtomicU32,
+    ack_generation: [AtomicU64; MAX_HARTS],
     /// Serialises initiators: one shootdown in flight at a time.
+    /// The IPI handler never takes it, so a target spinning on
+    /// it (as a would-be initiator) still acks via interrupt —
+    /// provided interrupts are not masked; see `shootdown`.
     initiator: SpinLockRaw,
 }
+
+/// Suggested poll bound for `shootdown` callers with no better
+/// number. A spin is one `spin_loop` hint + ack-slot scan; this
+/// is a liveness bound (turn a dead/masked hart into `Err`),
+/// not a timing guarantee on any particular clock.
+pub const DEFAULT_SHOOTDOWN_SPINS: u32 = 1_000_000;
 
 impl ShootdownState {
     pub const fn new() -> Self {
         ShootdownState {
             generation: AtomicU64::new(0),
-            acked: AtomicU32::new(0),
-            expected: AtomicU32::new(0),
+            targets: AtomicU32::new(0),
+            ack_generation: [const { AtomicU64::new(0) }; MAX_HARTS],
             initiator: SpinLockRaw::new(),
         }
     }
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
-    /// Begin a shootdown expecting `expected` acks. Caller must
-    /// hold the initiator lock (see `shootdown`); split out so
-    /// the accounting is host-testable without MMIO/IPI.
-    pub fn begin(&self, expected: u32) -> u64 {
-        self.acked.store(0, Ordering::Relaxed);
-        self.expected.store(expected, Ordering::Relaxed);
-        // Release: the PTE stores (and any cache cleans) before
-        // this are visible to a handler that Acquire-loads the
-        // generation. Targets are rung only after `begin`.
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    /// Sanitise a caller mask to shaped harts. Pure/bounds:
+    /// bits at or above `MAX_HARTS` never become targets (they
+    /// could never ack and would force a spurious timeout).
+    pub const fn sanitise_mask(mask: u32) -> u32 {
+        mask & ((1 << MAX_HARTS) - 1)
     }
-    /// Record one target's ack. Returns acks so far.
-    pub fn ack(&self) -> u32 {
-        self.acked.fetch_add(1, Ordering::AcqRel) + 1
+    /// Begin a shootdown to `target_mask`. Caller must hold the
+    /// initiator lock (see `shootdown`); split out so the
+    /// accounting is host-testable without MMIO/IPI. Returns the
+    /// new generation (never 0). Ack slots are deliberately not
+    /// cleared: they hold older generations, which cannot match
+    /// the new one, and clearing them would race a late ack.
+    pub fn begin(&self, target_mask: u32) -> u64 {
+        self.targets
+            .store(Self::sanitise_mask(target_mask), Ordering::Relaxed);
+        // Release: the PTE stores before this are visible to a
+        // handler that Acquire-loads the generation (and, under
+        // C2, to its page-table walk without CACHE clean).
+        // Targets are rung only after `begin` returns.
+        let mut generation = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if generation == 0 {
+            // Wrapped past u64::MAX: 0 is the no-shootdown
+            // sentinel a spurious ack could already hold.
+            generation = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+        }
+        generation
+    }
+    /// Record `hart`'s ack for `generation` (handler side, after
+    /// its `SFENCE.VMA`). Returns the acked mask for the current
+    /// generation. Invalid harts ack nothing.
+    pub fn ack(&self, hart: usize, generation: u64) -> u32 {
+        if valid_hart(hart) {
+            // Release: the flush happened before this store; an
+            // initiator Acquire-loading the slot may rely on it.
+            self.ack_generation[hart].store(generation, Ordering::Release);
+        }
+        self.acked_mask()
+    }
+    pub fn target_mask(&self) -> u32 {
+        self.targets.load(Ordering::Acquire)
+    }
+    /// Targets whose ack slot equals the current generation.
+    pub fn acked_mask(&self) -> u32 {
+        let generation = self.generation();
+        let targets = self.target_mask();
+        let mut acked = 0u32;
+        if generation == 0 {
+            return 0;
+        }
+        for hart in 0..MAX_HARTS {
+            if targets & (1 << hart) != 0
+                && self.ack_generation[hart].load(Ordering::Acquire)
+                    == generation
+            {
+                acked |= 1 << hart;
+            }
+        }
+        acked
+    }
+    /// Targets still owing an ack for the current generation.
+    pub fn missing_mask(&self) -> u32 {
+        self.target_mask() & !self.acked_mask()
     }
     pub fn acked(&self) -> u32 {
-        self.acked.load(Ordering::Acquire)
+        self.acked_mask().count_ones()
     }
     pub fn expected(&self) -> u32 {
-        self.expected.load(Ordering::Acquire)
+        self.target_mask().count_ones()
     }
     pub fn complete(&self) -> bool {
-        self.acked() >= self.expected()
+        self.missing_mask() == 0
+    }
+    fn timeout(&self, spins: u32) -> ShootdownTimeout {
+        ShootdownTimeout {
+            generation: self.generation(),
+            acked: self.acked(),
+            expected: self.expected(),
+            acked_mask: self.acked_mask(),
+            missing_mask: self.missing_mask(),
+            spins,
+        }
+    }
+    /// Bounded wait for completion: one immediate check, then
+    /// at most `spins` poll iterations (`spins = 0` checks once
+    /// and never spins). Never waits unboundedly; on expiry the
+    /// error names exactly which harts are missing.
+    pub fn wait_complete(&self, spins: u32) -> Result<(), ShootdownTimeout> {
+        if self.complete() {
+            return Ok(());
+        }
+        for _ in 0..spins {
+            core::hint::spin_loop();
+            if self.complete() {
+                return Ok(());
+            }
+        }
+        Err(self.timeout(spins))
     }
 }
 
@@ -487,65 +652,74 @@ pub struct ShootdownTimeout {
     pub generation: u64,
     pub acked: u32,
     pub expected: u32,
+    /// Harts that acked this generation / still owe an ack.
+    pub acked_mask: u32,
+    pub missing_mask: u32,
+    /// Poll bound that expired (see `wait_complete` semantics).
+    pub spins: u32,
 }
 
 /// Flush this hart's TLB, then ask every other hart in `mask`
-/// to flush theirs and ack, waiting at most `spins` polls.
+/// to flush theirs and ack, waiting at most `spins` polls
+/// (`DEFAULT_SHOOTDOWN_SPINS` if unsure; out-of-map and self
+/// bits are dropped, an empty target set succeeds at once).
+/// Returns the shootdown generation.
+///
+/// Ordering chain: caller PTE stores -> local `SFENCE.VMA` ->
+/// generation Release-publish -> inbox Release-post -> fence ->
+/// `msip` MMIO -> handler inbox drain (AcqRel) -> generation
+/// Acquire-load -> `SFENCE.VMA` -> ack-slot Release-store ->
+/// initiator Acquire-load. Under the C2 contract no CACHE clean
+/// of the PTE lines is needed (dirty writer visible to peer
+/// walks); pre-C2 the caller must still cache-clean changed
+/// PTE lines before calling — `SFENCE.VMA` does not clean
+/// another hart's D-cache — and cross-hart ack visibility is
+/// itself only as coherent as RAM, so pre-C2 this is a protocol
+/// shape, not a working shootdown.
 ///
 /// Deadlock contract: targets must be able to take the software
 /// interrupt (not parked with `sie.SS` clear, not spinning with
-/// interrupts masked on a lock the initiator holds). The
-/// bounded wait turns a violation into `Err`, not a hang, but
-/// the stale translations are then still live on the un-acked
-/// harts — the caller must not reuse the pages. Pre-coherence,
-/// the caller must also cache-clean the PTE lines it changed
-/// before calling; `SFENCE.VMA` does not clean another hart's
-/// D-cache.
+/// interrupts masked on a lock the initiator holds — including
+/// this function's initiator lock, which a would-be second
+/// initiator must therefore never spin on with interrupts off).
+/// The bounded wait turns a violation into `Err`, not a hang,
+/// but stale translations are then still live on
+/// `missing_mask` harts: the caller must not reuse those pages
+/// until a retry succeeds. Retry is safe: late acks for the
+/// timed-out generation cannot satisfy the retry (see
+/// `ShootdownState`).
 pub fn shootdown(mask: u32, spins: u32) -> Result<u64, ShootdownTimeout> {
     SHOOTDOWN.initiator.lock();
     super::sfence_vma();
     let me = hartid();
     let self_bit = if valid_hart(me) { 1u32 << me } else { 0 };
-    let targets = mask & ((1 << MAX_HARTS) - 1) & !self_bit;
-    let expected = targets.count_ones();
-    let generation = SHOOTDOWN.begin(expected);
-    if expected > 0 {
+    let targets = ShootdownState::sanitise_mask(mask) & !self_bit;
+    let generation = SHOOTDOWN.begin(targets);
+    let result = if targets == 0 {
+        Ok(generation)
+    } else {
         broadcast_ipi(targets, ipi_kind::TLB_SHOOTDOWN);
-        let mut done = false;
-        for _ in 0..spins {
-            if SHOOTDOWN.complete() {
-                done = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !done && !SHOOTDOWN.complete() {
-            let t = ShootdownTimeout {
-                generation,
-                acked: SHOOTDOWN.acked(),
-                expected,
-            };
-            unsafe { SHOOTDOWN.initiator.unlock() }
-            return Err(t);
-        }
-    }
+        SHOOTDOWN.wait_complete(spins).map(|()| generation)
+    };
     unsafe { SHOOTDOWN.initiator.unlock() }
-    Ok(generation)
+    result
 }
 
 /// IPI handler body, called from the trap dispatcher on the
 /// receiving hart (interrupts masked, integer-only, no alloc).
 /// Drains the inbox and acts on each kind. Returns the kinds
-/// handled. The dispatcher clears `msip` before/around this;
-/// a send racing the drain re-rings `msip`, so no message is
-/// lost even though sends coalesce.
+/// handled. The dispatcher clears `msip` before draining; a
+/// send racing the drain re-rings `msip`, so no message is
+/// lost even though sends coalesce. For TLB_SHOOTDOWN the
+/// generation is read *before* `SFENCE.VMA` and acked after it,
+/// so the ack never claims a flush that predates the PTE
+/// publish it acknowledges.
 pub fn handle_ipi(hart: usize) -> u64 {
     let kinds = INBOX.take(hart);
     if kinds & ipi_kind::TLB_SHOOTDOWN != 0 {
-        // Observe the initiator's PTE stores before flushing.
-        let _ = SHOOTDOWN.generation();
+        let generation = SHOOTDOWN.generation();
         super::sfence_vma();
-        SHOOTDOWN.ack();
+        SHOOTDOWN.ack(hart, generation);
     }
     if kinds & ipi_kind::RESCHEDULE != 0 {
         RESCHEDULE_IPIS.fetch_add(1, Ordering::Relaxed);
@@ -651,7 +825,8 @@ impl MailboxSlot {
     }
 
     /// Publish a release (pure state transition; the wrapper
-    /// `release_secondary` adds cache clean + fence + IPI).
+    /// `release_secondary` adds fallback cache clean + fence +
+    /// IPI).
     /// Only PARKED/STOPPED slots can be released, so a running
     /// hart cannot be re-entered by a stray second release.
     pub fn prepare_release(
@@ -751,16 +926,18 @@ fn mailbox_addr(hart: usize) -> usize {
     memmap::MAILBOX_BASE + hart * MAILBOX_BYTES
 }
 
-/// Hart 0: initialise every secondary slot to PARKED and clean
-/// the lines to RAM (pre-coherence secondaries flush before
-/// reading, so the pair is coherent either way). Call before
+/// Hart 0: initialise every secondary slot to PARKED. Fallback
+/// mode also cleans the lines to RAM (pre-coherence secondaries
+/// flush before reading, so the pair is coherent either way);
+/// under `C2_COHERENT` the clean is skipped — dirty lines are
+/// peer-visible. Call before
 /// releasing any secondary; secondaries that start earlier see
 /// bad magic/state and park, which is the safe order.
 pub fn init_mailboxes() {
     for hart in 1..MAX_HARTS {
         if let Some(slot) = unsafe { mailbox(hart) } {
             slot.init_parked();
-            cache_clean_range(mailbox_addr(hart), MAILBOX_BYTES);
+            mailbox_clean(mailbox_addr(hart));
         }
     }
     super::fence();
@@ -768,7 +945,8 @@ pub fn init_mailboxes() {
 
 /// Release secondary `hart` to `entry(hartid, arg)` on
 /// `stack_top` (0 = default layout stack). Publishes the
-/// mailbox, cleans it to RAM, fences, then rings `msip` to
+/// mailbox, cleans it to RAM in fallback mode (skipped under
+/// `C2_COHERENT`), fences, then rings `msip` to
 /// wake the park loop. Returns the release generation; poll
 /// `wait_secondary_ack` for the RUNNING ack.
 ///
@@ -787,24 +965,30 @@ pub fn release_secondary(
 ) -> Result<u64, ReleaseError> {
     let slot = unsafe { mailbox(hart) }.ok_or(ReleaseError::BadHart)?;
     let generation = slot.prepare_release(hart, entry, arg, stack_top)?;
-    cache_clean_range(mailbox_addr(hart), MAILBOX_BYTES);
+    mailbox_clean(mailbox_addr(hart));
     super::fence();
     send_ipi(hart);
     Ok(generation)
 }
 
-/// Bounded poll for secondary `hart` to ack `generation`.
-/// Flushes the slot line each poll (pre-coherence safe).
+/// Bounded poll for secondary `hart` to ack `generation`:
+/// one immediate check, then at most `spins` polls (`spins = 0`
+/// checks once). Flushes the slot line each poll in fallback
+/// mode; skipped under `C2_COHERENT`.
 pub fn wait_secondary_ack(hart: usize, generation: u64, spins: u32) -> bool {
     let Some(slot) = (unsafe { mailbox(hart) }) else {
         return false;
     };
+    mailbox_flush(mailbox_addr(hart));
+    if slot.acked(generation) {
+        return true;
+    }
     for _ in 0..spins {
-        cache_flush_range(mailbox_addr(hart), MAILBOX_BYTES);
+        core::hint::spin_loop();
+        mailbox_flush(mailbox_addr(hart));
         if slot.acked(generation) {
             return true;
         }
-        core::hint::spin_loop();
     }
     false
 }
@@ -962,17 +1146,110 @@ mod tests {
     }
 
     #[test]
-    fn shootdown_accounting() {
+    fn shootdown_generation_tagged_acks() {
         let s = ShootdownState::new();
-        assert_eq!(s.begin(3), 1);
+        // No shootdown yet: generation 0, nothing ackable.
+        assert_eq!(s.generation(), 0);
+        assert_eq!(s.ack(1, 0), 0);
+        assert!(s.complete()); // no targets
+        // Out-of-map mask bits are dropped, never waited on.
+        assert_eq!(ShootdownState::sanitise_mask(u32::MAX),
+                   (1 << MAX_HARTS) - 1);
+        let gen = s.begin(0b1110 | (1 << 9));
+        assert_eq!(gen, 1);
+        assert_eq!(s.target_mask(), 0b1110);
+        assert_eq!(s.expected(), 3);
+        assert_eq!(s.missing_mask(), 0b1110);
         assert!(!s.complete());
-        assert_eq!(s.ack(), 1);
-        assert_eq!(s.ack(), 2);
+        // Non-target and invalid-hart acks count for nothing.
+        assert_eq!(s.ack(0, gen), 0);
+        assert_eq!(s.ack(MAX_HARTS, gen), 0);
+        assert_eq!(s.ack(usize::MAX, gen), 0);
+        // Duplicate ack from one hart is idempotent (coalesced
+        // or re-rung IPI), not a second hart's ack.
+        assert_eq!(s.ack(1, gen), 0b0010);
+        assert_eq!(s.ack(1, gen), 0b0010);
+        assert_eq!(s.acked(), 1);
+        assert_eq!(s.ack(2, gen), 0b0110);
         assert!(!s.complete());
-        assert_eq!(s.ack(), 3);
+        assert_eq!(s.ack(3, gen), 0b1110);
         assert!(s.complete());
+        assert_eq!(s.wait_complete(0), Ok(()));
+        // Empty target set completes immediately.
         assert_eq!(s.begin(0), 2);
         assert!(s.complete());
+        assert_eq!(s.wait_complete(0), Ok(()));
+    }
+
+    #[test]
+    fn shootdown_late_ack_cannot_satisfy_retry() {
+        // The counter-design bug this replaces: hart 2 acks
+        // generation 1 only after it timed out and generation 2
+        // began; that ack must not complete generation 2.
+        let s = ShootdownState::new();
+        let gen1 = s.begin(0b110);
+        assert_eq!(s.ack(1, gen1), 0b010);
+        let err = s.wait_complete(0).unwrap_err();
+        assert_eq!(err.generation, gen1);
+        assert_eq!(err.acked, 1);
+        assert_eq!(err.expected, 2);
+        assert_eq!(err.acked_mask, 0b010);
+        assert_eq!(err.missing_mask, 0b100);
+        assert_eq!(err.spins, 0);
+        let gen2 = s.begin(0b110);
+        assert_eq!(gen2, gen1 + 1);
+        // Late gen-1 ack from hart 2, and hart 1's gen-1 slot:
+        // neither satisfies gen 2.
+        assert_eq!(s.ack(2, gen1), 0);
+        assert_eq!(s.missing_mask(), 0b110);
+        assert!(!s.complete());
+        // A delayed handler that reads gen 2, flushes, then acks
+        // gen 2 does satisfy it (one flush covers both).
+        assert_eq!(s.ack(2, gen2), 0b100);
+        assert_eq!(s.ack(1, gen2), 0b110);
+        assert!(s.complete());
+    }
+
+    #[test]
+    fn shootdown_wait_is_bounded_and_reports_missing() {
+        let s = ShootdownState::new();
+        let gen = s.begin(0b10);
+        // spins = 0: one check, no spinning, immediate Err.
+        assert_eq!(s.wait_complete(0).unwrap_err().missing_mask, 0b10);
+        // A bounded spin that expires reports the same bound.
+        let err = s.wait_complete(100).unwrap_err();
+        assert_eq!(err.spins, 100);
+        assert_eq!(err.missing_mask, 0b10);
+        s.ack(1, gen);
+        assert_eq!(s.wait_complete(0), Ok(()));
+    }
+
+    #[test]
+    fn shootdown_handler_acks_current_generation() {
+        // Exercises the real static state + inbox + handler
+        // (sfence is a host stub; no MMIO is touched). The only
+        // test using these statics, so no inter-test race.
+        let gen = SHOOTDOWN.begin(0b10);
+        assert!(INBOX.post(1, ipi_kind::TLB_SHOOTDOWN));
+        assert_eq!(handle_ipi(1), ipi_kind::TLB_SHOOTDOWN);
+        assert!(SHOOTDOWN.complete());
+        assert_eq!(SHOOTDOWN.acked_mask(), 0b10);
+        // Spurious re-drain with empty inbox acks nothing new
+        // and does not disturb the recorded generation.
+        assert_eq!(handle_ipi(1), 0);
+        assert_eq!(shootdown_generation(), gen);
+        // Invalid hart: no drain, no ack, no panic.
+        assert_eq!(handle_ipi(MAX_HARTS), 0);
+    }
+
+    #[test]
+    fn coherence_mode_gates_cache_maintenance() {
+        // Fallback (default build): maintenance required.
+        assert!(cache_maintenance_required(false));
+        // C2 contract asserted: mailbox/lock/barrier/inbox need
+        // no CACHE clean/flush.
+        assert!(!cache_maintenance_required(true));
+        assert_eq!(C2_COHERENT, cfg!(feature = "c2-coherent"));
     }
 
     #[test]

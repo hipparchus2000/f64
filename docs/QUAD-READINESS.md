@@ -47,43 +47,71 @@ Gowin place-and-route and board bring-up need Jeff + board.
    companion worktrees; push blocked on GitHub auth, so all
    three branches are local-only until Jeff/parent auth.
 
-## Software handover protocol (until C2)
+## C2 coherence (23 Dec 2026, feature/coherence-c2)
 
-A store commit broadcasts a snoop-invalidate, but the data
-may still be dirty in the writer's D-cache: peers filling
-from RAM would read stale.  Writer must CACHE clean the
-line (and fence) before signalling through mailbox/turn/
-done slots; the quad TB does exactly this and deadlocks
-without it (mailbox never seen).  Readers polling a slot
-rely on the snoop invalidate to drop their stale line.
+MESI is wired into the L1s.  Each core (COHERENT generic,
+default false so the single-core gate is unchanged) keeps
+2-bit MESI state per D-cache line, acquires BusRd/BusRdX/
+BusUpgr from the quad-top directory fabric before a fill,
+store-commit upgrade or atomic modify, and stalls until
+granted.  The fabric serialises one transaction to
+completion: share/invalidate snoops to directory sharers/
+owner, ack + dirty-flush-land before grant, directory
+update, then ownership held until the requester installs
+(fill/store/atomic ack) so a pending install cannot be
+cancelled into livelock.  Pending speculative requests are
+cancelled on pipeline flush with an install-ack release.
+Halted harts still snoop-ack/flush.  LR reservation is
+lost on invalidate; AMOs serialise through ownership.
+DMA is a fifth directory requester: reads share-snoop the
+dirty owner, writes invalidate sharers before the DMA
+write is allowed to land.  MMIO requesters stall on a
+round-robin grant lock instead of dropping;
+`mmio_conflicts_o` counts dropped accesses and must stay
+zero, `mmio_stalls_o` counts stall cycles.
+
+Software no longer needs CACHE clean/invalidate or fence
+for mailbox/turn/done/AMO/DMA handover: the quad TB
+program has none in the handover path (one final CACHE
+clean lands hart 0's readback copy line in TB RAM for
+inspection only) and passes checks=20 cycles=1192 (was
+648 pre-C2: coherence serialisation is the cost, measured
+in simulation cycles only).  BSP `c2-coherent` is now the
+default feature; TLB shootdown is generation-tagged with
+bounded wait (docs/SMP-BSP.md).  SoC mtime is prescaled
+to its reported 10 MHz from CLK_FREQ_HZ.
 
 ## Honest limits
 
-- This is not finished MESI coherence. The C1 L2 directory
-  (`rtl/coherence/`, TB 1712 checks) is not yet wired into
-  the L1s; the quad top broadcasts invalidates and exports
-  dirty flushes, and software must still CACHE clean/
-  invalidate + barrier around shared-data handover. Atomics
-  across harts are not yet coherent; use MMIO mailbox/lock
-  or single-hart atomics in this slice.
-- MMIO: one SoC bus. Simultaneous MMIO from >1 hart drops
-  the losers and increments `mmio_conflicts_o`; quad software
-  serialises MMIO until a stalling memory port exists.
+- Directory is direct-mapped (8192 entries) in the quad
+  top, not the C1 L2 model (which remains the contract/
+  litmus reference, TB 1712 checks).  One transaction at
+  a time, no MSHRs/pipelining, blocking grants: correct
+  first, bandwidth later.  Clean evictions do not notify
+  the directory, so sharer bits can be stale-conservative
+  (extra snoops/acks, never stale data).
+- External RAM is still multiport combinational in
+  simulation; fills have no wait-state handshake for a
+  real BRAM/DDR channel yet.
 - External RAM is multiport combinational in simulation.
   FPGA needs an arbitrated DDR channel; 4x OOO fit on Tang
   Mega 138K is unproven and probably too big -- 1 OOO +
   3 little remains the fallback shape.
-- LenaOS SMP threading/dispatch is not done; BSP helpers are
-  the software foothold.
+- LenaOS SMP threading/dispatch is not done; BSP helpers
+  plus shootdown are the software foothold.
+- Quad shape (4xOOO vs 2xOOO vs 1 OOO + 3 little) is
+  analysed in docs/QUAD-SHAPE.md with labelled estimates;
+  no decision imposed, Gowin PnR decides fit.
 - GHDL simulation only.  No synthesis of the quad top was
   attempted (single core already produces a ~346 MB GHDL
   netlist); Tang fit is a Gowin question.
 
 ## Next
 
-- C2: wire L1s to the coherence contract with a stalling
-  memory port, MESI bits in D-tags, I-cache snoop, DMA
-  coherence, TLB shootdown via IPI.
-- Quad litmus tests (MP/SB/LB) at core level vs TSO.
+- Multi-hart golden/emulator diffing (core-level MP/SB/LB
+  litmus done: tools/run_quad_litmus.py vs TSO checker).
+- LenaOS SMP dispatch foothold on the BSP helpers.
+- Memory-port wait states for BRAM/DDR; directory
+  pipelining only if measured snoop traffic offends.
 - Gowin PnR with Jeff when the board lands: fit, Fmax,
   DDR/HDMI/Ethernet PHY bring-up.

@@ -1,3 +1,4 @@
 f64_commit_trace.txt
 __pycache__/
 emulator/target/
+bsp/target/

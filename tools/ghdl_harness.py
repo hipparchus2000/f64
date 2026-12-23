@@ -98,6 +98,9 @@ def ghdl_path():
     return shutil.which("ghdl") or "ghdl"
 
 
+MEM_WAIT_CYCLES = 0  # --mem-wait: held beats per external access
+
+
 class Ghdl:
     """Compile core+TB once, run many programs against the elaboration."""
 
@@ -140,10 +143,13 @@ class Ghdl:
             for frame in eth_rx_frames for i, b in enumerate(frame)))
         cmd = [ghdl_path(), "-r", "--std=08", f"--workdir={self.build}",
                "tb_f64", f"-gPROG_FILE={prog}", f"-gINPUT_FILE={inp}",
-               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}",
+               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles * (1 + MEM_WAIT_CYCLES)}",
                f"-gPS2_KBD_FILE={kbd}", f"-gPS2_MOUSE_FILE={mouse}",
                f"-gSD_FILE={sd}", f"-gETH_RX_FILE={eth}"]
-        for key, value in (generics or {}).items():
+        generics = dict(generics or {})
+        if MEM_WAIT_CYCLES:
+            generics.setdefault("MEM_WAIT_CYCLES", MEM_WAIT_CYCLES)
+        for key, value in generics.items():
             cmd.append(f"-g{key}={value}")
         cmd.append("--ieee-asserts=disable")
         trace = self.build / "f64_commit_trace.txt"
@@ -394,7 +400,8 @@ def emit_enable_paging(p, asid=0, reg=28):
 
 def emit_sd_settle(p, tbase=30, scratch=16):
     """Wait out an SD transfer deterministically (DECISIONS #19):
-    zero mtime, arm mtimecmp[0] 12000 cycles out, WFI with sie=ST
+    zero mtime, arm mtimecmp[0] 1200 ticks out (12000 cycles at
+    the TB 100 MHz clk / 10 MHz mtime prescaler, DECISIONS #43), WFI with sie=ST
     and sstatus.SIE=0 (RTL idles until the timer pends; the golden
     model treats WFI as a NOP and has already completed the command
     functionally), then disarm.  Commit traces stay identical and
@@ -403,7 +410,7 @@ def emit_sd_settle(p, tbase=30, scratch=16):
     longest modelled transfer (~530 SPI bytes at clk_div=0,
     ~9600 cycles)."""
     p.emit(enc_s("SD", 0, tbase, MTIME - TIMER_BASE))
-    p.li20(scratch, 12000)
+    p.li20(scratch, 1200)
     p.emit(enc_s("SD", scratch, tbase, MTIMECMP[0] - TIMER_BASE))
     p.li20(scratch, 1 << 5)
     p.emit(csrrw(0, "sie", scratch))
@@ -4717,13 +4724,16 @@ def trace_errors(rtl_trace, gold_trace):
     return errors
 
 
-def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
+def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8,
+                  only=None):
     ghdl = Ghdl()
     failures = 0
 
     tests_dir = ROOT / "rtl" / "tests"
     tests_dir.mkdir(exist_ok=True)
     directed = directed_programs()
+    if only:
+        directed = [p for p in directed if only in p['name']]
     for prog in directed:
         (tests_dir / f"{prog['name']}.hex").write_text(
             "".join(f"{w:08x}\n" for w in prog["words"]))
@@ -4893,6 +4903,8 @@ def run_self_test(n_random=24, n_instr=200, n_paging=8, n_soc=8):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--only", default=None,
+                    help="only directed programs matching substring")
     ap.add_argument("--random", type=int, default=24,
                     help="randomised programs in self-test (default 24)")
     ap.add_argument("--paging-random", type=int, default=8,
@@ -4917,12 +4929,18 @@ def main(argv=None):
                     help="reset PC = boot ROM 0x20000000 (#26)")
     ap.add_argument("--sd-hex-file",
                     help="initial SD card bytes (2 hex digits/line)")
+    ap.add_argument("--mem-wait", type=int, default=0,
+                    help="hold each external memory beat N cycles "
+                         "(wait-state trace-diff; timer-sensitive "
+                         "programs may legitimately diverge)")
     ap.add_argument("--ext-irq-cycle", type=int, default=-1,
                     help="assert irq_external from this cycle (TB hook)")
     args = ap.parse_args(argv)
+    global MEM_WAIT_CYCLES
+    MEM_WAIT_CYCLES = args.mem_wait
 
     if args.self_test:
-        return run_self_test(n_random=args.random,
+        return run_self_test(n_random=args.random, only=args.only,
                              n_paging=args.paging_random,
                              n_soc=args.soc_random)
     if not args.hex:

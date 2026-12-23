@@ -1,0 +1,33 @@
+// Tang Mega 138K NEO dock, minimal proved pin set.
+// Sources: docs/TANG-MEGA-BOARD-RESEARCH.md (Sipeed examples).
+// clk V22 50MHz, rst KEY.0 AA13 active-low, UART U15/V14,
+// PMOD LED module T18..P19, KEY.1 AB13, S2 F4 (1.5V bank).
+// No SD/HDMI/Ethernet/DDR/audio pins: not proved for this top.
+IO_LOC "clk_in" V22;
+IO_PORT "clk_in" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 PULL_MODE=NONE;
+IO_LOC "rst_n_in" AA13;
+IO_PORT "rst_n_in" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 PULL_MODE=UP;
+IO_LOC "uart_tx" U15;
+IO_PORT "uart_tx" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 PULL_MODE=UP;
+IO_LOC "uart_rx" V14;
+IO_PORT "uart_rx" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 PULL_MODE=UP;
+IO_LOC "led_out[0]" T18;
+IO_LOC "led_out[1]" R18;
+IO_LOC "led_out[2]" R17;
+IO_LOC "led_out[3]" P16;
+IO_LOC "led_out[4]" U21;
+IO_LOC "led_out[5]" T21;
+IO_LOC "led_out[6]" R19;
+IO_LOC "led_out[7]" P19;
+IO_PORT "led_out[0]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[1]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[2]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[3]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[4]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[5]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[6]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_PORT "led_out[7]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 DRIVE=8;
+IO_LOC "btn_in[0]" AB13;
+IO_PORT "btn_in[0]" IO_TYPE=LVCMOS33 BANK_VCCIO=3.3 PULL_MODE=UP;
+IO_LOC "btn_in[1]" F4;
+IO_PORT "btn_in[1]" IO_TYPE=LVCMOS15 BANK_VCCIO=1.5 PULL_MODE=NONE;

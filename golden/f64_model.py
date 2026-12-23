@@ -1439,7 +1439,7 @@ class F64:
                  dispatch_traps=False, uart_in=b"", gpio_in=0,
                  sd_present=True, sd_blocks=SD_DEFAULT_BLOCKS,
                  sd_card=None, ps2_kbd_in=b"", ps2_mouse_in=b"",
-                 eth_rx_frames=(), eth_link_up=True):
+                 eth_rx_frames=(), eth_link_up=True, hart_id=0):
         self.mem = SparseMem(mem_size)
         self.mem_size = mem_size
         self.regs = [0] * 32          # r0 hardwired zero
@@ -1453,6 +1453,8 @@ class F64:
         # before software arms it (time starts at 0).
         self.csrs["stimecmp"] = MASK64
         self.csrs["sarch"] = SARCH    # FP+SIMD+atomics+paging, VLEN 16
+        self.hart_id = hart_id        # quad: 0..3, hartid CSR
+        self.csrs["hartid"] = hart_id
         # LR reservation: physical cache-line base (32 B granule)
         # or None.  Invalidation rules: DECISIONS #21.
         self.reservation = None

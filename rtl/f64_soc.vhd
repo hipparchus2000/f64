@@ -99,13 +99,15 @@
 -- combinational (the core captures bus_rdata at the closing edge);
 -- writes and the PLIC claim gateway update at that same edge, so a
 -- claim load returns the claimed ID and closes the gateway exactly
--- once.  Four harts/contexts are shaped in the map; only hart 0's
--- msip/mtimecmp and PLIC context 0 drive interrupt pins.
+-- once.  Four harts/contexts are shaped in the map; per-hart irq
+-- vectors drive all four harts, legacy pins are hart 0.
 --
--- mtime ticks every clock (not frozen by sstatus.CFREEZE, which is a
--- core-counter freeze).  In the golden model it ticks per retired
--- instruction, so exact mtime values are timing-dependent and are
--- not compared across model/RTL; expiry and compare registers are.
+-- mtime ticks at MTIME_FREQ_HZ (10 MHz) via a Bresenham
+-- prescaler from CLK_FREQ_HZ, matching the reported frequency
+-- (not frozen by sstatus.CFREEZE, a core-counter freeze).  In
+-- the golden model it ticks per retired instruction, so exact
+-- mtime values are timing-dependent and are not compared
+-- across model/RTL; expiry and compare registers are.
 
 library ieee;
 use ieee.std_logic_1164.all;
@@ -117,8 +119,13 @@ entity f64_soc is
     SD_BLOCKS : natural := 1024;  -- modelled card capacity (512B blocks);
                                 -- CAPACITY reads this after INIT, in
                                 -- place of a CSD parse (DECISIONS #19)
-    RAM_SIZE_BYTES : natural := 262144  -- configured RAM (#24);
+    RAM_SIZE_BYTES : natural := 262144; -- configured RAM (#24);
                                 -- DDR SIZE / boot-ROM +0x48 report it
+    CLK_FREQ_HZ : natural := 100_000_000; -- clk rate; mtime
+                                -- prescaled to MTIME_FREQ_HZ
+    INCLUDE_ACCEL : boolean := true  -- false: inference/blitter
+                                -- engines omitted (board fit trial);
+                                -- CAPS=0, jobs error-complete code 6
   );
   port (
     clk : in std_logic;
@@ -136,6 +143,11 @@ entity f64_soc is
     irq_software  : out std_logic;           -- msip[0]
     irq_timer     : out std_logic;           -- mtime >= mtimecmp[0]
     irq_external  : out std_logic;           -- PLIC context 0 candidate
+    -- per-hart vectors for quad top (hart h = bit h); legacy
+    -- pins above remain hart 0 for the single-core TB.
+    irq_software_harts : out std_logic_vector(3 downto 0);
+    irq_timer_harts    : out std_logic_vector(3 downto 0);
+    irq_external_harts : out std_logic_vector(3 downto 0);
     -- GPIO pins
     gpio_in  : in std_logic_vector(31 downto 0);
     gpio_out : out std_logic_vector(31 downto 0);
@@ -218,6 +230,7 @@ architecture rtl of f64_soc is
   constant MTIME_FREQ_HZ : u64 := to_unsigned(10_000_000, 64);
 
   signal mtime_r    : u64 := (others => '0');
+  signal mtime_acc_r : natural := 0;
   signal msip_r     : std_logic_vector(3 downto 0) := (others => '0');
   signal mtimecmp_r : u64_arr4 := (others => (others => '1'));
   signal gpio_out_r : u32 := (others => '0');
@@ -638,10 +651,16 @@ begin
              + resize(disp_col_r, 64));
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
+  irq_software_harts <= msip_r;
+  gen_timer_harts : for h in 0 to 3 generate
+    irq_timer_harts(h) <= '1' when mtime_r >= mtimecmp_r(h)
+                          else '0';
+  end generate;
 
   -- Accelerator engines (DECISIONS #35): standalone entities,
   -- register-loaded per job by the sequencer below; their DMA word
   -- ports are clients 0/1 of the shared arbiter, ring fetchers 2/3.
+  gen_accel : if INCLUDE_ACCEL generate
   inf_engine : entity work.f64_inference
     port map (
       clk => clk, rst => rst,
@@ -662,6 +681,16 @@ begin
       mem_we => eng_mem_we(1), mem_wdata => eng_mem_wdata(1),
       mem_rdata => unsigned(dma_rdata), mem_ack => eng_mem_ack(1),
       irq => eng_irq(1), busy_o => eng_busy(1), done_o => eng_done(1));
+  else generate
+    eng_reg_rdata <= (others => (others => '0'));
+    eng_mem_addr  <= (others => (others => '0'));
+    eng_mem_wdata <= (others => (others => '0'));
+    eng_mem_req   <= "00";
+    eng_mem_we    <= "00";
+    eng_irq       <= "00";
+    eng_busy      <= "00";
+    eng_done      <= "00";
+  end generate;
 
   dma_client_req <= ring_req_r(1) & ring_req_r(0)
                     & eng_mem_req(1) & eng_mem_req(0);
@@ -793,6 +822,10 @@ begin
     cand_r <= cand_v;
     if cand_v(0) /= 0 then irq_external <= '1';
     else irq_external <= '0'; end if;
+    for c in 0 to 3 loop
+      if cand_v(c) /= 0 then irq_external_harts(c) <= '1';
+      else irq_external_harts(c) <= '0'; end if;
+    end loop;
 
     rdata_v := (others => '0');
     hit_v := true;
@@ -1019,7 +1052,12 @@ begin
       case acc_off_v is
         when 16#00# => rdata_v := resize(acc_ctrl_r(acc_dev_v), 64);
         when 16#08# => rdata_v := resize(acc_st_v, 64);
-        when 16#80# => rdata_v := x"0100004000010001";  -- CAPS
+        when 16#80# =>
+          if INCLUDE_ACCEL then
+            rdata_v := x"0100004000010001";  -- CAPS
+          else
+            rdata_v := (others => '0');     -- absent
+          end if;
         when 16#88# => rdata_v := acc_ring_base_r(acc_dev_v);
         when 16#90# => rdata_v := resize(acc_ring_size_r(acc_dev_v), 64);
         when 16#98# => rdata_v := resize(acc_head_r(acc_dev_v), 64);
@@ -1150,6 +1188,7 @@ begin
                       to_integer(acc_regs_r(1, 8)(1 downto 0)),
                       RAM_SIZE_BYTES);
                   end if;
+                  if not INCLUDE_ACCEL then err_v := 6; end if;
                   if err_v /= 0 then
                     acc_done_r(dev_v) <= '1';
                     acc_error_r(dev_v) <= '1';
@@ -1238,7 +1277,13 @@ begin
                  and acc_kick_r(dev) = '1'
                  and acc_ctrl_r(dev)(2) = '1'
                  and acc_head_r(dev) /= acc_tail_r(dev) then
-                if not ring_cfg_ok(acc_ring_base_r(dev),
+                if not INCLUDE_ACCEL then
+                  acc_done_r(dev) <= '1';
+                  acc_error_r(dev) <= '1';
+                  acc_err_r(dev) <= to_unsigned(6, 8);
+                  acc_errors_r(dev) <= acc_errors_r(dev) + 1;
+                  acc_kick_r(dev) <= '0';
+                elsif not ring_cfg_ok(acc_ring_base_r(dev),
                                    acc_ring_size_r(dev),
                                    RAM_SIZE_BYTES) then
                   acc_done_r(dev) <= '1';
@@ -1475,6 +1520,7 @@ begin
     if rising_edge(clk) then
       if rst = '1' then
         mtime_r <= (others => '0');
+        mtime_acc_r <= 0;
         msip_r <= (others => '0');
         mtimecmp_r <= (others => (others => '1'));
         gpio_out_r <= (others => '0');
@@ -1551,7 +1597,14 @@ begin
         aud_remain_r <= (others => '0');
         aud_valid_r <= '0'; aud_len_r <= (others => '0');
       else
-        mtime_r <= mtime_r + 1;          -- write below overrides
+        -- Bresenham prescaler: average tick rate exactly
+        -- MTIME_FREQ_HZ for any CLK_FREQ_HZ >= MTIME_FREQ_HZ.
+        if mtime_acc_r + 10_000_000 >= CLK_FREQ_HZ then
+          mtime_r <= mtime_r + 1;        -- write below overrides
+          mtime_acc_r <= mtime_acc_r + 10_000_000 - CLK_FREQ_HZ;
+        else
+          mtime_acc_r <= mtime_acc_r + 10_000_000;
+        end if;
         addr := unsigned(bus_addr);
         wdata := unsigned(bus_wdata);
         size := to_integer(unsigned(bus_size));

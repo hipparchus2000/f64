@@ -63,3 +63,22 @@ C2: extract memory port in f64_core behind this contract
 with single-core gate byte-identical, MESI bits in L1
 D-tags, I-cache invalidate on snoop, 2-core SoC + IPI.
 No LUT/Fmax claim.
+
+
+## C2 status (23 Dec 2026)
+
+Implemented in the quad top + core (feature/coherence-c2):
+MESI bits in D-tags, BusRd/BusRdX/BusUpgr blocking grants
+from a direct-mapped directory fabric, snoop ack +
+dirty-flush-land before grant, install-ack ownership hold,
+speculative-request cancellation on flush, halted-hart
+snoop service, reservation loss on invalidate, AMO
+serialisation through ownership, DMA as directory
+pseudo-hart (read share / write invalidate), MMIO stall
+instead of drop.  Quad TB passes with no CACHE clean/
+invalidate/fence in the handover path (checks=20,
+cycles=1192).  The C1 L2 directory remains the contract
+reference; the quad fabric is a simpler serialising
+directory with the same guarantees for 4 harts + DMA.
+Remaining: multi-hart golden diffing, memory wait states, no
+LUT/Fmax claim.

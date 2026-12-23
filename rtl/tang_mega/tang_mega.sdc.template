@@ -1,0 +1,31 @@
+# tang_mega.sdc.template -- Gowin timing constraints TEMPLATE.
+#
+# *** NOTHING HERE IS VERIFIED. ***  Fill in the real oscillator
+# period (and, later, PLL output clocks) from the board facts,
+# rename to .sdc, and check the Gowin timing report actually
+# constrains clk_sys -- an unconstrained clock that "passes"
+# proves nothing.  Syntax below is SDC as Gowin accepts it;
+# verify command spelling against your Gowin EDA version.
+
+# TODO: replace 20.000 with the verified oscillator period in
+# ns (20 ns = 50 MHz, matching the CLK_FREQ_HZ generic default;
+# both must change together if the oscillator differs).
+# create_clock -name clk_in -period 20.000 [get_ports clk_in]
+
+# TODO when the PLL stub in tang_mega_top.vhd is replaced by
+# Gowin rPLL IP: constrain/derive the generated sys clock here
+# (create_generated_clock or the IP's own .sdc), and likewise
+# pixel/TMDS, Ethernet ref and DDR clocks when those stubs
+# become real.  Each is its own clock domain; crossings need
+# synchronisers/FIFOs in RTL, not just false paths.
+
+# Asynchronous inputs (synchronised in RTL where it matters:
+# UART RX and PS/2 in tang_uart/tang_ps2_rx, reset in the top).
+# Buttons/switches/card-detect are human-speed levels read via
+# GPIO; sd_miso is sampled by the SoC SPI engine in clk_sys.
+# set_false_path -from [get_ports {rst_n_in uart_rx btn_in[*] sw_in[*]}]
+# TODO add ps2_*/sd_cd_n/hdmi_hpd/eth_int_n for the full top.
+
+# TODO: input/output delays for SD SPI, Ethernet, DDR, HDMI
+# belong with those interfaces when they are implemented, from
+# the relevant datasheets -- do not guess numbers here.

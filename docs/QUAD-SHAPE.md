@@ -5,8 +5,8 @@ place-and-route on the Tang Mega 138K (138,240 LUT4,
 6,120 Kbit BSRAM, 1GB DDR3) with Jeff decides fit.
 Basis: earlier guess one OOO core 40-90k LUT, SoC +
 accelerators order 10-30k LUT (rtl/tang_mega/README.md).
-Little core (in-order, same ISA/coherence port) is a
-guess at 5-15k LUT; it does not exist yet.
+Little core (in-order, same coherence port; integer ISA,
+FP/SIMD trap illegal) is a guess at 5-15k LUT.
 
 | Shape | Est. LUT (guess) | vs 138k | Notes |
 |---|---|---|---|
@@ -27,8 +27,15 @@ Performance notes (simulation cycles, not MHz):
 
 Update 23 Dec pre-Gowin: tang_mega_single_top (1 OOO) and
 tang_mega_multi_top (N_HARTS=1/2/4) exist with arbitrated
-wait-state BRAM, boot-tested in GHDL. Little core still not
-designed (fallback only if 2xOOO does not fit).
+wait-state BRAM, boot-tested in GHDL.
+Update 23 Dec little-core slice: rtl/little/f64_little_core.vhd
+exists in simulation (in-order, unified 2 KiB MESI cache, full
+integer/privileged/paging/atomics, FP/SIMD trap illegal,
+sarch 0x14), selected per hart by f64_quad_top LITTLE_MASK.
+Mixed quad TB (mask 1110) 1354 cycles vs 1192 all-OOO and
+2137 all-little, same program; directed programs diffed vs
+golden, MP/SB/LB litmus with little on each side. LUT/Fmax
+still unknown (no PnR); fit decision unchanged.
 Recommendation: bring the board up single-OOO, measure
 real LUT/Fmax, then try 2xOOO, then little cores if needed.
 Decision is Jeff's once PnR numbers exist.

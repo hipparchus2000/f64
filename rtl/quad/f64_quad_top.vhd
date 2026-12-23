@@ -1,6 +1,10 @@
 -- f64 quad-core simulation top (23 Dec 2026).
 --
--- Four f64_core instances (HART_ID 0..3) sharing one f64_soc
+-- Four harts (HART_ID 0..3) sharing one f64_soc.  Each hart is
+-- the OOO f64_core unless its LITTLE_MASK bit is set, in which
+-- case it is the in-order f64_little_core (same ports); mask
+-- 1110 is the 1 OOO + 3 little shape, mask 0000 (default) is
+-- the original symmetric OOO quad.
 -- (timer/IPI/PLIC/GPIO/SD/PS2/display/ethernet/audio plus the
 -- shared inference accelerator and blitter behind their command
 -- rings).  External RAM is multiport in simulation: every hart
@@ -27,6 +31,7 @@ entity f64_quad_top is
     CLK_FREQ_HZ : natural := 100_000_000;
     RESET_PC       : natural := 0;
     N_HARTS        : natural range 1 to 4 := 4; -- fallback shapes
+    LITTLE_MASK    : natural range 0 to 15 := 0; -- bit h: little
     INCLUDE_ACCEL  : boolean := true
   );
   port (
@@ -195,12 +200,13 @@ begin
   begin
     rst_h <= rst or not boot_release_i(h);
     gen_core : if h < N_HARTS generate
-    core : entity work.f64_core
-      generic map (
-        RAM_SIZE_BYTES => RAM_SIZE_BYTES,
+      gen_little : if ((LITTLE_MASK / (2 ** h)) mod 2) = 1 generate
+        core : entity work.f64_little_core
+          generic map (
+            RAM_SIZE_BYTES => RAM_SIZE_BYTES,
         RESET_PC => RESET_PC,
         HART_ID => h, COHERENT => true)
-      port map (
+        port map (
         clk => clk, rst => rst_h,
         imem_addr => imem_addr(h),
         imem_data => imem_data_i(32*h+31 downto 32*h),
@@ -246,6 +252,59 @@ begin
         snoop_flush_valid => flush_valid(h),
         snoop_flush_addr => flush_addr(h),
         snoop_flush_data => flush_data(h));
+      else generate
+        core : entity work.f64_core
+          generic map (
+            RAM_SIZE_BYTES => RAM_SIZE_BYTES,
+        RESET_PC => RESET_PC,
+        HART_ID => h, COHERENT => true)
+        port map (
+        clk => clk, rst => rst_h,
+        imem_addr => imem_addr(h),
+        imem_data => imem_data_i(32*h+31 downto 32*h),
+        dmem_addr => dmem_addr(h),
+        dmem_wdata => dmem_wdata(h),
+        dmem_rdata => dmem_rdata_i(64*h+63 downto 64*h),
+        dmem_we => dmem_we(h), dmem_re => dmem_re(h),
+        dmem_size => dmem_size(h)(3 downto 0),
+        irq_software => irq_sw(h),
+        irq_timer => irq_timer(h),
+        irq_external => irq_ext(h),
+        dbg_pc => dbg_pc_o(64*h+63 downto 64*h),
+        dbg_halted => halted_o(h),
+        dbg_cause => dbg_cause_o(64*h+63 downto 64*h),
+        dbg_reg_addr => "00000", dbg_reg_data => open,
+        dbg_icache_hits => open, dbg_icache_misses => open,
+        dbg_dcache_hits => open, dbg_dcache_misses => open,
+        trace_valid => open, trace_wide => open,
+        trace_pc0 => open, trace_pc1 => open,
+        trace_rd0 => open, trace_rd1 => open,
+        trace_val0 => open, trace_val1 => open,
+        trace_mispredict => open, trace_mispredict_pc => open,
+        trace_rob_full => open,
+        store_commit_valid => store_commit_valid(h),
+        store_commit_addr => store_commit_addr(h),
+        snoop_valid => snoop_valid(h),
+        snoop_addr => snoop_addr(h),
+        snoop_share => snoop_share(h),
+        snoop_ack => snoop_ack(h),
+        coh_req_valid => coh_req(h),
+        coh_req_write => coh_req_write(h),
+        coh_req_addr => coh_req_addr(h),
+        coh_req_id_o => coh_req_id(h),
+        coh_install_ack_o => coh_install_ack(h),
+        coh_grant_valid => coh_grant(h),
+        coh_grant_state => coh_grant_state,
+        mmio_req_o => mmio_core_req(h),
+        mmio_grant_i => mmio_core_grant(h),
+        mem_ready_i => mem_ready_i(h),
+        mem_req_valid_o => mem_req_valid_o(h),
+        mem_req_write_o => mem_req_write_o(h),
+        mem_req_imem_o => mem_req_imem_o(h),
+        snoop_flush_valid => flush_valid(h),
+        snoop_flush_addr => flush_addr(h),
+        snoop_flush_data => flush_data(h));
+      end generate;
     else generate
       -- Absent hart: never requests, never a directory sharer,
       -- halted.  Synthesis removes the core entirely.

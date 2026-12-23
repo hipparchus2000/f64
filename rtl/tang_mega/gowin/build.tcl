@@ -24,6 +24,7 @@ foreach f {
   rtl/f64_soc.vhd
   rtl/f64_core.vhd
   rtl/quad/f64_quad_arbiter.vhd
+  rtl/little/f64_little_core.vhd
   rtl/quad/f64_quad_top.vhd
   rtl/memory/f64_mem_arbiter.vhd
   rtl/memory/f64_bram_backend.vhd

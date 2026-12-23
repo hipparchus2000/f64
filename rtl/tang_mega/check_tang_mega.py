@@ -58,6 +58,7 @@ FULL_FILES = [
     ROOT / "rtl/f64_soc.vhd",
     ROOT / "rtl/f64_core.vhd",
     ROOT / "rtl/quad/f64_quad_arbiter.vhd",
+    ROOT / "rtl/little/f64_little_core.vhd",
     ROOT / "rtl/quad/f64_quad_top.vhd",
 ]
 

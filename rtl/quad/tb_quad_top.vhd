@@ -15,7 +15,8 @@ entity tb_quad_top is
            MAX_CYCLES : natural := 300000;
            RELEASE_ALL : boolean := true;
            COH_TRACE : boolean := false;
-           MEM_WAIT_CYCLES : natural := 0);
+           MEM_WAIT_CYCLES : natural := 0;
+           LITTLE_MASK : natural := 0);
 end entity;
 
 architecture sim of tb_quad_top is
@@ -85,7 +86,8 @@ architecture sim of tb_quad_top is
   signal done : boolean := false;
 begin
   dut : entity work.f64_quad_top
-    generic map (RAM_SIZE_BYTES => RAM_BYTES, RESET_PC => 0)
+    generic map (RAM_SIZE_BYTES => RAM_BYTES, RESET_PC => 0,
+                   LITTLE_MASK => LITTLE_MASK)
     port map (
       clk => clk, rst => rst, boot_release_i => boot_release,
       imem_addr_o => imem_addr, imem_data_i => imem_data,

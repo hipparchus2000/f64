@@ -162,6 +162,7 @@ def main():
              "rtl/inference/f64_inference.vhd",
              "rtl/blitter/f64_blitter.vhd", "rtl/f64_soc.vhd",
              "rtl/quad/f64_quad_arbiter.vhd",
+             "rtl/little/f64_little_core.vhd",
              "rtl/quad/f64_quad_top.vhd",
              "rtl/quad/tb_quad_litmus.vhd"]
     with tempfile.TemporaryDirectory() as td:

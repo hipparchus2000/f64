@@ -2,6 +2,8 @@
 
 **[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
 
+**Support LenaOS Team:** [Ko-fi — one-off £1](https://ko-fi.com/lenaosteam) · [Patreon — £5, £15 or £100 a month](https://www.patreon.com/c/LenaOSTeam)
+
 Bespoke 64-bit out-of-order speculative processor, successor to Jeff
 Davies' f00 16-bit CPU (1999): https://github.com/hipparchus2000/f00
 

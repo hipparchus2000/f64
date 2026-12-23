@@ -6,7 +6,10 @@
 //! ROM: reset vector, SD kernel image), #27 (Ethernet MAC, PIO
 //! packet windows), #28 (audio I2S/PCM, circular PIO buffer),
 //! #35 (inference accelerator + blitter: DMA command rings,
-//! PLIC sources 9/10).
+//! PLIC sources 9/10). `smp` is the quad-readiness software
+//! contract (per-hart timer/IPI/PLIC, mailbox release, locks,
+//! shootdown stub; docs/SMP-BSP.md) — the map shapes four
+//! harts, only hart 0 is wired today.
 //! Every
 //! address is flagged-for-Jeff simulation map, not a frozen board
 //! ABI; when a board exists, `memmap` is the one place that changes.
@@ -43,6 +46,15 @@ pub mod memmap {
     pub const TP_BASE: usize = 0x3d_0000;
     pub const TRAP_STACK_TOP: usize = 0x3e_0000;
     pub const STACK_TOP: usize = 0x3f_0000;
+    /// SMP arena (smp::hart_layout): secondary harts 1..3 each
+    /// own a 128 KiB stride (tp page, 64 KiB trap stack, 64 KiB
+    /// stack, mirroring hart 0's spacing) in previously
+    /// unallocated low RAM above the heap, then the fixed
+    /// release-mailbox slots. Hart 0 keeps the legacy addresses
+    /// above. BSP gate layout, not a frozen board ABI.
+    pub const SMP_ARENA_BASE: usize = 0x30_0000;
+    pub const HART_STRIDE: usize = 0x2_0000;
+    pub const MAILBOX_BASE: usize = 0x36_0000; // 4 x 64B slots
 
     pub const UART_BASE: usize = 0x1000_0000;
     pub const TIMER_BASE: usize = 0x1000_1000;
@@ -108,7 +120,11 @@ extern "C" {
     fn f64_csr_read_time() -> u64;
     fn f64_csr_read_instret() -> u64;
     fn f64_wfi();
+    fn f64_fence();
+    fn f64_fence_i();
+    fn f64_sfence_vma();
     fn f64_cache_clean(addr: usize);
+    fn f64_cache_invalidate(addr: usize);
     fn f64_cache_flush(addr: usize);
     fn f64_ecall();
     fn f64_read_gp() -> u64;
@@ -149,6 +165,15 @@ pub mod csr {
 }
 
 pub fn wfi() { unsafe { f64_wfi() } }
+/// Full memory barrier (`FENCE`, ISA §12: TSO, FENCE orders
+/// everything). Compiler barrier too: the shim call is opaque.
+pub fn fence() { unsafe { f64_fence() } }
+/// Instruction-fetch barrier after loading code (with cache
+/// cleans of the loaded range first).
+pub fn fence_i() { unsafe { f64_fence_i() } }
+/// Flush all TLB entries on this hart (`SFENCE.VMA`, no VA/ASID
+/// operand exists). Other harts need an IPI: `smp::shootdown`.
+pub fn sfence_vma() { unsafe { f64_sfence_vma() } }
 /// Clean one 32-byte D-cache line to RAM (scanout/DMA coherency).
 pub fn cache_clean(addr: usize) { unsafe { f64_cache_clean(addr) } }
 pub fn cache_clean_range(addr: usize, len: usize) {
@@ -169,10 +194,26 @@ pub fn cache_flush_range(addr: usize, len: usize) {
         a += 32;
     }
 }
+/// Invalidate one 32-byte D-cache line *without* cleaning:
+/// discards dirty data. Only for lines the caller knows are
+/// clean or dead (e.g. a DMA output buffer never written by
+/// this hart); `cache_flush` is the safe default.
+pub fn cache_invalidate(addr: usize) {
+    unsafe { f64_cache_invalidate(addr) }
+}
+pub fn cache_invalidate_range(addr: usize, len: usize) {
+    let mut a = addr & !31;
+    while a < addr + len {
+        cache_invalidate(a);
+        a += 32;
+    }
+}
 pub fn ecall() { unsafe { f64_ecall() } }
 pub fn read_gp() -> u64 { unsafe { f64_read_gp() } }
 pub fn read_tp() -> u64 { unsafe { f64_read_tp() } }
 pub fn read_sp() -> u64 { unsafe { f64_read_sp() } }
+
+pub mod smp;
 
 // ---------------------------------------------------------------- UART
 pub mod uart {
@@ -219,24 +260,66 @@ macro_rules! uprintln {
 
 // --------------------------------------------------------------- Timer
 pub mod timer {
+    //! Shared `mtime` plus per-hart `msip`/`mtimecmp` slots for
+    //! the four shaped harts (DECISIONS #17). Only hart 0's
+    //! lines reach a core today; slots 1..3 are register shape
+    //! in golden/emulator. Hart indices are bounds-checked: an
+    //! out-of-range hart touches no MMIO (previously it would
+    //! have written into neighbouring registers).
     use super::memmap::TIMER_BASE;
     use super::{mmio_read64, mmio_write64};
 
+    pub const fn msip_addr(hart: usize) -> Option<usize> {
+        if hart < super::smp::MAX_HARTS {
+            Some(TIMER_BASE + 0x10 + 8 * hart)
+        } else {
+            None
+        }
+    }
+    pub const fn mtimecmp_addr(hart: usize) -> Option<usize> {
+        if hart < super::smp::MAX_HARTS {
+            Some(TIMER_BASE + 0x40 + 8 * hart)
+        } else {
+            None
+        }
+    }
+
     pub fn mtime() -> u64 { unsafe { mmio_read64(TIMER_BASE) } }
     pub fn freq_hz() -> u64 { unsafe { mmio_read64(TIMER_BASE + 0x08) } }
+    pub fn msip(hart: usize) -> bool {
+        match msip_addr(hart) {
+            Some(addr) => unsafe { mmio_read64(addr) & 1 != 0 },
+            None => false,
+        }
+    }
     pub fn set_msip(hart: usize, v: bool) {
-        unsafe { mmio_write64(TIMER_BASE + 0x10 + 8 * hart, v as u64) }
+        if let Some(addr) = msip_addr(hart) {
+            unsafe { mmio_write64(addr, v as u64) }
+        }
     }
     pub fn mtimecmp(hart: usize) -> u64 {
-        unsafe { mmio_read64(TIMER_BASE + 0x40 + 8 * hart) }
+        match mtimecmp_addr(hart) {
+            Some(addr) => unsafe { mmio_read64(addr) },
+            None => u64::MAX,
+        }
     }
     pub fn set_mtimecmp(hart: usize, v: u64) {
-        unsafe { mmio_write64(TIMER_BASE + 0x40 + 8 * hart, v) }
+        if let Some(addr) = mtimecmp_addr(hart) {
+            unsafe { mmio_write64(addr, v) }
+        }
     }
-    /// Arm hart 0's timer `delta` ticks from now. Tick period used
-    /// by the dispatcher rearm is set with `trap::set_tick_period`.
-    pub fn arm(delta: u64) { set_mtimecmp(0, mtime().wrapping_add(delta)); }
-    pub fn disarm() { set_mtimecmp(0, u64::MAX); }
+    /// Arm `hart`'s timer `delta` ticks from now. Tick period
+    /// used by the dispatcher rearm is per-hart:
+    /// `trap::set_tick_period_for`.
+    pub fn arm_for(hart: usize, delta: u64) {
+        set_mtimecmp(hart, mtime().wrapping_add(delta));
+    }
+    pub fn disarm_for(hart: usize) { set_mtimecmp(hart, u64::MAX); }
+    pub fn arm_current(delta: u64) { arm_for(super::smp::hartid(), delta); }
+    pub fn disarm_current() { disarm_for(super::smp::hartid()); }
+    /// Arm hart 0's timer (legacy single-hart spelling).
+    pub fn arm(delta: u64) { arm_for(0, delta); }
+    pub fn disarm() { disarm_for(0); }
 }
 
 // ---------------------------------------------------------------- GPIO
@@ -271,20 +354,64 @@ pub mod plic {
     pub const SRC_INFERENCE: u32 = 9;
     pub const SRC_BLITTER: u32 = 10;
 
-    const CTX0: usize = PLIC_BASE + 0x1000;
+    /// Context block for `ctx` (= hart id by BSP convention):
+    /// PLIC_BASE+0x1000, stride 0x40, four shaped contexts.
+    /// Only context 0 drives a core's external pin today.
+    pub const fn ctx_base(ctx: usize) -> Option<usize> {
+        if ctx < super::smp::MAX_HARTS {
+            Some(PLIC_BASE + 0x1000 + 0x40 * ctx)
+        } else {
+            None
+        }
+    }
 
     pub fn set_priority(src: u32, prio: u32) {
-        unsafe { mmio_write32(PLIC_BASE + 8 * src as usize, prio & 7) }
+        if src < 32 {
+            unsafe { mmio_write32(PLIC_BASE + 8 * src as usize, prio & 7) }
+        }
     }
     pub fn pending() -> u32 { unsafe { mmio_read32(PLIC_BASE + 0x100) } }
-    pub fn enable() -> u32 { unsafe { mmio_read32(CTX0) } }
-    pub fn set_enable(mask: u32) { unsafe { mmio_write32(CTX0, mask) } }
-    pub fn set_threshold(v: u32) { unsafe { mmio_write32(CTX0 + 0x08, v & 7) } }
-    /// Claim the highest-priority pending+enabled source above
-    /// threshold (ties: lowest ID), or 0. A claimed source stops
-    /// pending until `complete`.
-    pub fn claim() -> u32 { unsafe { mmio_read32(CTX0 + 0x10) } }
-    pub fn complete(src: u32) { unsafe { mmio_write32(CTX0 + 0x10, src) } }
+    pub fn enable_for(ctx: usize) -> u32 {
+        match ctx_base(ctx) {
+            Some(base) => unsafe { mmio_read32(base) },
+            None => 0,
+        }
+    }
+    pub fn set_enable_for(ctx: usize, mask: u32) {
+        if let Some(base) = ctx_base(ctx) {
+            unsafe { mmio_write32(base, mask) }
+        }
+    }
+    pub fn set_threshold_for(ctx: usize, v: u32) {
+        if let Some(base) = ctx_base(ctx) {
+            unsafe { mmio_write32(base + 0x08, v & 7) }
+        }
+    }
+    /// Claim on context `ctx`: highest-priority pending+enabled
+    /// source above threshold (ties: lowest ID), or 0. A claimed
+    /// source stops pending for every context until the holding
+    /// context completes it.
+    pub fn claim_for(ctx: usize) -> u32 {
+        match ctx_base(ctx) {
+            Some(base) => unsafe { mmio_read32(base + 0x10) },
+            None => 0,
+        }
+    }
+    pub fn complete_for(ctx: usize, src: u32) {
+        if let Some(base) = ctx_base(ctx) {
+            unsafe { mmio_write32(base + 0x10, src) }
+        }
+    }
+    pub fn claim_current() -> u32 { claim_for(super::smp::hartid()) }
+    pub fn complete_current(src: u32) {
+        complete_for(super::smp::hartid(), src)
+    }
+    // Legacy context-0 spellings (single-hart callers).
+    pub fn enable() -> u32 { enable_for(0) }
+    pub fn set_enable(mask: u32) { set_enable_for(0, mask) }
+    pub fn set_threshold(v: u32) { set_threshold_for(0, v) }
+    pub fn claim() -> u32 { claim_for(0) }
+    pub fn complete(src: u32) { complete_for(0, src) }
 }
 
 // ------------------------------------------------------------------ SD
@@ -1092,6 +1219,9 @@ pub mod accel {
             unsafe { mmio_write32(self.dev + RING_TAIL, self.tail) }
             Ok(idx)
         }
+        pub fn desc_addr(&self, idx: u32) -> usize {
+            self.descs as usize + idx as usize * DESC_BYTES
+        }
         /// Flush and read descriptor `idx`'s completion word.
         pub fn completion(&self, idx: u32) -> u64 {
             let addr = self.descs as usize + idx as usize * DESC_BYTES;
@@ -1113,6 +1243,200 @@ pub mod accel {
                 core::hint::spin_loop();
             }
             Err(0)
+        }
+    }
+
+    /// Stamp `seq` into a descriptor's word 0 and zero its
+    /// completion word (pure; host-tested).
+    pub fn stamp_seq(mut desc: Descriptor, seq: u32) -> Descriptor {
+        desc.words[0] = (desc.words[0] & 0xFFFF_FFFF)
+            | ((seq as u64) << 32);
+        desc.words[6] = 0;
+        desc
+    }
+
+    /// Decode a completion word against the expected `seq`:
+    /// `None` = not done, or done for a previous occupant of
+    /// the slot (stale seq — keep polling); `Some(Ok)` /
+    /// `Some(Err(code))` = this submission finished.
+    pub fn completion_result(comp: u64, seq: u32)
+        -> Option<Result<(), u32>>
+    {
+        if comp & 0xFF != 1 || (comp >> 32) as u32 != seq {
+            return None;
+        }
+        let code = ((comp >> 8) & 0xFF) as u32;
+        Some(if code == 0 { Ok(()) } else { Err(code) })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Ticket {
+        pub idx: u32,
+        pub seq: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SubmitError {
+        NotInit,
+        Full,
+    }
+
+    struct SharedInner {
+        ring: Option<Ring>,
+        next_seq: u32,
+    }
+
+    /// Multi-producer wrapper over one device `Ring`: any hart
+    /// may submit; a spinlock serialises tail allocation and
+    /// the doorbell, and each submission gets a sequence number
+    /// echoed in its completion word so a reused slot cannot be
+    /// mistaken for the previous job. This is the quad shape —
+    /// ONE shared inference accelerator and ONE blitter behind
+    /// all harts (DECISIONS #31), not one device per hart.
+    ///
+    /// Cache contract (DMA is not D-cache coherent, and cache
+    /// maintenance is per-hart): the hart that produced the
+    /// input buffers cleans them *before* `submit` (the typed
+    /// `inference::submit_matmul` / `blitter::submit_blit`
+    /// helpers clean on the submitting hart, which is only
+    /// sufficient if that hart also produced the inputs, or
+    /// coherence has landed). After a ticket completes, the
+    /// consuming hart flushes the output range before reading
+    /// it (typed `poll_*` helpers do this on the polling hart).
+    ///
+    /// Completion: poll the ticket, or take the PLIC IRQ on
+    /// exactly one hart (source affinity — enable 9/10 in one
+    /// context only), have that hart's handler count/clear the
+    /// sticky as `trap` does, then `wake_waiters` to IPI the
+    /// submitters, which re-poll their tickets. The IRQ says
+    /// "something finished", never which ticket.
+    pub struct SharedQueue {
+        lock: super::smp::SpinLockRaw,
+        inner: core::cell::UnsafeCell<SharedInner>,
+    }
+    // All access to `inner` is under `lock`; the descriptor
+    // array itself is device/DMA-shared by design.
+    unsafe impl Sync for SharedQueue {}
+    unsafe impl Send for SharedQueue {}
+
+    impl SharedQueue {
+        pub const fn new() -> Self {
+            SharedQueue {
+                lock: super::smp::SpinLockRaw::new(),
+                inner: core::cell::UnsafeCell::new(SharedInner {
+                    ring: None,
+                    next_seq: 1,
+                }),
+            }
+        }
+        /// Initialise once (hart 0, before releasing secondaries
+        /// that will submit). Second init is `Err(())`.
+        pub fn init(&self, dev: usize, descs: &mut [Descriptor],
+                    irq: bool) -> Result<(), ()>
+        {
+            self.lock.lock();
+            let inner = unsafe { &mut *self.inner.get() };
+            let r = if inner.ring.is_some() {
+                Err(())
+            } else {
+                match Ring::new(dev, descs, irq) {
+                    Ok(ring) => {
+                        inner.ring = Some(ring);
+                        Ok(())
+                    }
+                    Err(()) => Err(()),
+                }
+            };
+            unsafe { self.lock.unlock() }
+            r
+        }
+        pub fn is_init(&self) -> bool {
+            self.lock.lock();
+            let v = unsafe { (*self.inner.get()).ring.is_some() };
+            unsafe { self.lock.unlock() }
+            v
+        }
+        pub fn outstanding(&self) -> Option<u32> {
+            self.lock.lock();
+            let v = unsafe {
+                (*self.inner.get()).ring.as_ref().map(|r| r.outstanding())
+            };
+            unsafe { self.lock.unlock() }
+            v
+        }
+        /// Submit from any hart. Inputs must already be cleaned
+        /// (see type docs); the descriptor is cleaned and the
+        /// doorbell rung under the lock.
+        pub fn submit(&self, desc: Descriptor)
+            -> Result<Ticket, SubmitError>
+        {
+            self.lock.lock();
+            let inner = unsafe { &mut *self.inner.get() };
+            let seq = inner.next_seq;
+            let r = match inner.ring.as_mut() {
+                None => Err(SubmitError::NotInit),
+                Some(ring) => match ring.submit(stamp_seq(desc, seq)) {
+                    Ok(idx) => {
+                        inner.next_seq = seq.wrapping_add(1);
+                        if inner.next_seq == 0 {
+                            inner.next_seq = 1; // 0 = never submitted
+                        }
+                        Ok(Ticket { idx, seq })
+                    }
+                    Err(()) => Err(SubmitError::Full),
+                },
+            };
+            unsafe { self.lock.unlock() }
+            r
+        }
+        /// Non-blocking completion check for `ticket`. Poll a
+        /// ticket before size-1 further submissions reuse its
+        /// slot; after reuse the seq no longer matches and the
+        /// completion is unrecoverable by design.
+        pub fn poll(&self, ticket: Ticket) -> Option<Result<(), u32>> {
+            self.lock.lock();
+            let addr = unsafe {
+                (*self.inner.get()).ring.as_ref().and_then(|r| {
+                    if ticket.idx < r.size() {
+                        Some(r.desc_addr(ticket.idx))
+                    } else {
+                        None
+                    }
+                })
+            };
+            unsafe { self.lock.unlock() }
+            let addr = addr?;
+            cache_flush_range(addr, DESC_BYTES);
+            let comp = unsafe {
+                core::ptr::read_volatile((addr + 48) as *const u64)
+            };
+            completion_result(comp, ticket.seq)
+        }
+        /// Bounded spin for `ticket`; Err(0) on timeout, else
+        /// the device error code.
+        pub fn wait(&self, ticket: Ticket, spins: u32)
+            -> Result<(), u32>
+        {
+            for _ in 0..spins {
+                if let Some(r) = self.poll(ticket) {
+                    return r;
+                }
+                core::hint::spin_loop();
+            }
+            Err(0)
+        }
+        /// IPI every hart in `mask` (except the caller) with
+        /// ACCEL_COMPLETE: for the IRQ-owning hart to wake
+        /// submitters parked in WFI. Waiters must re-poll.
+        pub fn wake_waiters(mask: u32) -> u32 {
+            super::smp::broadcast_ipi(
+                mask, super::smp::ipi_kind::ACCEL_COMPLETE)
+        }
+    }
+
+    impl Default for SharedQueue {
+        fn default() -> Self {
+            Self::new()
         }
     }
 }
@@ -1193,6 +1517,51 @@ pub mod inference {
         let r = accel::wait_done(BASE, spins);
         cache_flush_range(c, m as usize * n as usize * 4);
         r
+    }
+
+    static DIRECT_LOCK: super::smp::SpinLockRaw =
+        super::smp::SpinLockRaw::new();
+
+    /// `matmul_poll` serialised across harts. The direct path
+    /// and the ring path must not be mixed on one device: pick
+    /// the shared queue once more than one hart submits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_poll_locked(a: usize, b: usize, c: usize, m: u16,
+                              k: u16, n: u16, shift: u8, relu: bool,
+                              spins: u32) -> Result<(), u32>
+    {
+        DIRECT_LOCK.lock();
+        let r = matmul_poll(a, b, c, m, k, n, shift, relu, spins);
+        unsafe { DIRECT_LOCK.unlock() }
+        r
+    }
+
+    /// Submit a matmul to the shared queue from any hart.
+    /// Cleans A/B and flushes C on the submitting hart first
+    /// (see `accel::SharedQueue` cache contract: the producing
+    /// hart must have cleaned its own dirty lines).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_matmul(queue: &accel::SharedQueue, a: usize,
+                         b: usize, c: usize, m: u16, k: u16, n: u16,
+                         shift: u8, relu: bool)
+        -> Result<accel::Ticket, accel::SubmitError>
+    {
+        cache_clean_range(a, m as usize * k as usize);
+        cache_clean_range(b, k as usize * n as usize);
+        cache_flush_range(c, m as usize * n as usize * 4);
+        queue.submit(descriptor(0, a, b, c, m, k, n, shift, relu))
+    }
+
+    /// Poll a matmul ticket; on completion flushes C on the
+    /// polling hart before returning, so the next load sees
+    /// the DMA result.
+    pub fn poll_matmul(queue: &accel::SharedQueue,
+                       ticket: accel::Ticket, c: usize, m: u16,
+                       n: u16) -> Option<Result<(), u32>>
+    {
+        let r = queue.poll(ticket)?;
+        cache_flush_range(c, m as usize * n as usize * 4);
+        Some(r)
     }
 }
 
@@ -1285,12 +1654,70 @@ pub mod blitter {
         cache_flush_range(dst, dst_bytes);
         r
     }
+
+    /// Byte span of a strided surface touched by a blit
+    /// (pure; shared by direct and queued paths).
+    pub fn surface_bytes(stride: u16, w: u16, h: u16) -> usize {
+        if h == 0 {
+            0
+        } else {
+            ((h as usize - 1) * stride as usize + w as usize) * 4
+        }
+    }
+
+    static DIRECT_LOCK: super::smp::SpinLockRaw =
+        super::smp::SpinLockRaw::new();
+
+    /// `blit_poll` serialised across harts; do not mix the
+    /// direct and ring paths on one device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_poll_locked(src: usize, dst: usize, sstride: u16,
+                            dstride: u16, w: u16, h: u16, mode: u32,
+                            alpha: u8, colour: u32, spins: u32)
+        -> Result<(), u32>
+    {
+        DIRECT_LOCK.lock();
+        let r = blit_poll(src, dst, sstride, dstride, w, h, mode,
+                          alpha, colour, spins);
+        unsafe { DIRECT_LOCK.unlock() }
+        r
+    }
+
+    /// Submit a blit to the shared queue from any hart. Cleans
+    /// SRC (copy/alpha) and flushes DST on the submitting hart
+    /// first (see `accel::SharedQueue` cache contract).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_blit(queue: &accel::SharedQueue, src: usize,
+                       dst: usize, sstride: u16, dstride: u16,
+                       w: u16, h: u16, mode: u32, alpha: u8,
+                       colour: u32)
+        -> Result<accel::Ticket, accel::SubmitError>
+    {
+        if mode != MODE_FILL {
+            cache_clean_range(src, surface_bytes(sstride, w, h));
+        }
+        cache_flush_range(dst, surface_bytes(dstride, w, h));
+        queue.submit(descriptor(0, src, dst, sstride, dstride, w, h,
+                                mode, alpha, colour))
+    }
+
+    /// Poll a blit ticket; on completion flushes DST on the
+    /// polling hart before returning.
+    pub fn poll_blit(queue: &accel::SharedQueue,
+                     ticket: accel::Ticket, dst: usize,
+                     dstride: u16, w: u16, h: u16)
+        -> Option<Result<(), u32>>
+    {
+        let r = queue.poll(ticket)?;
+        cache_flush_range(dst, surface_bytes(dstride, w, h));
+        Some(r)
+    }
 }
 
 // ------------------------------------------------------------ Trap core
 pub mod trap {
     use super::{audio, blitter, csr, display, eth, gpio, inference,
-                plic, ps2, sd, timer, uart};
+                plic, ps2, sd, smp, timer, uart};
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -1337,8 +1764,12 @@ pub mod trap {
     pub static KBD_RX: Ring<64> = Ring::new();
     pub static MOUSE_RX: Ring<64> = Ring::new();
 
+    /// Total timer ticks across harts; `TICKS_PER_HART` splits it.
     pub static TICKS: AtomicU64 = AtomicU64::new(0);
-    static TICK_PERIOD: AtomicU64 = AtomicU64::new(0);
+    pub static TICKS_PER_HART: [AtomicU64; smp::MAX_HARTS] =
+        [const { AtomicU64::new(0) }; smp::MAX_HARTS];
+    static TICK_PERIOD: [AtomicU64; smp::MAX_HARTS] =
+        [const { AtomicU64::new(0) }; smp::MAX_HARTS];
     pub static SD_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
     pub static GPIO_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static VSYNC_IRQS: AtomicUsize = AtomicUsize::new(0);
@@ -1347,17 +1778,32 @@ pub mod trap {
     pub static INFERENCE_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static BLITTER_IRQS: AtomicUsize = AtomicUsize::new(0);
     pub static SOFTWARE_IRQS: AtomicUsize = AtomicUsize::new(0);
+    pub static SOFTWARE_IRQS_PER_HART: [AtomicUsize; smp::MAX_HARTS] =
+        [const { AtomicUsize::new(0) }; smp::MAX_HARTS];
     /// PLIC claim order of the most recent external dispatch(es),
     /// for bring-up verification; wraps at 16.
     pub static CLAIM_LOG: [AtomicUsize; 16] =
         [const { AtomicUsize::new(0) }; 16];
     pub static CLAIM_LOG_LEN: AtomicUsize = AtomicUsize::new(0);
     /// Last exception (cause, epc, tval); cause u64::MAX = none.
+    /// Single slot across harts (last writer wins, bring-up
+    /// diagnostic); `LAST_EXCEPTION_HART` says which hart.
     pub static LAST_EXCEPTION: [AtomicU64; 3] =
         [AtomicU64::new(u64::MAX), AtomicU64::new(0), AtomicU64::new(0)];
+    pub static LAST_EXCEPTION_HART: AtomicUsize =
+        AtomicUsize::new(usize::MAX);
 
+    pub fn set_tick_period_for(hart: usize, ticks: u64) {
+        if smp::valid_hart(hart) {
+            TICK_PERIOD[hart].store(ticks, Ordering::Relaxed);
+        }
+    }
+    pub fn set_tick_period_current(ticks: u64) {
+        set_tick_period_for(smp::hartid(), ticks);
+    }
+    /// Legacy: hart 0's tick period.
     pub fn set_tick_period(ticks: u64) {
-        TICK_PERIOD.store(ticks, Ordering::Relaxed);
+        set_tick_period_for(0, ticks);
     }
 
     fn log_claim(src: u32) {
@@ -1367,9 +1813,14 @@ pub mod trap {
         }
     }
 
-    fn handle_external() {
+    /// Claim loop on the receiving hart's PLIC context. Enable
+    /// each source in exactly one context (affinity): the SPSC
+    /// rings assume one producer hart per source, even though
+    /// claim/complete would stop two harts handling the same
+    /// source at the same instant.
+    fn handle_external(hart: usize) {
         loop {
-            let src = plic::claim();
+            let src = plic::claim_for(hart);
             if src == 0 { break; }
             log_claim(src);
             match src {
@@ -1436,7 +1887,7 @@ pub mod trap {
                 }
                 _ => {}
             }
-            plic::complete(src);
+            plic::complete_for(hart, src);
         }
     }
 
@@ -1448,23 +1899,36 @@ pub mod trap {
     pub extern "C" fn f64_trap_dispatch() -> u64 {
         let cause = csr::scause();
         let epc = csr::sepc();
+        // Per-hart dispatch: PLIC context, timer slot and msip
+        // slot all follow the receiving hart. Clamp an
+        // out-of-map hartid to context 0 rather than touching
+        // neighbouring MMIO (cannot happen on shaped hardware).
+        let raw_hart = smp::hartid();
+        let hart = if smp::valid_hart(raw_hart) { raw_hart } else { 0 };
         if cause >> 63 != 0 {
             match cause & 0xFF {
-                9 => handle_external(),
+                9 => handle_external(hart),
                 5 => {
                     TICKS.fetch_add(1, Ordering::Relaxed);
-                    let period = TICK_PERIOD.load(Ordering::Relaxed);
+                    TICKS_PER_HART[hart].fetch_add(1, Ordering::Relaxed);
+                    let period =
+                        TICK_PERIOD[hart].load(Ordering::Relaxed);
                     if period != 0 {
-                        timer::set_mtimecmp(0,
-                            timer::mtimecmp(0).wrapping_add(period));
+                        timer::set_mtimecmp(hart,
+                            timer::mtimecmp(hart).wrapping_add(period));
                     } else {
-                        timer::disarm();
+                        timer::disarm_for(hart);
                     }
                 }
                 1 => {
                     SOFTWARE_IRQS.fetch_add(1, Ordering::Relaxed);
-                    timer::set_msip(0, false);
-                    csr::set_sip(csr::sip() & !csr::IRQ_SS);
+                    SOFTWARE_IRQS_PER_HART[hart]
+                        .fetch_add(1, Ordering::Relaxed);
+                    // Clear the line *before* draining the inbox:
+                    // a send racing the drain re-rings msip and
+                    // re-interrupts, so no message is lost.
+                    smp::clear_ipi_for(hart);
+                    smp::handle_ipi(hart);
                 }
                 _ => {}
             }
@@ -1473,6 +1937,7 @@ pub mod trap {
             LAST_EXCEPTION[0].store(cause, Ordering::Relaxed);
             LAST_EXCEPTION[1].store(epc, Ordering::Relaxed);
             LAST_EXCEPTION[2].store(csr::stval(), Ordering::Relaxed);
+            LAST_EXCEPTION_HART.store(raw_hart, Ordering::Relaxed);
             if cause == 8 || cause == 9 {
                 epc + 4 // ECALL_U / ECALL_S: skip
             } else {
@@ -1613,18 +2078,15 @@ pub mod heap {
     }
 }
 
-/// One-time BSP initialisation after boot.s: interrupts masked and
-/// quiesced, timer disarmed, PLIC threshold 0. Drivers are then
-/// configured explicitly by the application.
+/// One-time BSP initialisation after boot.s, on hart 0:
+/// interrupts masked and quiesced, timer disarmed, PLIC
+/// threshold 0, global devices stopped, secondary mailboxes
+/// parked. Drivers are then configured explicitly by the
+/// application. Secondary harts call `smp::init_current`
+/// instead — they must not quiesce global devices or re-park
+/// mailboxes other harts may already have been released from.
 pub fn init() {
-    csr::interrupts_disable();
-    csr::set_sie(0);
-    csr::set_sip(0);
-    csr::set_stimecmp(u64::MAX);
-    timer::disarm();
-    timer::set_msip(0, false);
-    plic::set_threshold(0);
-    plic::set_enable(0);
+    smp::init_current();
     gpio::set_irq_mask(0);
     sd::set_irq_enable(false);
     ps2::set_irq_enable(ps2::Port::Keyboard, false);
@@ -1634,6 +2096,143 @@ pub fn init() {
     audio::set_irq_enable(0);
     accel::quiesce(memmap::INF_BASE);
     accel::quiesce(memmap::BLIT_BASE);
+    // Park secondary mailboxes last: a secondary released by a
+    // previous boot stage must not be re-parked under it, and
+    // on single-hart builds this only writes RAM slots.
+    smp::init_mailboxes();
+}
+
+/// Host-test stubs for the boot.s shim symbols, so `cargo test`
+/// links on the build host. Tests must still never call MMIO
+/// paths (they would dereference the simulation map); these
+/// stubs only satisfy the linker for code the pure-logic tests
+/// pull in. Target builds use the real shim, never this module.
+#[cfg(test)]
+mod host_stubs {
+    macro_rules! stub_read {
+        ($name:ident) => {
+            #[no_mangle]
+            pub extern "C" fn $name() -> u64 { 0 }
+        };
+    }
+    macro_rules! stub_write {
+        ($name:ident) => {
+            #[no_mangle]
+            pub extern "C" fn $name(_v: u64) {}
+        };
+    }
+    macro_rules! stub_void {
+        ($name:ident) => {
+            #[no_mangle]
+            pub extern "C" fn $name() {}
+        };
+    }
+    macro_rules! stub_addr {
+        ($name:ident) => {
+            #[no_mangle]
+            pub extern "C" fn $name(_addr: usize) {}
+        };
+    }
+    stub_read!(f64_csr_read_sstatus);
+    stub_write!(f64_csr_write_sstatus);
+    stub_read!(f64_csr_read_sie);
+    stub_write!(f64_csr_write_sie);
+    stub_read!(f64_csr_read_sip);
+    stub_write!(f64_csr_write_sip);
+    stub_read!(f64_csr_read_stvec);
+    stub_read!(f64_csr_read_sscratch);
+    stub_read!(f64_csr_read_sepc);
+    stub_read!(f64_csr_read_scause);
+    stub_read!(f64_csr_read_stval);
+    stub_read!(f64_csr_read_stimecmp);
+    stub_write!(f64_csr_write_stimecmp);
+    stub_read!(f64_csr_read_hartid);
+    stub_read!(f64_csr_read_sarch);
+    stub_read!(f64_csr_read_cycle);
+    stub_read!(f64_csr_read_time);
+    stub_read!(f64_csr_read_instret);
+    stub_void!(f64_wfi);
+    stub_void!(f64_fence);
+    stub_void!(f64_fence_i);
+    stub_void!(f64_sfence_vma);
+    stub_addr!(f64_cache_clean);
+    stub_addr!(f64_cache_invalidate);
+    stub_addr!(f64_cache_flush);
+    stub_void!(f64_ecall);
+    stub_read!(f64_read_gp);
+    stub_read!(f64_read_tp);
+    stub_read!(f64_read_sp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_hart_mmio_addresses_match_shaped_map() {
+        // Golden model: MSIP = TIMER+0x10+8h, MTIMECMP =
+        // TIMER+0x40+8h, PLIC ctx = PLIC+0x1000+0x40c.
+        for hart in 0..smp::MAX_HARTS {
+            assert_eq!(
+                timer::msip_addr(hart),
+                Some(memmap::TIMER_BASE + 0x10 + 8 * hart)
+            );
+            assert_eq!(
+                timer::mtimecmp_addr(hart),
+                Some(memmap::TIMER_BASE + 0x40 + 8 * hart)
+            );
+            assert_eq!(
+                plic::ctx_base(hart),
+                Some(memmap::PLIC_BASE + 0x1000 + 0x40 * hart)
+            );
+        }
+        assert_eq!(timer::msip_addr(smp::MAX_HARTS), None);
+        assert_eq!(timer::mtimecmp_addr(smp::MAX_HARTS), None);
+        assert_eq!(plic::ctx_base(smp::MAX_HARTS), None);
+        assert_eq!(timer::msip_addr(usize::MAX), None);
+    }
+
+    #[test]
+    fn accel_seq_stamp_and_completion_decode() {
+        let desc = inference::descriptor(0, 0x1000, 0x2000, 0x3000,
+                                         2, 3, 4, 1, true);
+        let stamped = accel::stamp_seq(desc, 77);
+        assert_eq!(stamped.words[0] & 0xFFFF_FFFF, 1); // op kept
+        assert_eq!(stamped.words[0] >> 32, 77);
+        assert_eq!(stamped.words[6], 0);
+        // Not done, stale seq, done-ok, done-error.
+        assert_eq!(accel::completion_result(0, 77), None);
+        assert_eq!(
+            accel::completion_result(1 | (76u64 << 32), 77), None);
+        assert_eq!(
+            accel::completion_result(1 | (77u64 << 32), 77),
+            Some(Ok(())));
+        assert_eq!(
+            accel::completion_result(
+                1 | ((accel::ERR_DIMS as u64) << 8) | (77u64 << 32), 77),
+            Some(Err(accel::ERR_DIMS)));
+    }
+
+    #[test]
+    fn blitter_surface_bytes() {
+        assert_eq!(blitter::surface_bytes(1280, 1280, 0), 0);
+        assert_eq!(blitter::surface_bytes(1280, 1280, 1), 1280 * 4);
+        assert_eq!(
+            blitter::surface_bytes(100, 50, 3),
+            (2 * 100 + 50) * 4);
+    }
+
+    #[test]
+    fn shared_queue_uninitialised_rejects_submit() {
+        let q = accel::SharedQueue::new();
+        assert!(!q.is_init());
+        assert_eq!(q.outstanding(), None);
+        assert_eq!(
+            q.submit(accel::Descriptor::default()).unwrap_err(),
+            accel::SubmitError::NotInit);
+        assert_eq!(
+            q.poll(accel::Ticket { idx: 0, seq: 1 }), None);
+    }
 }
 
 // Keep fmt linked for Uart users that only use uprintln!.

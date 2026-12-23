@@ -19,8 +19,19 @@
 ; no relocation copy in simulation (load address == run address,
 ; RAM-resident image); a ROM/XIP board image will add that copy
 ; here, driven by linker symbols, before the BSS zero.
+;
+; SMP (docs/SMP-BSP.md): _boot_entry branches on the hartid CSR
+; before touching stack/BSS. Hart 0 runs the legacy path above.
+; A secondary hart (1..3; none wired yet) sets up its own
+; tp/trap-stack/stack from the SMP arena and parks on its
+; fixed-address release mailbox (0x360000 + 64*hartid, layout in
+; smp::MailboxSlot), waking on msip, until hart 0 publishes
+; magic+RELEASED+entry/arg/stack. It never zeroes BSS and never
+; calls _start. Out-of-map hartids park in WFI forever.
 
 _boot_entry:
+    csrr  t0, hartid
+    bnez  t0, _secondary_entry
     li    sp, 0x3f0000          ; stack top (memmap STACK_TOP)
     li    gp, 0x200000          ; heap/static base (memmap HEAP_BASE)
     li    tp, 0x3d0000          ; hart context page (memmap TP_BASE)
@@ -49,6 +60,87 @@ _bss_done:
     addi  sp, sp, 16
     csrw  stvec, zero           ; harness ebreak must halt, not vector
     ret
+
+; Secondary-hart entry (hartid in s0). Layout mirrors
+; smp::hart_layout: arena 0x300000 + (hartid-1)*0x20000,
+; tp=base, trap stack top=base+0x10000, stack top=base+0x20000.
+; Mailbox words: +0 state, +8 entry, +16 arg, +24 stack_top,
+; +32 generation, +40 ack_generation, +48 magic, +56 reserved.
+; States: 1 PARKED, 2 RELEASED, 3 RUNNING (smp::mailbox_state).
+_secondary_entry:
+    csrr  s0, hartid
+    li    t0, 4
+    bgeu  s0, t0, _secondary_park_forever
+    addi  t0, s0, -1
+    slli  t0, t0, 17            ; (hartid-1) * 0x20000
+    li    t1, 0x300000
+    add   s2, t1, t0            ; layout base
+    mv    tp, s2
+    li    t0, 0x20000
+    add   sp, s2, t0
+    li    gp, 0x200000
+    li    t0, 0xa0              ; FS=1 | VS=1, SIE=0
+    csrw  sstatus, t0
+    la    t0, _trap_entry
+    csrw  stvec, t0
+    li    t0, 0x10000
+    add   t0, s2, t0
+    csrw  sscratch, t0          ; trap stack top
+    li    t0, 2                 ; sie.SS: msip wakes WFI, SIE=0
+    csrw  sie, t0               ; so no trap is taken in the park
+    slli  t0, s0, 6             ; hartid * 64
+    li    t1, 0x360000
+    add   s1, t1, t0            ; mailbox slot
+_secondary_poll:
+    cache flush, 0(s1)          ; pre-coherence: see RAM, not stale
+    ld    t0, 48(s1)            ; magic
+    li    t1, 0x0031504d53343646
+    bne   t0, t1, _secondary_wait
+    ld    t0, 0(s1)             ; state
+    li    t1, 2                 ; RELEASED
+    bne   t0, t1, _secondary_wait
+    ld    t2, 8(s1)             ; entry
+    beqz  t2, _secondary_wait
+    ld    t0, 32(s1)            ; generation
+    sd    t0, 40(s1)            ; ack_generation
+    li    t0, 3                 ; RUNNING
+    sd    t0, 0(s1)
+    cache clean, 0(s1)
+    fence
+    li    t0, 0x10001010        ; msip[0] (TIMER_BASE+0x10)
+    slli  t1, s0, 3
+    add   t0, t0, t1
+    sd    zero, 0(t0)           ; clear own msip
+    ld    t0, 24(s1)            ; stack override (0 = default)
+    beqz  t0, _secondary_go
+    mv    sp, t0
+_secondary_go:
+    ld    a1, 16(s1)            ; arg
+    mv    a0, s0                ; hartid
+    jalr  ra, 0(t2)             ; entry(hartid, arg), must not return
+_secondary_park_forever:
+    csrw  sie, zero
+_secondary_park_loop:
+    wfi
+    j     _secondary_park_loop
+_secondary_wait:
+    ; Clear msip, re-check the mailbox once, then WFI: a release
+    ; racing the clear is seen by the re-check, and a release
+    ; after it re-rings msip and wakes the WFI.
+    li    t0, 0x10001010
+    slli  t1, s0, 3
+    add   t0, t0, t1
+    sd    zero, 0(t0)
+    cache flush, 0(s1)
+    ld    t0, 48(s1)
+    li    t1, 0x0031504d53343646
+    bne   t0, t1, _secondary_wfi
+    ld    t0, 0(s1)
+    li    t1, 2
+    beq   t0, t1, _secondary_poll
+_secondary_wfi:
+    wfi
+    j     _secondary_poll
 
 ; Trap entry: swap to the trap stack via sscratch, save every
 ; general register the Rust dispatcher or its callees may clobber
@@ -193,8 +285,20 @@ f64_csr_read_instret:
 f64_wfi:
     wfi
     ret
+f64_fence:
+    fence
+    ret
+f64_fence_i:
+    fence.i
+    ret
+f64_sfence_vma:
+    sfence.vma
+    ret
 f64_cache_clean:
     cache clean, 0(a0)
+    ret
+f64_cache_invalidate:
+    cache invalidate, 0(a0)
     ret
 f64_cache_flush:
     cache flush, 0(a0)

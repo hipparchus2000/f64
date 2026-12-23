@@ -1,0 +1,80 @@
+// tang_mega_138k.cst.template -- Gowin physical constraints
+// TEMPLATE for Tang Mega 138K (GW5AST-LV138PG484A).
+//
+// *** NO PIN IN THIS FILE IS VERIFIED. ***
+// Every line is commented out and every pin is a TODO.  Do not
+// rename this to .cst and build until each pin, bank voltage
+// and IO standard has been checked against the actual board
+// schematic / Sipeed documentation for the exact board revision
+// in hand, and the result reviewed.  Inventing or copying pins
+// from a different Tang board risks driving outputs into
+// supplies/other chips.
+//
+// Gowin .cst syntax (verify against your Gowin EDA version):
+//   IO_LOC  "port_name" PIN;
+//   IO_PORT "port_name" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+// Bus bits are typically "led_out[0]" etc. -- verify spelling
+// in the tool by importing and checking the pin planner shows
+// every port constrained, none auto-assigned.
+//
+// Bring-up bitstream (tang_mega_bringup_top) needs ONLY the
+// first block.  Leave every other interface unconstrained by
+// using the bring-up top, whose stub pins do not leave the
+// chip -- do not switch to tang_mega_top until its pins are
+// verified, and set unused pins to tri-state/pull-down in the
+// Gowin bitstream options either way.
+
+// ---- bring-up top: clock / reset / UART / LED / controls ----
+// TODO verify oscillator pin + frequency (generic CLK_FREQ_HZ
+//      in tang_mega_top.vhd must match; baud scales with it)
+// IO_LOC  "clk_in" TODO_PIN;
+// IO_PORT "clk_in" IO_TYPE=TODO PULL_MODE=NONE;
+// TODO verify reset button pin, polarity (assumed active low),
+//      and whether it is a dedicated reset or a user button
+// IO_LOC  "rst_n_in" TODO_PIN;
+// IO_PORT "rst_n_in" IO_TYPE=TODO PULL_MODE=TODO;
+// TODO verify UART routing: USB-serial chip vs header pins,
+//      TX/RX direction from FPGA point of view, voltage
+// IO_LOC  "uart_tx" TODO_PIN;
+// IO_PORT "uart_tx" IO_TYPE=TODO PULL_MODE=NONE;
+// IO_LOC  "uart_rx" TODO_PIN;
+// IO_PORT "uart_rx" IO_TYPE=TODO PULL_MODE=TODO;
+// TODO verify LED count (assumed 8), pins, polarity (assumed
+//      active high), series resistors/current
+// IO_LOC  "led_out[0]" TODO_PIN;  // heartbeat
+// IO_LOC  "led_out[1]" TODO_PIN;
+// ... led_out[2..7] TODO
+// TODO verify button/switch count (assumed 4 / 8), pins,
+//      polarity, pull resistors on board
+// IO_LOC  "btn_in[0]" TODO_PIN;
+// ... btn_in[1..3], sw_in[0..7] TODO
+
+// ---- full top only (tang_mega_top), all TODO/UNVERIFIED ----
+// ext_gpio_in/out/oe[31:0]  TODO: header routing? 32 bits?
+//      Tristate buffer per pin belongs here once known.
+// sd_cs_n/sd_sck/sd_mosi/sd_miso/sd_cd_n
+//      TODO: SD socket wiring, voltage, card-detect polarity,
+//      pull-ups on CMD/DAT lines for SPI mode.
+// ps2_kbd_clk/data, ps2_mouse_clk/data (inout)
+//      TODO: does the board route PS/2 at all? Level shifting?
+//      Open-drain behaviour + pull-ups for host TX (not yet
+//      implemented in RTL).
+// hdmi_tmds_clk_p/n, hdmi_tmds_data_p/n[2:0], hdmi_scl/sda,
+// hdmi_hpd
+//      TODO: connector type (HDMI vs DVI), differential pairs,
+//      IO standard (TMDS), DDC level shifting.  DO NOT assign
+//      until a TMDS encoder/serialiser exists in RTL.
+// eth_ref_clk_in, eth_rxd[1:0], eth_crs_dv, eth_txd[1:0],
+// eth_tx_en, eth_mdc, eth_mdio, eth_rst_n, eth_int_n
+//      TODO: PHY part, interface (RMII assumed in RTL port
+//      names -- verify vs RGMII/MII), ref-clock direction.
+// aud_bclk/aud_lrck/aud_sdata
+//      TODO: codec presence/part, I2S pin routing, MCLK need.
+// ddr_ck_p/n, ddr_cke, ddr_cs_n, ddr_ras_n, ddr_cas_n,
+// ddr_we_n, ddr_addr[14:0], ddr_ba[2:0], ddr_dm[1:0],
+// ddr_dq[15:0], ddr_dqs_p/n[1:0]
+//      TODO: DDR part, width, rank, voltage/IO standard,
+//      length-matched groups.  RTL widths are a template only.
+//      These pins will normally come from the Gowin DDR IP
+//      constraint output, not be hand-written here.
+// dbg_halted  TODO: route to a spare LED/header pin if wanted.

@@ -99,8 +99,8 @@
 -- combinational (the core captures bus_rdata at the closing edge);
 -- writes and the PLIC claim gateway update at that same edge, so a
 -- claim load returns the claimed ID and closes the gateway exactly
--- once.  Four harts/contexts are shaped in the map; only hart 0's
--- msip/mtimecmp and PLIC context 0 drive interrupt pins.
+-- once.  Four harts/contexts are shaped in the map; per-hart irq
+-- vectors drive all four harts, legacy pins are hart 0.
 --
 -- mtime ticks every clock (not frozen by sstatus.CFREEZE, which is a
 -- core-counter freeze).  In the golden model it ticks per retired
@@ -136,6 +136,11 @@ entity f64_soc is
     irq_software  : out std_logic;           -- msip[0]
     irq_timer     : out std_logic;           -- mtime >= mtimecmp[0]
     irq_external  : out std_logic;           -- PLIC context 0 candidate
+    -- per-hart vectors for quad top (hart h = bit h); legacy
+    -- pins above remain hart 0 for the single-core TB.
+    irq_software_harts : out std_logic_vector(3 downto 0);
+    irq_timer_harts    : out std_logic_vector(3 downto 0);
+    irq_external_harts : out std_logic_vector(3 downto 0);
     -- GPIO pins
     gpio_in  : in std_logic_vector(31 downto 0);
     gpio_out : out std_logic_vector(31 downto 0);
@@ -638,6 +643,11 @@ begin
              + resize(disp_col_r, 64));
   irq_software <= msip_r(0);
   irq_timer <= '1' when mtime_r >= mtimecmp_r(0) else '0';
+  irq_software_harts <= msip_r;
+  gen_timer_harts : for h in 0 to 3 generate
+    irq_timer_harts(h) <= '1' when mtime_r >= mtimecmp_r(h)
+                          else '0';
+  end generate;
 
   -- Accelerator engines (DECISIONS #35): standalone entities,
   -- register-loaded per job by the sequencer below; their DMA word
@@ -793,6 +803,10 @@ begin
     cand_r <= cand_v;
     if cand_v(0) /= 0 then irq_external <= '1';
     else irq_external <= '0'; end if;
+    for c in 0 to 3 loop
+      if cand_v(c) /= 0 then irq_external_harts(c) <= '1';
+      else irq_external_harts(c) <= '0'; end if;
+    end loop;
 
     rdata_v := (others => '0');
     hit_v := true;

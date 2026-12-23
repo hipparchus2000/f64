@@ -103,8 +103,9 @@ use ieee.numeric_std.all;
 entity f64_core is
   generic (
     RAM_SIZE_BYTES : natural := 262144;  -- see header (#24)
-    RESET_PC : natural := 536870912  -- 0x20000000 boot ROM (#26);
+    RESET_PC : natural := 536870912;  -- 0x20000000 boot ROM (#26);
                                 -- TB passes 0 for RAM-loaded tests
+    HART_ID : natural := 0      -- quad top passes 0..3; hartid CSR
   );
   port (
     clk : in std_logic;
@@ -149,7 +150,18 @@ entity f64_core is
     trace_val1         : out std_logic_vector(127 downto 0);
     trace_mispredict   : out std_logic;
     trace_mispredict_pc : out std_logic_vector(63 downto 0);
-    trace_rob_full     : out std_logic
+    trace_rob_full     : out std_logic;
+    -- quad/coherence bring-up (docs/QUAD-READINESS.md): registered
+    -- store-commit hint for snoop broadcast; snoop invalidate in
+    -- (defaults keep single-core instantiations unchanged);
+    -- dirty-line flush out for the fabric to land in RAM.
+    store_commit_valid : out std_logic;
+    store_commit_addr  : out std_logic_vector(63 downto 0);
+    snoop_valid : in std_logic := '0';
+    snoop_addr  : in std_logic_vector(63 downto 0) := (others => '0');
+    snoop_flush_valid : out std_logic;
+    snoop_flush_addr  : out std_logic_vector(63 downto 0);
+    snoop_flush_data  : out std_logic_vector(255 downto 0)
   );
 end entity f64_core;
 
@@ -308,6 +320,12 @@ architecture rtl of f64_core is
   signal trace_mispredict_r : std_logic := '0';
   signal trace_mispredict_pc_r : u64 := (others => '0');
   signal trace_rob_full_r : std_logic := '0';
+  signal store_commit_valid_r : std_logic := '0';
+  signal store_commit_addr_r : u64 := (others => '0');
+  signal snoop_flush_valid_r : std_logic := '0';
+  signal snoop_flush_addr_r : u64 := (others => '0');
+  signal snoop_flush_data_r : std_logic_vector(255 downto 0)
+    := (others => '0');
 
   -- D-cache data RAM (DECISIONS #36): one synchronous read port
   -- and one write port, arbitrated in the core process.  Index
@@ -2626,6 +2644,14 @@ begin
     variable trace_mispredict_v : boolean := false;
     variable trace_mispredict_pc_v : u64 := (others => '0');
     variable trace_rob_full_v : boolean := false;
+    variable store_commit_valid_v : boolean := false;
+    variable store_commit_addr_v : u64 := (others => '0');
+    variable snoop_flush_valid_v : boolean := false;
+    variable snoop_flush_addr_v : u64 := (others => '0');
+    variable snoop_flush_data_v : std_logic_vector(255 downto 0)
+      := (others => '0');
+    variable snoop_pending_v : boolean := false;
+    variable snoop_pending_addr_v : u64 := (others => '0');
 
     ----------------------------------------------------------------
     -- procedures (access the process variables above)
@@ -3557,7 +3583,7 @@ begin
           when 16#C08# => csr_old := perf_mispred_v; csr_ro := true; csr_sup := false;
           when 16#C09# => csr_old := perf_fetch_bub_v; csr_ro := true; csr_sup := false;
           when 16#C0A# => csr_old := perf_slow_busy_v; csr_ro := true; csr_sup := false;
-          when 16#F14# => csr_old := (others => '0'); csr_ro := true; csr_sup := false;
+          when 16#F14# => csr_old := to_unsigned(HART_ID, 64); csr_ro := true; csr_sup := false;
           when 16#F15# => csr_old := to_unsigned(16#1017#, 64); csr_ro := true; csr_sup := false;
             -- sarch: FP+SIMD+atomics+paging, VLEN 16 (#21)
           when others => csr_known := false;
@@ -3769,6 +3795,8 @@ begin
                       end loop;
                       dc_write(set, way, a_line);
                       dc_dirty_v(set, way) := true;
+                      store_commit_valid_v := true;
+                      store_commit_addr_v := tpa;
                     else
                       a_res := to_unsigned(1, 64);
                     end if;
@@ -3817,6 +3845,8 @@ begin
                     end loop;
                     dc_write(set, way, a_line);
                     dc_dirty_v(set, way) := true;
+                      store_commit_valid_v := true;
+                      store_commit_addr_v := tpa;
                     if res_valid_v
                        and shift_right(tpa, 5)
                            = shift_right(res_line_v, 5) then
@@ -4990,10 +5020,13 @@ begin
         trace_mispredict_v := false; trace_rob_full_v := false;
         trace_valid_r <= "00"; trace_wide_r <= "00";
         trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
+        store_commit_valid_r <= '0'; snoop_flush_valid_r <= '0';
+        snoop_pending_v := false;
 
       elsif halted_v then
         trace_valid_r <= "00"; trace_wide_r <= "00";
         trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
+        store_commit_valid_r <= '0'; snoop_flush_valid_r <= '0';
         dmem_we_r <= '0';
         dmem_re_r <= '0';
         dbg_halted_r <= '1';
@@ -5003,6 +5036,64 @@ begin
       else
         ----------------------------------------------------------
         bc_count_v := 0;
+        store_commit_valid_v := false;
+        snoop_flush_valid_v := false;
+        -- Snoop invalidate (quad bring-up): drop I/D lines for
+        -- the peer/DMA-written line and lose any reservation on
+        -- it.  A dirty D line is exported as a flush for the
+        -- fabric; if a fill/writeback for the same line is in
+        -- flight, defer to a later cycle via snoop_pending_v.
+        if snoop_valid = '1' then
+          snoop_pending_v := true;
+          snoop_pending_addr_v := unsigned(snoop_addr);
+        end if;
+        if snoop_pending_v
+           and not (cstate_v /= C_IDLE
+                    and shift_right(fsm_addr_v, 5)
+                        = shift_right(snoop_pending_addr_v, 5)) then
+          snoop_pending_v := false;
+          if res_valid_v
+             and shift_right(res_line_v, 5)
+                 = shift_right(snoop_pending_addr_v, 5) then
+            res_valid_v := false;
+          end if;
+          for way_i in 0 to 1 loop
+            if ic_valid_v(to_integer(
+                 snoop_pending_addr_v(11 downto 5)), way_i)
+               and ic_tag_v(to_integer(
+                     snoop_pending_addr_v(11 downto 5)), way_i)
+                   = snoop_pending_addr_v(29 downto 12) then
+              ic_valid_v(to_integer(
+                snoop_pending_addr_v(11 downto 5)), way_i) := false;
+            end if;
+            if dc_valid_v(to_integer(
+                 snoop_pending_addr_v(11 downto 5)), way_i)
+               and dc_tag_v(to_integer(
+                     snoop_pending_addr_v(11 downto 5)), way_i)
+                   = snoop_pending_addr_v(29 downto 12) then
+              if dc_dirty_v(to_integer(
+                   snoop_pending_addr_v(11 downto 5)), way_i) then
+                snoop_flush_valid_v := true;
+                snoop_flush_addr_v :=
+                  snoop_pending_addr_v(63 downto 5) & "00000";
+                if dc_bypass_valid_v
+                   and dc_bypass_set_v = to_integer(
+                         snoop_pending_addr_v(11 downto 5))
+                   and dc_bypass_way_v = way_i then
+                  snoop_flush_data_v := dc_bypass_data_v;
+                else
+                  snoop_flush_data_v := dc_ram(
+                    to_integer(snoop_pending_addr_v(11 downto 5))
+                    * 2 + way_i);
+                end if;
+              end if;
+              dc_valid_v(to_integer(
+                snoop_pending_addr_v(11 downto 5)), way_i) := false;
+              dc_dirty_v(to_integer(
+                snoop_pending_addr_v(11 downto 5)), way_i) := false;
+            end if;
+          end loop;
+        end if;
         dc_wr_used_v := false;
         dc_wr_req_v := false;
         -- Synchronous D-cache RAM read: capture the line for
@@ -5231,6 +5322,8 @@ begin
                 end loop;
                 dc_write(set_v, way_v, line_v);
                 dc_dirty_v(set_v, way_v) := true;
+                store_commit_valid_v := true;
+                store_commit_addr_v := e_v.addr;
                 if res_valid_v
                    and shift_right(e_v.addr, 5)
                        = shift_right(res_line_v, 5) then
@@ -5868,6 +5961,15 @@ begin
         trace_mispredict_pc_r <= trace_mispredict_pc_v;
         if trace_rob_full_v then trace_rob_full_r <= '1';
         else trace_rob_full_r <= '0'; end if;
+        if store_commit_valid_v then
+          store_commit_valid_r <= '1';
+        else store_commit_valid_r <= '0'; end if;
+        store_commit_addr_r <= store_commit_addr_v;
+        if snoop_flush_valid_v then
+          snoop_flush_valid_r <= '1';
+        else snoop_flush_valid_r <= '0'; end if;
+        snoop_flush_addr_r <= snoop_flush_addr_v;
+        snoop_flush_data_r <= snoop_flush_data_v;
       end if;
     end if;
   end process core;

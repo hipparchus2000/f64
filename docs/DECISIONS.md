@@ -1942,3 +1942,35 @@ exactly the area/timing cost Gowin place-and-route on the
 Tang Mega 138K must judge, as with #39/#40.  If PnR says
 the second multiplier does not fit the clock, the fallback
 is MUL-only (low 64 bits) on lane B with H forms lane A.
+
+## 42. Quad-core simulation top (23 Dec 2026)
+
+Jeff: "do as much as possible on the fcpu quad core to get
+it ready", without waiting for the Tang Mega board.
+`rtl/quad/f64_quad_top.vhd` replicates f64_core x4
+(HART_ID 0..3, hartid CSR) around one f64_soc, so the
+inference accelerator and blitter (MMIO/PLIC/DMA/command
+rings, c5868ab) are shared, per-hart msip/mtimecmp/PLIC
+irq vectors drive all four harts, secondaries are held in
+reset until boot_release, store-commit/DMA-write snoop
+invalidates broadcast to peers (dirty lines exported as
+flushes for the fabric), and MMIO is round-robin arbitrated
+with a conflict counter (losers dropped; software
+serialises MMIO in this slice).
+
+Verified: TB_QUAD_TOP PASS checks=20 cycles=648
+(tools/run_quad_tb.py): distinct hartids, private stacks,
+mailbox + msip IPI release, turn-sequenced AMO counter = 4,
+shared inference + blitter exact, MMIO conflicts = 0.
+Single-core gate unchanged (harness self-test), coherence
+C1 TB 1712 checks.  Golden model gains hart_id.
+
+Honest limits: not finished MESI coherence (C1 directory
+not wired into L1s; writer must CACHE clean before
+signalling, see docs/QUAD-READINESS.md), cross-hart
+atomics coherent only under the turn/mailbox protocol,
+external RAM multiport combinational in simulation only,
+no LenaOS SMP dispatch yet, no LUT/Fmax/fit claim -- 4x OOO
+on Tang Mega 138K is unproven and probably too big;
+1 OOO + 3 little is the fallback shape.  C2 (stalling
+memory port + MESI L1s) is the next RTL slice.

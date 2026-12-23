@@ -17,19 +17,25 @@ ready in simulation for a first SMP dispatch slice:
 - hello-bsp gate re-run on current golden: exact UART,
   instret 311499.
 
-First LenaOS slice, in order:
-1. Secondary entry in arch/f64: park on BSP mailbox,
-   per-hart stack/tp, hartid-indexed per-CPU block.
-2. Scheduler: work-stealing or pinned queues over the BSP
-   inbox; affinity mask shaped 4 (8 widens the map).
-3. Shootdown caller wired to paging unmap; SFENCE.VMA
-   handler already in BSP protocol.
-4. PLIC source affinity: timer/IPI per hart, device IRQs
-   pinned hart 0 first, accel completion to submitter.
-5. Stop/idle: WFI per hart, clock gating is FPGA work.
+LenaOS dispatch slice landed 23 Dec 2026 (LenaOS
+docs/F64-SMP-DISPATCH.md, master-only mirrored=no):
+shaped-hart enumeration, per-CPU blocks, DispatchBackend
++ affinity dispatch, IPI inbox (JOB_WAKE=1<<4 added here,
+bit-identical both sides), LenaOS-owned mailbox slots
+(field order mirrors BSP; BSP fixed arena 0x30_0000 is
+inside LenaOS's image and must not be used by LenaOS),
+secondary service loop, generation-tagged shootdown
+hooks, scheduler affinity stubs, PLIC/WFI pure planners
+(also added BSP-side: affinity_pick, plic_affinity_plan,
+plic_apply_mask, wfi_allowed, release_allowed).
+Release/PLIC contexts 1..3 gated at WIRED_HARTS=1: no
+msip rung, no shaped MMIO written. Host-thread simulated
+secondaries in LenaOS tests; bsp cargo test 17 passed.
 
-Not done: any of the above in LenaOS itself, multi-hart
-emulator diffing, FPGA.  No LUT/Fmax claim.  Multi-hart
+Not done: wired harts 1..3, boot-shim convergence
+(sp/tp/sscratch/stvec per hart), vendored-BSP re-sync,
+PLIC apply + per-hart tick on secondaries, locking audit,
+multi-hart emulator diffing, FPGA.  No LUT/Fmax claim.  Multi-hart
 golden + dispatch simulation foothold: docs/MULTIHART-GOLDEN.md
 (tools/multihart_golden.py, SC-interleaved; outcome-diff vs
 RTL, not exact-trace).

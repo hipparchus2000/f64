@@ -341,6 +341,14 @@ pub mod ipi_kind {
     /// function table yet. Do not build on it until LenaOS
     /// defines the call protocol.
     pub const CALL: u64 = 1 << 3;
+    /// LenaOS dispatch wake: a job descriptor/range was
+    /// published in the target's per-CPU block before this
+    /// ring (LenaOS smp::IPI_JOB_WAKE, same bit). Level-like:
+    /// handler re-checks its job generation, so coalescing
+    /// with RESCHEDULE is harmless.
+    pub const JOB_WAKE: u64 = 1 << 4;
+    pub const ALL: u64 = RESCHEDULE | TLB_SHOOTDOWN
+        | ACCEL_COMPLETE | CALL | JOB_WAKE;
 }
 
 /// Pure inbox state (host-testable); the static instance plus
@@ -633,6 +641,7 @@ static SHOOTDOWN: ShootdownState = ShootdownState::new();
 static CALL_IPIS: AtomicU64 = AtomicU64::new(0);
 static RESCHEDULE_IPIS: AtomicU64 = AtomicU64::new(0);
 static ACCEL_IPIS: AtomicU64 = AtomicU64::new(0);
+static JOB_WAKE_IPIS: AtomicU64 = AtomicU64::new(0);
 
 pub fn shootdown_generation() -> u64 {
     SHOOTDOWN.generation()
@@ -645,6 +654,9 @@ pub fn reschedule_ipis() -> u64 {
 }
 pub fn accel_ipis() -> u64 {
     ACCEL_IPIS.load(Ordering::Relaxed)
+}
+pub fn job_wake_ipis() -> u64 {
+    JOB_WAKE_IPIS.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,7 +742,112 @@ pub fn handle_ipi(hart: usize) -> u64 {
     if kinds & ipi_kind::CALL != 0 {
         CALL_IPIS.fetch_add(1, Ordering::Relaxed);
     }
+    if kinds & ipi_kind::JOB_WAKE != 0 {
+        JOB_WAKE_IPIS.fetch_add(1, Ordering::Relaxed);
+    }
     kinds
+}
+
+
+// ------------------------------------------------- Dispatch interface
+/// LenaOS dispatch contract helpers (docs/LENAOS-SMP.md).
+/// Pure planners only: they decide, they touch no MMIO.
+/// Applying a plan is gated on WIRED_HARTS / the LenaOS
+/// layout carve (the BSP gate arena at memmap::SMP_ARENA_BASE
+/// sits inside LenaOS's ~77 MiB image, so LenaOS must NOT
+/// use hart_layout/mailbox fixed addresses; it owns its
+/// mailbox slots and secondary stacks in its own statics /
+/// heap carve and only owes this protocol the field order).
+
+/// Affinity mask over shaped harts (bit h = hart h).
+/// 0 = "any" at the LenaOS API boundary; planners treat an
+/// empty sanitised mask as no eligible hart, never as all.
+pub const fn affinity_sanitise(mask: u32, online_mask: u32) -> u32 {
+    let shaped = if MAX_HARTS >= 32 { u32::MAX } else { (1u32 << MAX_HARTS) - 1 };
+    mask & online_mask & shaped
+}
+
+/// Least-loaded eligible hart (ties: lowest id), or None.
+/// `loads[h]` is the caller's run-queue/job counter.
+pub fn affinity_pick(mask: u32, online_mask: u32,
+                     loads: &[u64; MAX_HARTS]) -> Option<usize> {
+    let eligible = affinity_sanitise(mask, online_mask);
+    (0..MAX_HARTS).filter(|h| eligible & (1 << h) != 0)
+        .min_by_key(|&h| (loads[h], h))
+}
+
+/// PLIC source affinity plan: enable mask per context.
+/// Rule (docs/SMP-BSP.md): each source in exactly one
+/// context. Device sources pin to `device_hart` (0 first);
+/// accel completion sources go to the submitting hart;
+/// timer/IPI are per-hart lines, never PLIC sources, so
+/// they do not appear here. Sources >= 32 or a bad hart
+/// are dropped and counted, never truncated into a mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlicAffinityPlan {
+    pub enable: [u32; MAX_HARTS],
+    pub dropped: u32,
+}
+pub fn plic_affinity_plan(device_sources: u32, device_hart: usize,
+                          accel_sources: u32, submitter_hart: usize)
+    -> PlicAffinityPlan
+{
+    let mut plan = PlicAffinityPlan { enable: [0; MAX_HARTS], dropped: 0 };
+    // Source 0 is the PLIC "none" id; enabling it is a bug.
+    let mut place = |sources: u32, hart: usize, plan: &mut PlicAffinityPlan| {
+        if sources & 1 != 0 { plan.dropped += 1; }
+        let sources = sources & !1;
+        if !valid_hart(hart) {
+            plan.dropped += sources.count_ones();
+        } else {
+            // A source already placed stays where it is:
+            // exactly-one-context beats last-writer-wins.
+            let placed: u32 = plan.enable.iter().fold(0, |a, m| a | m);
+            plan.dropped += (sources & placed).count_ones();
+            plan.enable[hart] |= sources & !placed;
+        }
+    };
+    place(device_sources, device_hart, &mut plan);
+    place(accel_sources, submitter_hart, &mut plan);
+    plan
+}
+
+/// Contexts whose enable mask may actually be written:
+/// only wired contexts. Shaped-but-unwired contexts are
+/// reported gated, their MMIO is not touched.
+pub const fn plic_apply_mask(plan: &PlicAffinityPlan, wired_harts: usize) -> u32 {
+    let mut m = 0u32; let mut h = 0;
+    while h < MAX_HARTS {
+        if h < wired_harts && plan.enable[h] != 0 { m |= 1 << h; }
+        h += 1;
+    }
+    m
+}
+
+/// WFI gate: a hart may WFI only when nothing is already
+/// pending for it and it holds no lock another hart may
+/// spin on. WFI with sie.SS/ST/SE set wakes on IPI/timer/
+/// PLIC even with SIE clear; clock gating is FPGA work,
+/// this gate claims no power saving, only no lost wakeup
+/// (caller re-checks after WFI: clear-then-recheck order
+/// in boot.s park loop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WfiGate {
+    pub inbox_kinds: u64,
+    pub job_pending: bool,
+    pub holds_lock: bool,
+    pub sie_wake_lines: u64,
+}
+pub const fn wfi_allowed(g: WfiGate) -> bool {
+    g.inbox_kinds == 0 && !g.job_pending && !g.holds_lock
+        && g.sie_wake_lines != 0
+}
+
+/// Release gate for secondaries: shaped is not wired.
+/// LenaOS bring-up must refuse (not ring msip into shaped
+/// MMIO and claim a start) until wired_harts covers it.
+pub const fn release_allowed(hart: usize, wired_harts: usize) -> bool {
+    hart != 0 && hart < MAX_HARTS && hart < wired_harts
 }
 
 // ------------------------------------------------- Secondary boot mailbox
@@ -1316,5 +1433,48 @@ mod tests {
     fn mailbox_slot_layout_matches_boot_asm() {
         assert_eq!(core::mem::size_of::<MailboxSlot>(), MAILBOX_BYTES);
         assert_eq!(core::mem::align_of::<MailboxSlot>(), 64);
+    }
+
+    #[test]
+    fn dispatch_affinity_plic_wfi_gates() {
+        // Affinity: sanitise to online+shaped, least-loaded pick.
+        assert_eq!(affinity_sanitise(0b1111_1111, 0b0101), 0b0101);
+        assert_eq!(affinity_sanitise(0, 0b1111), 0);
+        let loads = [5u64, 1, 1, 9];
+        assert_eq!(affinity_pick(0b1111, 0b1111, &loads), Some(1));
+        assert_eq!(affinity_pick(0b1000, 0b0111, &loads), None);
+        assert_eq!(affinity_pick(0, 0b1111, &loads), None);
+        // PLIC: device pinned hart0, accel to submitter,
+        // exactly one context, source 0 + duplicates dropped.
+        let plan = plic_affinity_plan(0b1010, 0, 0b1100_0000_0000, 2);
+        assert_eq!(plan.enable[0], 0b1010);
+        assert_eq!(plan.enable[2], 0b1100_0000_0000);
+        assert_eq!(plan.dropped, 0);
+        let dup = plic_affinity_plan(0b011, 0, 0b010, 1);
+        assert_eq!(dup.enable[0], 0b010);
+        assert_eq!(dup.enable[1], 0);
+        assert_eq!(dup.dropped, 2); // source0 + duplicate
+        let bad = plic_affinity_plan(0b110, 9, 0, 0);
+        assert_eq!(bad.dropped, 2);
+        assert_eq!(bad.enable, [0; MAX_HARTS]);
+        // Apply gate: shaped != wired.
+        assert_eq!(plic_apply_mask(&plan, 1), 0b0001);
+        assert_eq!(plic_apply_mask(&plan, 4), 0b0101);
+        assert_eq!(plic_apply_mask(&plan, 0), 0);
+        // WFI gate truth table (boundaries).
+        let idle = WfiGate { inbox_kinds: 0, job_pending: false,
+                             holds_lock: false, sie_wake_lines: 2 };
+        assert!(wfi_allowed(idle));
+        assert!(!wfi_allowed(WfiGate { inbox_kinds: ipi_kind::JOB_WAKE, ..idle }));
+        assert!(!wfi_allowed(WfiGate { job_pending: true, ..idle }));
+        assert!(!wfi_allowed(WfiGate { holds_lock: true, ..idle }));
+        assert!(!wfi_allowed(WfiGate { sie_wake_lines: 0, ..idle }));
+        // Release gate: hart0 never, unwired never.
+        assert!(!release_allowed(0, 4));
+        assert!(!release_allowed(1, WIRED_HARTS));
+        assert!(release_allowed(1, 2));
+        assert!(!release_allowed(MAX_HARTS, 99));
+        assert_eq!(ipi_kind::JOB_WAKE, 1 << 4);
+        assert_eq!(ipi_kind::ALL.count_ones(), 5);
     }
 }

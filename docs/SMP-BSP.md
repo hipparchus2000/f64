@@ -81,7 +81,7 @@ neighbouring register).
   per-hart RAM inbox published (Release) before the `msip`
   store; sends coalesce. Kinds: `RESCHEDULE`, `TLB_SHOOTDOWN`,
   `ACCEL_COMPLETE`, `CALL` (counted placeholder, no function
-  table yet). The trap dispatcher clears `msip` *before*
+  table yet), `JOB_WAKE` (1<<4, LenaOS dispatch publish wake). The trap dispatcher clears `msip` *before*
   draining the inbox, so a racing send re-rings and no message
   is lost.
 - Locks: `smp::SpinLock<T>` / `SpinLockRaw` (test-and-set on

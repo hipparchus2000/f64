@@ -25,7 +25,9 @@ entity f64_quad_top is
   generic (
     RAM_SIZE_BYTES : natural := 262144;
     CLK_FREQ_HZ : natural := 100_000_000;
-    RESET_PC       : natural := 0
+    RESET_PC       : natural := 0;
+    N_HARTS        : natural range 1 to 4 := 4; -- fallback shapes
+    INCLUDE_ACCEL  : boolean := true
   );
   port (
     clk : in std_logic;
@@ -97,7 +99,17 @@ entity f64_quad_top is
     dma_we_o    : out std_logic;
     dma_req_o   : out std_logic;
     dma_rdata_i : in  std_logic_vector(31 downto 0);
-    dma_ack_i   : in  std_logic
+    dma_ack_i   : in  std_logic;
+    -- Pre-Gowin wait-state memory: per-hart ready (default all
+    -- ready preserves combinational simulation RAM) and the
+    -- external beat each hart is holding this cycle.  Delaying
+    -- a fill delays coh_install_ack, so directory ownership is
+    -- held until installation; snoops may cancel a fill beat.
+    mem_ready_i : in std_logic_vector(3 downto 0) := "1111";
+    mem_req_valid_o : out std_logic_vector(3 downto 0);
+    mem_req_write_o : out std_logic_vector(3 downto 0);
+    mem_req_imem_o  : out std_logic_vector(3 downto 0);
+    dbg_irq_o : out std_logic_vector(11 downto 0)  -- sw/timer/ext
   );
 end entity f64_quad_top;
 
@@ -173,6 +185,7 @@ begin
     dbg_snoop_addr_o(64*h+63 downto 64*h) <= snoop_addr(h);
   end generate;
   mmio_conflicts_o <= std_logic_vector(conflicts_r);
+  dbg_irq_o <= irq_ext & irq_timer & irq_sw;
   soc_rdata_o <= soc_bus_rdata;
   mmio_grant_o <= std_logic_vector(to_unsigned(mmio_grant, 2));
   snoop_flush_valid_o <= flush_valid;
@@ -181,6 +194,7 @@ begin
     signal rst_h : std_logic;
   begin
     rst_h <= rst or not boot_release_i(h);
+    gen_core : if h < N_HARTS generate
     core : entity work.f64_core
       generic map (
         RAM_SIZE_BYTES => RAM_SIZE_BYTES,
@@ -225,9 +239,38 @@ begin
         coh_grant_state => coh_grant_state,
         mmio_req_o => mmio_core_req(h),
         mmio_grant_i => mmio_core_grant(h),
+        mem_ready_i => mem_ready_i(h),
+        mem_req_valid_o => mem_req_valid_o(h),
+        mem_req_write_o => mem_req_write_o(h),
+        mem_req_imem_o => mem_req_imem_o(h),
         snoop_flush_valid => flush_valid(h),
         snoop_flush_addr => flush_addr(h),
         snoop_flush_data => flush_data(h));
+    else generate
+      -- Absent hart: never requests, never a directory sharer,
+      -- halted.  Synthesis removes the core entirely.
+      imem_addr(h) <= (others => '0');
+      dmem_addr(h) <= (others => '0');
+      dmem_wdata(h) <= (others => '0');
+      dmem_we(h) <= '0'; dmem_re(h) <= '0';
+      dmem_size(h) <= (others => '0');
+      dbg_pc_o(64*h+63 downto 64*h) <= (others => '0');
+      halted_o(h) <= '1';
+      dbg_cause_o(64*h+63 downto 64*h) <= (others => '0');
+      store_commit_valid(h) <= '0';
+      store_commit_addr(h) <= (others => '0');
+      snoop_ack(h) <= '0';
+      coh_req(h) <= '0'; coh_req_write(h) <= '0';
+      coh_req_addr(h) <= (others => '0');
+      coh_req_id(h) <= '0'; coh_install_ack(h) <= '0';
+      mmio_core_req(h) <= '0';
+      mem_req_valid_o(h) <= '0';
+      mem_req_write_o(h) <= '0';
+      mem_req_imem_o(h) <= '0';
+      flush_valid(h) <= '0';
+      flush_addr(h) <= (others => '0');
+      flush_data(h) <= (others => '0');
+    end generate;
     imem_addr_o(64*h+63 downto 64*h)   <= imem_addr(h);
     dmem_addr_o(64*h+63 downto 64*h)   <= dmem_addr(h);
     dmem_wdata_o(64*h+63 downto 64*h)  <= dmem_wdata(h);
@@ -568,7 +611,8 @@ begin
 
   soc : entity work.f64_soc
     generic map (RAM_SIZE_BYTES => RAM_SIZE_BYTES,
-                   CLK_FREQ_HZ => CLK_FREQ_HZ)
+                   CLK_FREQ_HZ => CLK_FREQ_HZ,
+                   INCLUDE_ACCEL => INCLUDE_ACCEL)
     port map (
       clk => clk, rst => rst,
       bus_addr => soc_bus_addr, bus_wdata => soc_bus_wdata,

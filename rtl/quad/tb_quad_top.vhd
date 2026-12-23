@@ -14,7 +14,8 @@ entity tb_quad_top is
   generic (PROG_FILE : string := "quad_prog.hex";
            MAX_CYCLES : natural := 300000;
            RELEASE_ALL : boolean := true;
-           COH_TRACE : boolean := false);
+           COH_TRACE : boolean := false;
+           MEM_WAIT_CYCLES : natural := 0);
 end entity;
 
 architecture sim of tb_quad_top is
@@ -76,6 +77,11 @@ architecture sim of tb_quad_top is
   signal dma_addr : std_logic_vector(63 downto 0) := (others => '0');
   signal dma_wdata, dma_rdata : std_logic_vector(31 downto 0) := (others => '0');
   signal dma_we, dma_req, dma_ack : std_logic := '0';
+  signal mem_ready, mem_req_valid, mem_req_write, mem_req_imem
+    : std_logic_vector(3 downto 0) := (others => '0');
+  type wait_arr is array (0 to 3) of natural;
+  signal mem_wait_r : wait_arr := (others => 0);
+  signal dma_wait_r : natural := 0;
   signal done : boolean := false;
 begin
   dut : entity work.f64_quad_top
@@ -126,7 +132,37 @@ begin
       aud_len_o => aud_len,
       dma_addr_o => dma_addr, dma_wdata_o => dma_wdata,
       dma_we_o => dma_we, dma_req_o => dma_req,
-      dma_rdata_i => dma_rdata, dma_ack_i => dma_ack);
+      dma_rdata_i => dma_rdata, dma_ack_i => dma_ack,
+      mem_ready_i => mem_ready,
+      mem_req_valid_o => mem_req_valid,
+      mem_req_write_o => mem_req_write,
+      mem_req_imem_o => mem_req_imem);
+  -- Wait-state model: RAM beats held MEM_WAIT_CYCLES, MMIO beats
+  -- ready immediately (grant lock serialises them).  RAM writes
+  -- and DMA writes land only in the ready/ack cycle.
+  gen_ready : for h in 0 to 3 generate
+    signal req_addr_h : std_logic_vector(63 downto 0);
+  begin
+    req_addr_h <= imem_addr(h*64+63 downto h*64)
+      when mem_req_imem(h) = '1'
+      else dmem_addr(h*64+63 downto h*64);
+    mem_ready(h) <= '1' when mem_req_valid(h) = '0'
+      or unsigned(req_addr_h) >= RAM_BYTES
+      or mem_wait_r(h) >= MEM_WAIT_CYCLES else '0';
+  end generate;
+  wait_proc : process(clk)
+  begin
+    if rising_edge(clk) then
+      for h in 0 to 3 loop
+        if rst = '1' or mem_req_valid(h) = '0'
+           or mem_ready(h) = '1' then
+          mem_wait_r(h) <= 0;
+        else
+          mem_wait_r(h) <= mem_wait_r(h) + 1;
+        end if;
+      end loop;
+    end if;
+  end process;
   rom_fetch_addr <= imem_addr(63 downto 0);
 
   reads : process(imem_addr, dmem_addr, mmio_grant, soc_rdata,
@@ -182,12 +218,19 @@ begin
     variable sz : natural;
   begin
     if rising_edge(clk) then
-      dma_ack <= dma_req;
+      if rst = '1' or dma_req = '0' then
+        dma_ack <= '0'; dma_wait_r <= 0;
+      elsif dma_wait_r >= MEM_WAIT_CYCLES then
+        dma_ack <= '1'; dma_wait_r <= 0;
+      else
+        dma_ack <= '0'; dma_wait_r <= dma_wait_r + 1;
+      end if;
       for h in 0 to 3 loop
         a := unsigned(dmem_addr(h*64+63 downto h*64));
         sz := to_integer(unsigned(
           dmem_size(h*4+3 downto h*4)));
-        if dmem_we(h) = '1' and a < RAM_BYTES then
+        if dmem_we(h) = '1' and mem_ready(h) = '1'
+           and a < RAM_BYTES then
           for i in 0 to 7 loop
             if i < sz and to_integer(a)+i < RAM_BYTES then
               ram.write_byte(to_integer(a)+i,
@@ -207,7 +250,7 @@ begin
           end if;
         end if;
       end loop;
-      if dma_req = '1' and dma_we = '1'
+      if dma_ack = '1' and dma_req = '1' and dma_we = '1'
          and unsigned(dma_addr) <= RAM_BYTES - 4 then
         for i in 0 to 3 loop
           ram.write_byte(to_integer(unsigned(dma_addr))+i,

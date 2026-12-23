@@ -37,8 +37,7 @@ begin
                  HEARTBEAT_CYCLES => 50)
     port map (clk_in => clk, rst_n_in => rst_n,
               uart_tx => uart_tx, uart_rx => uart_rx,
-              led_out => led, btn_in => (others => '0'),
-              sw_in => (others => '0'));
+              led_out => led, btn_in => (others => '0'));
 
   ps2_dut : entity work.tang_ps2_rx
     generic map (TIMEOUT_CYCLES => 200)

@@ -16,34 +16,41 @@ hardware claim exists yet.
   pass-through to the SoC controller, real PS/2 RX decoder,
   labelled inactive stubs for HDMI TMDS, Ethernet RMII, DDR
   (template widths), audio I2S, PS/2 TX, PLL.
-- Optional core+SoC configuration wired as `tb_f64.vhd` wires
-  them, with small combinational-read on-chip RAM — a fit
-  experiment, not a bootable board image.
-- `.cst`/`.sdc` templates: **every pin TODO, none verified**;
-  no pin numbers were invented.
-- Verified: `python3 rtl/tang_mega/check_tang_mega.py` PASS
-  (GHDL analysis incl. core/SoC port maps, TB banner/
-  heartbeat/echo/PS2, GHDL `--synth` of bring-up top).
-  Core config not GHDL-synthesised (346 MB netlist/timeout
-  history in `rtl/SYNTHESIS.md`).
+- `tang_mega_single_top`: single OOO + SoC, wait-state
+  arbitrated memory (rtl/memory/: round-robin arbiter +
+  BRAM backend, held-beat protocol), accel gated by
+  INCLUDE_ACCEL, 256KiB BRAM. Boot ROM prints banner +
+  SD fallback in simulation (byte-exact TB).
+- `tang_mega_multi_top`: N_HARTS=1/2/4 OOO fallback shapes,
+  same arbiter (hart clients + DMA), snoop-flush landing
+  through backend wide port. Hart0 boots, BOOT_RELEASE mask.
+- Board research (docs/TANG-MEGA-BOARD-RESEARCH.md): clk
+  V22 50MHz, rst AA13, UART U15/V14, PMOD LEDs, SD 1-bit,
+  HDMI TX, audio I2S, DDR3 pins proved from Sipeed sources;
+  Ethernet NEO pins unknown (Pro is RGMII, not RMII).
+  Minimal proved .cst/.sdc + Gowin build.tcl in
+  rtl/tang_mega/gowin/. Checklist: docs/BOARD-DAY.md.
+- Interface blocks rtl/interfaces/: TMDS encoder, I2S TX,
+  RMII shim + async FIFO, DDR3 controller skeleton (no PHY/
+  calibration claim), all TB + GHDL generic synth PASS.
+- Verified: check_tang_mega.py PASS (bring-up, single and
+  multi boot TBs byte-exact UART, GHDL synth bring-up/
+  arbiter/BRAM); arbiter TB 320 checks; quad coherence
+  under wait states PASS. Core config not GHDL-synthesised
+  (346 MB netlist/timeout, rtl/SYNTHESIS.md).
 
 ## The gates that matter
 
 1. Board facts/pinout/oscillator/voltages from the actual
    board revision — blocks all constraints.
 2. Bring-up bitstream on hardware (SRAM first).
-3. PLL + SoC `mtime` frequency fix (ticks per clk, reports
-   10 MHz).
-4. **Core memory interface**: combinational imem/dmem, no
-   wait-state handshake — BRAM/DDR need a core adapter gated
-   by trace-diff. This is the main hardware gate.
-5. Single-core Gowin fit/timing — the first real LUT/Fmax
-   numbers; everything before is estimate only.
-6. SD real card, HDMI (incl. widening the 1-byte/clock
-   scanout port; 720p60 XRGB ≈ 221 MB/s), Ethernet PHY shim,
-   audio.
-7. Quad: coherence/L2, PLIC contexts harts 1–3, SMP, then
-   fit. Estimate only: 4× OOO likely exceeds the 138K-LUT
-   class before SoC/interconnect; fallbacks are 1 OOO + 3
-   little (little core not yet designed), 2× OOO, core-shrink
-   generics (not yet present), or single-core on this board.
+3. PLL if clk_sys target differs from 50MHz oscillator.
+   SoC mtime prescaled to 10MHz (done, C2).
+4. Single-core Gowin fit/timing — first real LUT/Fmax.
+   Wait-state memory adapter is done and trace-diffed
+   (mem_ready handshake, arbiter, BRAM backend).
+5. SD real card (SPI mapping/schematic), DDR3 Gowin IP
+   behind arbiter, HDMI serialiser, Ethernet after
+   schematic, audio PA_EN polarity.
+6. Multi fit: 2xOOO then 4xOOO tops exist; 1+3 little
+   needs a little core (not designed, fallback only).

@@ -25,6 +25,10 @@ Performance notes (simulation cycles, not MHz):
   a fit question, not an architecture change: same
   coherence port, N instances.
 
+Update 23 Dec pre-Gowin: tang_mega_single_top (1 OOO) and
+tang_mega_multi_top (N_HARTS=1/2/4) exist with arbitrated
+wait-state BRAM, boot-tested in GHDL. Little core still not
+designed (fallback only if 2xOOO does not fit).
 Recommendation: bring the board up single-OOO, measure
-real LUT/Fmax, then add little cores before a second OOO.
+real LUT/Fmax, then try 2xOOO, then little cores if needed.
 Decision is Jeff's once PnR numbers exist.

@@ -98,6 +98,9 @@ def ghdl_path():
     return shutil.which("ghdl") or "ghdl"
 
 
+MEM_WAIT_CYCLES = 0  # --mem-wait: held beats per external access
+
+
 class Ghdl:
     """Compile core+TB once, run many programs against the elaboration."""
 
@@ -140,10 +143,13 @@ class Ghdl:
             for frame in eth_rx_frames for i, b in enumerate(frame)))
         cmd = [ghdl_path(), "-r", "--std=08", f"--workdir={self.build}",
                "tb_f64", f"-gPROG_FILE={prog}", f"-gINPUT_FILE={inp}",
-               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles}",
+               f"-gOUTPUT_FILE={out}", f"-gMAX_CYCLES={max_cycles * (1 + MEM_WAIT_CYCLES)}",
                f"-gPS2_KBD_FILE={kbd}", f"-gPS2_MOUSE_FILE={mouse}",
                f"-gSD_FILE={sd}", f"-gETH_RX_FILE={eth}"]
-        for key, value in (generics or {}).items():
+        generics = dict(generics or {})
+        if MEM_WAIT_CYCLES:
+            generics.setdefault("MEM_WAIT_CYCLES", MEM_WAIT_CYCLES)
+        for key, value in generics.items():
             cmd.append(f"-g{key}={value}")
         cmd.append("--ieee-asserts=disable")
         trace = self.build / "f64_commit_trace.txt"
@@ -4923,9 +4929,15 @@ def main(argv=None):
                     help="reset PC = boot ROM 0x20000000 (#26)")
     ap.add_argument("--sd-hex-file",
                     help="initial SD card bytes (2 hex digits/line)")
+    ap.add_argument("--mem-wait", type=int, default=0,
+                    help="hold each external memory beat N cycles "
+                         "(wait-state trace-diff; timer-sensitive "
+                         "programs may legitimately diverge)")
     ap.add_argument("--ext-irq-cycle", type=int, default=-1,
                     help="assert irq_external from this cycle (TB hook)")
     args = ap.parse_args(argv)
+    global MEM_WAIT_CYCLES
+    MEM_WAIT_CYCLES = args.mem_wait
 
     if args.self_test:
         return run_self_test(n_random=args.random, only=args.only,

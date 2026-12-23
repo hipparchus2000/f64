@@ -174,7 +174,18 @@ entity f64_core is
     coh_grant_valid : in std_logic := '0';
     coh_grant_state : in std_logic_vector(1 downto 0) := "01";
     mmio_req_o    : out std_logic;
-    mmio_grant_i  : in std_logic := '1'
+    mmio_grant_i  : in std_logic := '1';
+    -- Pre-Gowin wait-state memory handshake.  Default ready='1'
+    -- preserves every existing combinational-memory top.  When
+    -- ready='0', the current I/D fill, writeback or serial MMIO
+    -- beat is held (address/data stable) and does not advance or
+    -- commit; cache hits and non-memory work continue.  The
+    -- req_* outputs identify the external beat driven this cycle
+    -- (DFILL reads have dmem_re='0' in the legacy protocol).
+    mem_ready_i   : in std_logic := '1';
+    mem_req_valid_o : out std_logic;
+    mem_req_write_o : out std_logic;
+    mem_req_imem_o  : out std_logic
   );
 end entity f64_core;
 
@@ -318,6 +329,8 @@ architecture rtl of f64_core is
   signal dmem_we_r    : std_logic := '0';
   signal dmem_re_r    : std_logic := '0';
   signal dmem_size_r  : std_logic_vector(3 downto 0) := x"8";
+  signal mem_req_valid_r, mem_req_write_r, mem_req_imem_r
+    : std_logic := '0';
   signal dbg_pc_r     : std_logic_vector(63 downto 0) := (others => '0');
   signal dbg_halted_r : std_logic := '0';
   signal dbg_cause_r  : std_logic_vector(63 downto 0) := (others => '0');
@@ -2287,6 +2300,9 @@ begin
   dmem_we    <= dmem_we_r;
   dmem_re    <= dmem_re_r;
   dmem_size  <= dmem_size_r;
+  mem_req_valid_o <= mem_req_valid_r;
+  mem_req_write_o <= mem_req_write_r;
+  mem_req_imem_o  <= mem_req_imem_r;
   dbg_pc     <= dbg_pc_r;
   dbg_halted <= dbg_halted_r;
   dbg_cause  <= dbg_cause_r;
@@ -5217,6 +5233,8 @@ begin
         dmem_addr_r <= (others => '0');
         dmem_wdata_r <= (others => '0');
         dmem_we_r <= '0'; dmem_re_r <= '0'; dmem_size_r <= x"8";
+        mem_req_valid_r <= '0'; mem_req_write_r <= '0';
+        mem_req_imem_r <= '0';
         dbg_pc_r <= std_logic_vector(to_unsigned(RESET_PC, 64));
         dbg_halted_r <= '0';
         dbg_cause_r <= (others => '0');
@@ -5236,6 +5254,8 @@ begin
         trace_valid_r <= "00"; trace_wide_r <= "00";
         trace_mispredict_r <= '0'; trace_rob_full_r <= '0';
         store_commit_valid_r <= '0';
+        mem_req_valid_r <= '0'; mem_req_write_r <= '0';
+        mem_req_imem_r <= '0';
         snoop_flush_valid_v := false; snoop_ack_v := false;
         coh_process_snoop;
         if snoop_flush_valid_v then
@@ -5287,7 +5307,9 @@ begin
         -- combinational backing data is valid now.  Other phases
         -- below still run: a fill blocks only the memory port.
         ----------------------------------------------------------
-        if cstate_v = C_IFILL then
+        if mem_ready_i = '0' then
+          null;  -- hold fill/writeback beat; see mem_ready_i port
+        elsif cstate_v = C_IFILL then
           line_v := fill_line_v;
           for i in 0 to 3 loop
             line_v(beat_v * 32 + i * 8 + 7 downto beat_v * 32 + i * 8)
@@ -5356,7 +5378,7 @@ begin
         -- cycle.  The UART side effect happens at this edge in the
         -- SoC; the load result is captured and broadcast now.
         ----------------------------------------------------------
-        if mmio_inflight_v then
+        if mmio_inflight_v and mem_ready_i = '1' then
           e_v := rob_v(rob_head_v);
           if e_v.is_load then
             raw_v := unsigned(dmem_rdata);
@@ -5461,6 +5483,8 @@ begin
               exit;   -- serialising ops commit alone / stall / trap
             elsif not e_v.done then
               exit;
+            elsif e_v.mmio and mmio_inflight_v then
+              exit;   -- wait-state MMIO beat held; do not reissue
             elsif e_v.mmio and cstate_v /= C_IDLE then
               exit;   -- memory port busy with a fill; retry
             elsif e_v.mmio and COHERENT and mmio_grant_i = '0' then
@@ -6133,7 +6157,14 @@ begin
                                   beat_v * 64 + i * 8), 8));
           end loop;
         end if;
+        mem_req_valid_r <= '0'; mem_req_write_r <= '0';
+        mem_req_imem_r <= '0';
+        if cstate_v = C_IFILL then
+          mem_req_valid_r <= '1'; mem_req_imem_r <= '1';
+        end if;
         if mmio_inflight_v then
+          mem_req_valid_r <= '1'; mem_req_imem_r <= '0';
+          if mmio_we_v then mem_req_write_r <= '1'; end if;
           port_owner_v := 1;
           dmem_addr_r <= std_logic_vector(mmio_addr_v);
           dmem_wdata_r <= std_logic_vector(mmio_wdata_v);
@@ -6144,12 +6175,14 @@ begin
             dmem_we_r <= '0'; dmem_re_r <= '1';
           end if;
         elsif cstate_v = C_DWB or cstate_v = C_CWB then
+          mem_req_valid_r <= '1'; mem_req_write_r <= '1';
           port_owner_v := 2;
           dmem_addr_r <= std_logic_vector(
             wb_addr_v + to_unsigned(beat_v * 8, 64));
           dmem_wdata_r <= chunk_v;
           dmem_we_r <= '1'; dmem_re_r <= '0'; dmem_size_r <= x"8";
         elsif cstate_v = C_DFILL then
+          mem_req_valid_r <= '1'; mem_req_write_r <= '0';
           port_owner_v := 3;
           dmem_addr_r <= std_logic_vector(
             fsm_addr_v + to_unsigned(beat_v * 8, 64));

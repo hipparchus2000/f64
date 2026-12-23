@@ -45,6 +45,8 @@ SIM_BIN = Path.home() / "workspace/tools/ghdl/root/usr/bin"
 LOCAL_LIB = Path.home() / "workspace/tools/synth/root/usr/lib/x86_64-linux-gnu"
 
 TANG_FILES = [
+    ROOT / "rtl/memory/f64_mem_arbiter.vhd",
+    ROOT / "rtl/memory/f64_bram_backend.vhd",
     HERE / "tang_uart.vhd",
     HERE / "tang_ps2_rx.vhd",
     HERE / "tang_mega_top.vhd",
@@ -55,6 +57,8 @@ FULL_FILES = [
     ROOT / "rtl/blitter/f64_blitter.vhd",
     ROOT / "rtl/f64_soc.vhd",
     ROOT / "rtl/f64_core.vhd",
+    ROOT / "rtl/quad/f64_quad_arbiter.vhd",
+    ROOT / "rtl/quad/f64_quad_top.vhd",
 ]
 
 
@@ -103,7 +107,9 @@ def main():
         # 1. Analyse bring-up RTL + TB, run TB.
         good, _ = run([ghdl_sim, "-a", "--std=08", f"--workdir={work}",
                        *FULL_FILES, *TANG_FILES,
-                       HERE / "tb_tang_mega.vhd"], env)
+                       HERE / "tb_tang_mega.vhd",
+                       HERE / "tb_tang_single.vhd",
+                       HERE / "tb_tang_multi.vhd"], env)
         ok &= good
         if good:
             good, _ = run([ghdl_sim, "-r", "--std=08",
@@ -111,6 +117,18 @@ def main():
                            "--stop-time=5ms"],
                           env, expect="TB_TANG_MEGA PASS")
             print("TB", "PASS" if good else "FAIL")
+            ok &= good
+            good, _ = run([ghdl_sim, "-r", "--std=08",
+                           f"--workdir={work}", "tb_tang_single",
+                           "--stop-time=50ms"],
+                          env, expect="TB_TANG_SINGLE PASS")
+            print("SINGLE TB", "PASS" if good else "FAIL")
+            ok &= good
+            good, _ = run([ghdl_sim, "-r", "--std=08",
+                           f"--workdir={work}", "tb_tang_multi",
+                           "--stop-time=50ms"],
+                          env, expect="TB_TANG_MULTI PASS")
+            print("MULTI TB", "PASS" if good else "FAIL")
             ok &= good
             # 2. GHDL --synth on the bring-up top only.  Source
             # files include core/SoC because direct entity
@@ -132,6 +150,20 @@ def main():
                   f"{'PASS' if good else 'FAIL'} "
                   f"(netlist {len(netlist)} bytes; not a LUT count)")
             ok &= good
+            # 3. GHDL --synth memory channel (arbiter+BRAM) and
+            # analyse-only single-OOO top (core synth is the
+            # known 346 MB / timeout case; Gowin decides fit).
+            for top in ("f64_mem_arbiter", "f64_bram_backend"):
+                good, out = run(
+                    [ghdl_synth, "--synth", "--std=08",
+                     f"--workdir={synth_work}",
+                     "--out=verilog", *FULL_FILES, *TANG_FILES,
+                     "-e", top], env)
+                good = good and "module" in out
+                print(f"GHDL --synth {top} "
+                      f"{'PASS' if good else 'FAIL'} "
+                      f"(generic netlist; not a LUT count)")
+                ok &= good
     print("TANG MEGA CHECK", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

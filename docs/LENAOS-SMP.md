@@ -29,4 +29,7 @@ First LenaOS slice, in order:
 5. Stop/idle: WFI per hart, clock gating is FPGA work.
 
 Not done: any of the above in LenaOS itself, multi-hart
-golden/emulator diffing, FPGA.  No LUT/Fmax claim.
+emulator diffing, FPGA.  No LUT/Fmax claim.  Multi-hart
+golden + dispatch simulation foothold: docs/MULTIHART-GOLDEN.md
+(tools/multihart_golden.py, SC-interleaved; outcome-diff vs
+RTL, not exact-trace).

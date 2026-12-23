@@ -121,8 +121,11 @@ entity f64_soc is
                                 -- place of a CSD parse (DECISIONS #19)
     RAM_SIZE_BYTES : natural := 262144; -- configured RAM (#24);
                                 -- DDR SIZE / boot-ROM +0x48 report it
-    CLK_FREQ_HZ : natural := 100_000_000  -- clk rate; mtime
+    CLK_FREQ_HZ : natural := 100_000_000; -- clk rate; mtime
                                 -- prescaled to MTIME_FREQ_HZ
+    INCLUDE_ACCEL : boolean := true  -- false: inference/blitter
+                                -- engines omitted (board fit trial);
+                                -- CAPS=0, jobs error-complete code 6
   );
   port (
     clk : in std_logic;
@@ -657,6 +660,7 @@ begin
   -- Accelerator engines (DECISIONS #35): standalone entities,
   -- register-loaded per job by the sequencer below; their DMA word
   -- ports are clients 0/1 of the shared arbiter, ring fetchers 2/3.
+  gen_accel : if INCLUDE_ACCEL generate
   inf_engine : entity work.f64_inference
     port map (
       clk => clk, rst => rst,
@@ -677,6 +681,16 @@ begin
       mem_we => eng_mem_we(1), mem_wdata => eng_mem_wdata(1),
       mem_rdata => unsigned(dma_rdata), mem_ack => eng_mem_ack(1),
       irq => eng_irq(1), busy_o => eng_busy(1), done_o => eng_done(1));
+  else generate
+    eng_reg_rdata <= (others => (others => '0'));
+    eng_mem_addr  <= (others => (others => '0'));
+    eng_mem_wdata <= (others => (others => '0'));
+    eng_mem_req   <= "00";
+    eng_mem_we    <= "00";
+    eng_irq       <= "00";
+    eng_busy      <= "00";
+    eng_done      <= "00";
+  end generate;
 
   dma_client_req <= ring_req_r(1) & ring_req_r(0)
                     & eng_mem_req(1) & eng_mem_req(0);
@@ -1038,7 +1052,12 @@ begin
       case acc_off_v is
         when 16#00# => rdata_v := resize(acc_ctrl_r(acc_dev_v), 64);
         when 16#08# => rdata_v := resize(acc_st_v, 64);
-        when 16#80# => rdata_v := x"0100004000010001";  -- CAPS
+        when 16#80# =>
+          if INCLUDE_ACCEL then
+            rdata_v := x"0100004000010001";  -- CAPS
+          else
+            rdata_v := (others => '0');     -- absent
+          end if;
         when 16#88# => rdata_v := acc_ring_base_r(acc_dev_v);
         when 16#90# => rdata_v := resize(acc_ring_size_r(acc_dev_v), 64);
         when 16#98# => rdata_v := resize(acc_head_r(acc_dev_v), 64);
@@ -1169,6 +1188,7 @@ begin
                       to_integer(acc_regs_r(1, 8)(1 downto 0)),
                       RAM_SIZE_BYTES);
                   end if;
+                  if not INCLUDE_ACCEL then err_v := 6; end if;
                   if err_v /= 0 then
                     acc_done_r(dev_v) <= '1';
                     acc_error_r(dev_v) <= '1';
@@ -1257,7 +1277,13 @@ begin
                  and acc_kick_r(dev) = '1'
                  and acc_ctrl_r(dev)(2) = '1'
                  and acc_head_r(dev) /= acc_tail_r(dev) then
-                if not ring_cfg_ok(acc_ring_base_r(dev),
+                if not INCLUDE_ACCEL then
+                  acc_done_r(dev) <= '1';
+                  acc_error_r(dev) <= '1';
+                  acc_err_r(dev) <= to_unsigned(6, 8);
+                  acc_errors_r(dev) <= acc_errors_r(dev) + 1;
+                  acc_kick_r(dev) <= '0';
+                elsif not ring_cfg_ok(acc_ring_base_r(dev),
                                    acc_ring_size_r(dev),
                                    RAM_SIZE_BYTES) then
                   acc_done_r(dev) <= '1';

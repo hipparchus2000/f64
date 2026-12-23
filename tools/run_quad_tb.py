@@ -226,6 +226,7 @@ def main():
                             f"--workdir={td}", "tb_quad_top",
                             f"-gMAX_CYCLES={max_cycles}",
                             "-gCOH_TRACE=" + os.environ.get("QUAD_COH_TRACE","false"),
+                            "-gMEM_WAIT_CYCLES=" + os.environ.get("QUAD_MEM_WAIT","0"),
                             "--stop-time=5ms", "--ieee-asserts=disable"],
                            capture_output=True, text=True, cwd=td,
                            timeout=600)

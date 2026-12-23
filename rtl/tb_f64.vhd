@@ -73,7 +73,8 @@ entity tb_f64 is
     RESET_PC       : natural := 0;  -- 536870912 = boot ROM (#26)
     SD_FILE        : string := "sd.hex";
     ETH_RX_FILE    : string := "eth_rx.hex";
-    ETH_LINK_UP    : natural := 1
+    ETH_LINK_UP    : natural := 1;
+    MEM_WAIT_CYCLES : natural := 0  -- >0: hold each core beat
   );
 end entity tb_f64;
 
@@ -184,6 +185,11 @@ architecture sim of tb_f64 is
     : std_logic_vector(63 downto 0) := (others => '0');
   signal imem_data : std_logic_vector(31 downto 0) := (others => '0');
   signal dmem_we, dmem_re : std_logic := '0';
+  signal mem_ready_s, mem_req_valid_s, mem_req_write_s,
+         mem_req_imem_s : std_logic := '0';
+  signal eff_we_s, eff_re_s : std_logic := '0';
+  signal mem_wait_r : natural := 0;
+  signal dma_wait_r : natural := 0;
   signal dmem_size : std_logic_vector(3 downto 0) := (others => '0');
   signal dbg_pc, dbg_cause, dbg_reg_data
     : std_logic_vector(63 downto 0) := (others => '0');
@@ -375,8 +381,31 @@ begin
       trace_val0 => trace_val0_s, trace_val1 => trace_val1_s,
       trace_mispredict => trace_mispredict_s,
       trace_mispredict_pc => trace_mispredict_pc_s,
-      trace_rob_full => trace_rob_full_s
+      trace_rob_full => trace_rob_full_s,
+      mem_ready_i => mem_ready_s,
+      mem_req_valid_o => mem_req_valid_s,
+      mem_req_write_o => mem_req_write_s,
+      mem_req_imem_o => mem_req_imem_s
     );
+
+  -- Wait-state model: ready after MEM_WAIT_CYCLES held cycles.
+  -- Side effects (SoC bus, RAM/UART write, RX consume) are gated
+  -- to the ready cycle so a held beat acts exactly once.
+  mem_ready_s <= '1' when mem_req_valid_s = '0'
+                   or mem_wait_r >= MEM_WAIT_CYCLES else '0';
+  eff_we_s <= dmem_we and mem_ready_s;
+  eff_re_s <= dmem_re and mem_ready_s;
+  mem_wait_proc : process(clk)
+  begin
+    if rising_edge(clk) then
+      if rst = '1' or mem_req_valid_s = '0'
+         or mem_ready_s = '1' then
+        mem_wait_r <= 0;
+      else
+        mem_wait_r <= mem_wait_r + 1;
+      end if;
+    end if;
+  end process;
 
   -- Commit-trace file writer (see header).  Falling-edge sample:
   -- trace ports are registered on the rising edge, so they are
@@ -430,7 +459,7 @@ begin
     port map (
       clk => clk, rst => rst,
       bus_addr => dmem_addr, bus_wdata => dmem_wdata,
-      bus_we => dmem_we, bus_re => dmem_re, bus_size => dmem_size,
+      bus_we => eff_we_s, bus_re => eff_re_s, bus_size => dmem_size,
       bus_rdata => soc_rdata, bus_hit => soc_hit,
       uart_rx_ready => uart_rx_ready,
       irq_software => soc_irq_sw, irq_timer => soc_irq_timer,
@@ -465,7 +494,18 @@ begin
   -- cycle (the engine/ring handshake), read data combinational.
   dma_ack_reg : process(clk)
   begin
-    if rising_edge(clk) then dma_ack_s <= dma_req_s; end if;
+    if rising_edge(clk) then
+      if rst = '1' or dma_req_s = '0' then
+        dma_ack_s <= '0';
+        dma_wait_r <= 0;
+      elsif dma_wait_r >= MEM_WAIT_CYCLES then
+        dma_ack_s <= '1';
+        dma_wait_r <= 0;
+      else
+        dma_ack_s <= '0';
+        dma_wait_r <= dma_wait_r + 1;
+      end if;
+    end if;
   end process;
   dma_read : process(dma_addr_s, ram_version_r)
     variable a : unsigned(63 downto 0);
@@ -857,7 +897,7 @@ begin
       else
         a := unsigned(dmem_addr);
         sz := to_integer(unsigned(dmem_size));
-        if dmem_we = '1' then
+        if eff_we_s = '1' then
           if a = UART_DATA then
             if tx_count_r < MAX_IO then
               tx_mem.write_byte(tx_count_r, dmem_wdata(7 downto 0));
@@ -875,7 +915,7 @@ begin
             ram_version_r <= ram_version_r + 1;
           end if;
         end if;
-        if dma_req_s = '1' and dma_we_s = '1'
+        if dma_ack_s = '1' and dma_req_s = '1' and dma_we_s = '1'
            and unsigned(dma_addr_s) + 4 <= RAM_SIZE then
           for i in 0 to 3 loop
             ram_mem.write_byte(
@@ -884,7 +924,7 @@ begin
           end loop;
           ram_version_r <= ram_version_r + 1;
         end if;
-        if dmem_re = '1' and a = UART_DATA and rx_idx_r < rx_count_r then
+        if eff_re_s = '1' and a = UART_DATA and rx_idx_r < rx_count_r then
           rx_idx_r <= rx_idx_r + 1;                  -- consume RX byte
         end if;
         -- PS/2 injection: one byte per cycle per port after reset.

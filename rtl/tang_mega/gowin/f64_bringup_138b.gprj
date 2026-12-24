@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE gowin-fpga-project>
+<Project>
+    <Template>FPGA</Template>
+    <Version>5</Version>
+    <!-- F64 Tang Mega bring-up (no core): top tang_bringup_standalone.
+         Device version B provisional until board marking read.
+         Top/options not stored in .gprj: source options_bringup.tcl
+         in IDE Tcl console, then Run All. -->
+    <Device name="GW5AST-138B" pn="GW5AST-LV138PG484AC1/I0">gw5ast138b-011</Device>
+    <FileList>
+        <File path="../tang_uart.vhd" type="file.vhdl" enable="1"/>
+        <File path="../tang_bringup_standalone.vhd" type="file.vhdl" enable="1"/>
+        <File path="tang_mega_minimal.cst" type="file.cst" enable="1"/>
+        <File path="tang_mega_minimal.sdc" type="file.sdc" enable="1"/>
+    </FileList>
+</Project>

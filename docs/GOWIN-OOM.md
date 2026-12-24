@@ -122,3 +122,29 @@ d. Gowin options to try before (c), if the IDE exposes them:
    synthesis effort/memory options and FSM/RAM inference
    pragmas per the 1.9.11.03 docs — check the manual rather
    than guessing option names in Tcl.
+
+## Run 24 Dec 2026 (SDC fix + IDE .gprj route)
+
+SDC brace fix pushed to feature/gowin-oom (0a73d2a). The
+build_*.tcl create_project route fails in the IDE Tcl console
+with PJ0002 "No target device in this project" (device_version
+applied, pn empty), so IDE project files were added:
+f64_bringup_138b.gprj / f64_single_138b.gprj + options_*.tcl
+(device B provisional, GW5AST-LV138PG484AC1/I0). Open .gprj,
+source options, Run All. Gowin closed between runs.
+
+Bring-up: synthesis + PnR + bitstream PASS. Logic 525/138240
+(487 LUT, 38 ALU), registers 362, CLS 349, BSRAM/DSP 0,
+clk_in Fmax 130.943 MHz vs 50 constraint, setup/hold TNS
+0.000, 0 violated endpoints, .fs 34,690,867 bytes, PR1014
+clock-routing warning only. SDC TA2000 gone. Not programmed.
+
+Single-OOO: synthesis OOM again, SP00019 in f64_core(rtl)
+after ~21 s of processing. Discriminators: dc_ram AND
+ic_data_v both RAM-extracted (suspect 5 dead); the three
+variable-slice warnings (4007/4058/5539) are gone; remaining
+warnings 40x EX4149 to_integer overflow notes in f64_soc
+plus 1x EX1998 undriven acc_stage_r bit. So suspect 1
+(giant clocked process, variable record arrays) stands.
+Next: ladder (b) shrink-for-fit diagnostic generics, then
+(c) decomposition, per above. No LUT/Fmax/fit claim.

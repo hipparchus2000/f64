@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE gowin-fpga-project>
+<Project>
+    <Template>FPGA</Template>
+    <Version>5</Version>
+    <!-- F64 Tang Mega single-OOO, minimal file list (no quad).
+         Top tang_mega_single_top. Device version B provisional
+         until board marking read. Top/options not stored in
+         .gprj: source options_single.tcl in IDE Tcl console,
+         then Run All. -->
+    <Device name="GW5AST-138B" pn="GW5AST-LV138PG484AC1/I0">gw5ast138b-011</Device>
+    <FileList>
+        <File path="../../f64_bootrom_pkg.vhd" type="file.vhdl" enable="1"/>
+        <File path="../../inference/f64_inference.vhd" type="file.vhdl" enable="1"/>
+        <File path="../../blitter/f64_blitter.vhd" type="file.vhdl" enable="1"/>
+        <File path="../../f64_soc.vhd" type="file.vhdl" enable="1"/>
+        <File path="../../f64_core.vhd" type="file.vhdl" enable="1"/>
+        <File path="../../memory/f64_mem_arbiter.vhd" type="file.vhdl" enable="1"/>
+        <File path="../../memory/f64_bram_backend.vhd" type="file.vhdl" enable="1"/>
+        <File path="../tang_uart.vhd" type="file.vhdl" enable="1"/>
+        <File path="../tang_ps2_rx.vhd" type="file.vhdl" enable="1"/>
+        <File path="../tang_mega_top.vhd" type="file.vhdl" enable="1"/>
+        <File path="../tang_mega_single_top.vhd" type="file.vhdl" enable="1"/>
+        <File path="tang_mega_minimal.cst" type="file.cst" enable="1"/>
+        <File path="tang_mega_minimal.sdc" type="file.sdc" enable="1"/>
+    </FileList>
+</Project>

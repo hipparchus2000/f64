@@ -13,7 +13,7 @@ without Gowin PnR on the named part and a board test.
 
 | File | What |
 |---|---|
-| `tang_mega_top.vhd` | Full skeleton top + `tang_mega_bringup_top` (safe minimal pin set). Clock/reset, heartbeat LED, GPIO map, SD SPI pass-through, PS/2 RX, HDMI/Ethernet/DDR/audio stubs, optional `f64_core`+`f64_soc` wiring mirroring `tb_f64.vhd`. |
+| `tang_mega_top.vhd` | Full skeleton top (wrappers split one-per-file 24 Dec 2026: `tang_mega_bringup_top.vhd`, `tang_mega_single_top.vhd`, `tang_mega_multi_top.vhd`; no-core fallback `tang_bringup_standalone.vhd` + `gowin/build_bringup.tcl`, minimal single `gowin/build_single.tcl` — see `docs/GOWIN-OOM.md`). Clock/reset, heartbeat LED, GPIO map, SD SPI pass-through, PS/2 RX, HDMI/Ethernet/DDR/audio stubs, optional `f64_core`+`f64_soc` wiring mirroring `tb_f64.vhd`. |
 | `tang_uart.vhd` | 8N1 UART + 16-byte TX/RX FIFOs reproducing the 0x10000000/8 MMIO semantics (simulation keeps the queue in the TB). |
 | `tang_ps2_rx.vhd` | PS/2 device→host byte receiver (odd-parity check, stall timeout) feeding the SoC's byte-pulse inputs. Host TX is a stub. |
 | `tb_tang_mega.vhd` | TB: reset, heartbeat, UART banner/echo, PS/2 good/bad-parity. |

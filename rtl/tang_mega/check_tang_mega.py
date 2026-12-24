@@ -50,6 +50,10 @@ TANG_FILES = [
     HERE / "tang_uart.vhd",
     HERE / "tang_ps2_rx.vhd",
     HERE / "tang_mega_top.vhd",
+    HERE / "tang_mega_bringup_top.vhd",
+    HERE / "tang_mega_single_top.vhd",
+    HERE / "tang_mega_multi_top.vhd",
+    HERE / "tang_bringup_standalone.vhd",
 ]
 FULL_FILES = [
     ROOT / "rtl/f64_bootrom_pkg.vhd",
@@ -109,7 +113,8 @@ def main():
                        *FULL_FILES, *TANG_FILES,
                        HERE / "tb_tang_mega.vhd",
                        HERE / "tb_tang_single.vhd",
-                       HERE / "tb_tang_multi.vhd"], env)
+                       HERE / "tb_tang_multi.vhd",
+                       HERE / "tb_bringup_standalone.vhd"], env)
         ok &= good
         if good:
             good, _ = run([ghdl_sim, "-r", "--std=08",
@@ -129,6 +134,14 @@ def main():
                            "--stop-time=50ms"],
                           env, expect="TB_TANG_MULTI PASS")
             print("MULTI TB", "PASS" if good else "FAIL")
+            ok &= good
+            good, _ = run([ghdl_sim, "-r", "--std=08",
+                           f"--workdir={work}",
+                           "tb_bringup_standalone",
+                           "--stop-time=5ms"],
+                          env, expect="TB_BRINGUP_STANDALONE PASS")
+            print("BRINGUP STANDALONE TB",
+                  "PASS" if good else "FAIL")
             ok &= good
             # 2. GHDL --synth on the bring-up top only.  Source
             # files include core/SoC because direct entity
@@ -164,6 +177,20 @@ def main():
                       f"{'PASS' if good else 'FAIL'} "
                       f"(generic netlist; not a LUT count)")
                 ok &= good
+            # 4. Standalone bring-up pack self-containment:
+            # GHDL --synth with ONLY tang_uart + the standalone
+            # top (the exact Gowin build_bringup.tcl file list).
+            good, out = run(
+                [ghdl_synth, "--synth", "--std=08",
+                 f"--workdir={synth_work}",
+                 "--out=verilog",
+                 HERE / "tang_uart.vhd",
+                 HERE / "tang_bringup_standalone.vhd",
+                 "-e", "tang_bringup_standalone"], env)
+            good = good and "module" in out
+            print(f"GHDL --synth tang_bringup_standalone (2 files) "
+                  f"{'PASS' if good else 'FAIL'}")
+            ok &= good
     print("TANG MEGA CHECK", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

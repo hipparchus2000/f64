@@ -30,6 +30,9 @@ foreach f {
   rtl/tang_mega/tang_uart.vhd
   rtl/tang_mega/tang_ps2_rx.vhd
   rtl/tang_mega/tang_mega_top.vhd
+  rtl/tang_mega/tang_mega_bringup_top.vhd
+  rtl/tang_mega/tang_mega_single_top.vhd
+  rtl/tang_mega/tang_mega_multi_top.vhd
 } { add_file "$root/$f" }
 add_file "$here/tang_mega_minimal.cst"
 add_file "$here/tang_mega_minimal.sdc"

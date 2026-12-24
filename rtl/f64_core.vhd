@@ -16,7 +16,9 @@
 -- yet board-ready; timing closure has not been attempted.
 -- Dynamic slice reads are written as shift+resize throughout:
 -- GHDL 4.1 --synth crashes (CONSTRAINT_ERROR) on
--- v((off+i)*8+7 downto (off+i)*8) reads; writes are fine.
+-- v((off+i)*8+7 downto (off+i)*8) reads; the three dynamic
+-- slice writes got the same shift/mask treatment 24 Dec 2026
+-- (Gowin OOM slice, docs/GOWIN-OOM.md).
 --
 -- Microarchitecture (see rtl/README.md for the full description):
 --   * Fetch 2/cycle into an 8-entry fetch queue, predicted by a
@@ -321,6 +323,55 @@ architecture rtl of f64_core is
   constant FQ_N  : natural := 8;
   constant BTB_N : natural := 64;
   constant PHT_N : natural := 512;
+
+  -- Gowin OOM slice (24 Dec 2026): synthesis-friendly forms for
+  -- constructs Gowin Education 1.9.11.03 warned on / may expand
+  -- pathologically.  Semantics identical; see docs/GOWIN-OOM.md.
+  -- rob_wrap replaces "(x) mod ROB_N" (96 is not a power of two,
+  -- so mod is a divider, replicated at every unrolled loop site).
+  -- Every call site has x < 2*ROB_N (head/tail <= 95 plus a loop
+  -- index <= 95, a count <= 96, or +1), so one conditional
+  -- subtract is exact.
+  function rob_wrap(x : natural) return natural is
+  begin
+    if x >= ROB_N then return x - ROB_N; else return x; end if;
+  end function;
+
+  -- x mod m where m is a power of two (lanes 2..16, ebits
+  -- 8..64) and x < 128: a mask, not a variable divider.
+  function mod_pow2(x : natural; m : natural) return natural is
+  begin
+    return to_integer(to_unsigned(x, 7) and to_unsigned(m - 1, 7));
+  end function;
+
+  -- Merge up to 16 data bytes into a 256-bit cache line at byte
+  -- offset off, honouring size and per-byte mask.  Shift/mask
+  -- form of the old variable part-select writes
+  --   line((off+i)*8+7 downto (off+i)*8) := data(i*8+7 downto i*8)
+  -- which Gowin warned on (lines 4007/4058/5539 pre-slice) --
+  -- the same treatment dynamic slice *reads* got in DECISIONS
+  -- #33 for GHDL.  Bytes that would fall past the line end are
+  -- dropped by the shift; the old form was out-of-range there
+  -- (alignment rules already keep accesses inside the line).
+  function merge_line(line : std_logic_vector(255 downto 0);
+                      off  : natural;
+                      data : u128;
+                      size : natural;
+                      mask : unsigned(15 downto 0))
+    return std_logic_vector is
+    variable m  : unsigned(255 downto 0) := (others => '0');
+    variable sm : unsigned(255 downto 0);
+  begin
+    for i in 0 to 15 loop
+      if i < size and mask(i) = '1' then
+        m(i * 8 + 7 downto i * 8) := x"FF";
+      end if;
+    end loop;
+    sm := shift_left(m, off * 8);
+    return std_logic_vector(
+      (unsigned(line) and not sm)
+      or (shift_left(resize(data, 256), off * 8) and sm));
+  end function;
 
   -- registered outputs (driven by the clocked process)
   signal imem_addr_r  : std_logic_vector(63 downto 0) := (others => '0');
@@ -1569,12 +1620,11 @@ architecture rtl of f64_core is
     r.result := res_in;
     r.flags := flags_in;
     case w is
-      when 0 => ebits := 8;
-      when 1 => ebits := 16;
-      when 2 | 4 => ebits := 32;
-      when others => ebits := 64;
+      when 0 => ebits := 8;  lanes := 16;
+      when 1 => ebits := 16; lanes := 8;
+      when 2 | 4 => ebits := 32; lanes := 4;
+      when others => ebits := 64; lanes := 2;
     end case;
-    lanes := 128 / ebits;
     fmt := w - 4;
 
     if op = 16#3A# and (o = 11 or o = 12) then       -- VCMP -> kd
@@ -1672,7 +1722,7 @@ architecture rtl of f64_core is
         elem := lane_u(a, 0, ebits);
       else
         elem := lane_u(a,
-                  to_integer(unsigned(instr(13 downto 10))) mod lanes,
+                  mod_pow2(to_integer(unsigned(instr(13 downto 10))), lanes),
                   ebits);
       end if;
         if i < lanes and kmask(i) = '1' then
@@ -1709,8 +1759,8 @@ architecture rtl of f64_core is
         r.result := res;
         return r;
       else                                           -- shift-imm
-        sh := to_integer(unsigned(instr(14 downto 10)))
-              mod ebits;
+        sh := mod_pow2(to_integer(unsigned(instr(14 downto 10))),
+                       ebits);
           if i < lanes and kmask(i) = '1' then
             x := lane_u(a, i, ebits);
             if o = 1 then
@@ -1774,13 +1824,13 @@ architecture rtl of f64_core is
             when 7 => elem := x xor y;
             when 8 =>
               elem := shift_left(x,
-                        to_integer(y(5 downto 0)) mod ebits);
+                        mod_pow2(to_integer(y(5 downto 0)), ebits));
             when 9 =>
               elem := shift_right(x,
-                        to_integer(y(5 downto 0)) mod ebits);
+                        mod_pow2(to_integer(y(5 downto 0)), ebits));
             when 10 =>
               sv := shift_right(sx,
-                      to_integer(y(5 downto 0)) mod ebits);
+                      mod_pow2(to_integer(y(5 downto 0)), ebits));
               elem := unsigned(sv(63 downto 0));
             when 15 =>                               -- VFMA
               fa := fp_flush(fp_parse(fmt, fp_box(fmt, x)), ftz);
@@ -2762,7 +2812,7 @@ begin
       krat_valid_v := (others => false);
       for i in 0 to ROB_N - 1 loop
         if i < rob_count_v then
-          idx := (rob_head_v + i) mod ROB_N;
+          idx := rob_wrap(rob_head_v + i);
           if rob_v(idx).write_rd and rob_v(idx).rd /= 0 then
             rat_valid_v(rob_v(idx).rd) := true;
             rat_tag_v(rob_v(idx).rd) := idx;
@@ -2813,12 +2863,12 @@ begin
       for i in 0 to ROB_N - 1 loop
         if i < rob_count_v
            and not seq_lt(keep_seq,
-                          rob_v((rob_head_v + i) mod ROB_N).seq) then
+                          rob_v(rob_wrap(rob_head_v + i)).seq) then
           n := i + 1;
         end if;
       end loop;
       rob_count_v := n;
-      rob_tail_v := (rob_head_v + n) mod ROB_N;
+      rob_tail_v := rob_wrap(rob_head_v + n);
       for i in 0 to IQ_N - 1 loop
         if iq_v(i).valid and seq_lt(keep_seq, iq_v(i).seq) then
           iq_v(i).valid := false;
@@ -2862,7 +2912,7 @@ begin
       serial_in_rob_v := false;
       for i in 0 to ROB_N - 1 loop
         if i < rob_count_v
-           and rob_v((rob_head_v + i) mod ROB_N).serial then
+           and rob_v(rob_wrap(rob_head_v + i)).serial then
           serial_in_rob_v := true;
         end if;
       end loop;
@@ -3435,7 +3485,7 @@ begin
         lsq_v(e.lsq).valid := false;
       end if;
       rob_v(rob_head_v).valid := false;
-      rob_head_v := (rob_head_v + 1) mod ROB_N;
+      rob_head_v := rob_wrap(rob_head_v + 1);
       rob_count_v := rob_count_v - 1;
       instret_v := instret_v + 1;
     end procedure;
@@ -4000,15 +4050,10 @@ begin
                     res_valid_v := false;  -- any SC consumes it
                     if a_success then
                       a_res := (others => '0');
-                      for i in 0 to 7 loop
-                        if i < a_size then
-                          a_line((to_integer(tpa(4 downto 0)) + i) * 8 + 7
-                                 downto
-                                 (to_integer(tpa(4 downto 0)) + i) * 8)
-                            := std_logic_vector(
-                                 a_src(i * 8 + 7 downto i * 8));
-                        end if;
-                      end loop;
+                      a_line := merge_line(
+                        a_line, to_integer(tpa(4 downto 0)),
+                        resize(a_src, 128), a_size,
+                        (others => '1'));
                       dc_write(set, way, a_line);
                       dc_dirty_v(set, way) := true;
                       dc_mesi_v(set, way) := 3; coh_installed;
@@ -4051,15 +4096,9 @@ begin
                     else
                       a_res := a_old;
                     end if;
-                    for i in 0 to 7 loop
-                      if i < a_size then
-                        a_line((to_integer(tpa(4 downto 0)) + i) * 8 + 7
-                               downto
-                               (to_integer(tpa(4 downto 0)) + i) * 8)
-                          := std_logic_vector(
-                               a_new(i * 8 + 7 downto i * 8));
-                      end if;
-                    end loop;
+                    a_line := merge_line(
+                      a_line, to_integer(tpa(4 downto 0)),
+                      resize(a_new, 128), a_size, (others => '1'));
                     dc_write(set, way, a_line);
                     dc_dirty_v(set, way) := true;
                     dc_mesi_v(set, way) := 3; coh_installed;
@@ -4803,11 +4842,11 @@ begin
             -- addresses are known, so overlap is decidable here.
             for oi in 0 to ROB_N - 1 loop
               if oi < rob_count_v
-                 and seq_lt(rob_v((rob_head_v + oi) mod ROB_N).seq,
+                 and seq_lt(rob_v(rob_wrap(rob_head_v + oi)).seq,
                             e.seq)
-                 and rob_v((rob_head_v + oi) mod ROB_N).is_store
-                 and rob_v((rob_head_v + oi) mod ROB_N).lsq >= 0 then
-                lsq_e := lsq_v(rob_v((rob_head_v + oi) mod ROB_N).lsq);
+                 and rob_v(rob_wrap(rob_head_v + oi)).is_store
+                 and rob_v(rob_wrap(rob_head_v + oi)).lsq >= 0 then
+                lsq_e := lsq_v(rob_v(rob_wrap(rob_head_v + oi)).lsq);
                 if lsq_e.addr + 15 >= addr
                    and lsq_e.addr <= addr + 15 then
                   fwd_diff := to_integer(signed(
@@ -5531,16 +5570,12 @@ begin
                 end if;
                 if way_v = 0 then dc_lru_v(set_v) := 1;
                 else dc_lru_v(set_v) := 0; end if;
-                for i in 0 to 15 loop
-                  if i < e_v.size and e_v.lsq >= 0
-                     and lsq_v(e_v.lsq).mask(i) = '1' then
-                    line_v((to_integer(e_v.addr(4 downto 0)) + i) * 8 + 7
-                           downto
-                           (to_integer(e_v.addr(4 downto 0)) + i) * 8)
-                      := std_logic_vector(
-                           lsq_v(e_v.lsq).data(i * 8 + 7 downto i * 8));
-                  end if;
-                end loop;
+                if e_v.lsq >= 0 then
+                  line_v := merge_line(
+                    line_v, to_integer(e_v.addr(4 downto 0)),
+                    lsq_v(e_v.lsq).data, e_v.size,
+                    lsq_v(e_v.lsq).mask);
+                end if;
                 dc_write(set_v, way_v, line_v);
                 dc_dirty_v(set_v, way_v) := true;
                 dc_mesi_v(set_v, way_v) := 3; coh_installed;
@@ -5619,14 +5654,10 @@ begin
                 -- correct-direction branch keeps the result.
                 for oi in 0 to ROB_N - 1 loop
                   if oi < rob_count_v
-                     and seq_lt(rob_v((rob_head_v + oi)
-                                      mod ROB_N).seq, e_v.seq)
-                     and (rob_v((rob_head_v + oi)
-                                mod ROB_N).is_load
-                          or rob_v((rob_head_v + oi)
-                                   mod ROB_N).is_cond)
-                     and not rob_v((rob_head_v + oi)
-                                   mod ROB_N).done then
+                     and seq_lt(rob_v(rob_wrap(rob_head_v + oi)).seq, e_v.seq)
+                     and (rob_v(rob_wrap(rob_head_v + oi)).is_load
+                          or rob_v(rob_wrap(rob_head_v + oi)).is_cond)
+                     and not rob_v(rob_wrap(rob_head_v + oi)).done then
                     ready_v := false;
                   end if;
                 end loop;
@@ -5981,7 +6012,7 @@ begin
             krat_valid_v(e_v.rd) := true;
             krat_tag_v(e_v.rd) := rob_tail_v;
           end if;
-          rob_tail_v := (rob_tail_v + 1) mod ROB_N;
+          rob_tail_v := rob_wrap(rob_tail_v + 1);
           rob_count_v := rob_count_v + 1;
           -- pop fetch queue head
           for i in 0 to FQ_N - 2 loop

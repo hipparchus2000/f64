@@ -106,3 +106,18 @@ shared 1.5-CPU box) — netlist completion and any LUT/FF/BRAM/
 Fmax figures await Gowin PnR for the ordered Tang Mega 138K
 (GW5AST-LV138PG484A), which needs Jeff.  ROB/IQ/LSQ and tag
 arrays remain variable arrays.
+
+## Update 24 Dec 2026 (Gowin OOM slice, feature/gowin-oom)
+
+Gowin Education 1.9.11.03 on Jeff's 16 GiB PC OOMs (SP00019,
+~16 s) compiling f64_core(rtl) for the single-OOO Tang top —
+front-end elaboration, not fit; GHDL --synth does not OOM.
+Full investigation, evidence-ranked suspects and the fix
+ladder: docs/GOWIN-OOM.md.  Applied semantics-preserving
+fixes: merge_line shift/mask for the three warned dynamic
+slice writes, rob_wrap for mod-96, mod_pow2 masks in
+vec_step, wrapper tops split one-per-file, minimal-file
+build_single.tcl (no quad), and a two-file no-core bring-up
+pack (tang_bringup_standalone + build_bringup.tcl).
+Harness SELF-TEST PASS (101 directed + randomised) and
+check_tang_mega.py PASS.  Gowin re-run is Jeff's/parent's.

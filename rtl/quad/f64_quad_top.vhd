@@ -109,7 +109,28 @@ entity f64_quad_top is
     mem_req_valid_o : out std_logic_vector(3 downto 0);
     mem_req_write_o : out std_logic_vector(3 downto 0);
     mem_req_imem_o  : out std_logic_vector(3 downto 0);
-    dbg_irq_o : out std_logic_vector(11 downto 0)  -- sw/timer/ext
+    dbg_irq_o : out std_logic_vector(11 downto 0);  -- sw/timer/ext
+    -- Exact multi-hart trace diffing (tools/multihart_diff.py):
+    -- per-hart registered commit trace, hart h slots at bits
+    -- [2h+1:2h] (valid/wide), PC [128h+127:128h] (slot1 high),
+    -- rd [16h+15:16h] (signed 8-bit per slot), value
+    -- [256h+255:256h] (128-bit per slot); registered
+    -- store-commit hint per hart; debug register read port
+    -- (5-bit addr per hart, default 0 keeps other tops
+    -- unchanged).  Pure pass-through of core debug ports:
+    -- no architectural behaviour change.
+    trace_valid_o : out std_logic_vector(7 downto 0);
+    trace_wide_o  : out std_logic_vector(7 downto 0);
+    trace_pc_o    : out std_logic_vector(511 downto 0);
+    trace_rd_o    : out std_logic_vector(63 downto 0);
+    trace_val_o   : out std_logic_vector(1023 downto 0);
+    store_commit_valid_o : out std_logic_vector(3 downto 0);
+    store_commit_addr_o  : out std_logic_vector(255 downto 0);
+    dbg_coh_install_ack_o : out std_logic_vector(3 downto 0);
+    dbg_coh_req_id_o : out std_logic_vector(3 downto 0);
+    dbg_reg_addr_i : in std_logic_vector(19 downto 0)
+      := (others => '0');
+    dbg_reg_data_o : out std_logic_vector(255 downto 0)
   );
 end entity f64_quad_top;
 
@@ -125,6 +146,17 @@ architecture rtl of f64_quad_top is
   signal dmem_size  : slv32_arr4 := (others => (others => '0'));
   signal store_commit_valid : std_logic_vector(3 downto 0) := (others => '0');
   signal store_commit_addr  : slv64_arr4 := (others => (others => '0'));
+  type slv128_arr4 is array (0 to 3) of std_logic_vector(127 downto 0);
+  type slv8_arr4 is array (0 to 3) of std_logic_vector(7 downto 0);
+  signal trace_valid_s, trace_wide_s
+    : std_logic_vector(7 downto 0) := (others => '0');
+  signal trace_pc0_s, trace_pc1_s : slv64_arr4
+    := (others => (others => '0'));
+  signal trace_rd0_s, trace_rd1_s : slv8_arr4
+    := (others => (others => '0'));
+  signal trace_val0_s, trace_val1_s : slv128_arr4
+    := (others => (others => '0'));
+  signal dbg_reg_data_s : slv64_arr4 := (others => (others => '0'));
   signal snoop_valid : std_logic_vector(3 downto 0) := (others => '0');
   signal snoop_addr  : slv64_arr4 := (others => (others => '0'));
   signal flush_valid : std_logic_vector(3 downto 0) := (others => '0');
@@ -176,6 +208,8 @@ begin
   soc_dma_ack <= dma_ack_i and dma_granted_r;
   mmio_stalls_o <= std_logic_vector(stalls_r);
   dbg_coh_req_o <= coh_req; dbg_coh_grant_o <= coh_grant;
+  dbg_coh_install_ack_o <= coh_install_ack;
+  dbg_coh_req_id_o <= coh_req_id;
   dbg_snoop_valid_o <= snoop_valid; dbg_snoop_ack_o <= snoop_ack;
   dbg_mmio_req_o <= mmio_core_req; dbg_mmio_grant_o <= mmio_core_grant;
   dbg_coh_state_o <= coh_state_r;
@@ -215,13 +249,16 @@ begin
         dbg_pc => dbg_pc_o(64*h+63 downto 64*h),
         dbg_halted => halted_o(h),
         dbg_cause => dbg_cause_o(64*h+63 downto 64*h),
-        dbg_reg_addr => "00000", dbg_reg_data => open,
+        dbg_reg_addr => dbg_reg_addr_i(5*h+4 downto 5*h),
+        dbg_reg_data => dbg_reg_data_s(h),
         dbg_icache_hits => open, dbg_icache_misses => open,
         dbg_dcache_hits => open, dbg_dcache_misses => open,
-        trace_valid => open, trace_wide => open,
-        trace_pc0 => open, trace_pc1 => open,
-        trace_rd0 => open, trace_rd1 => open,
-        trace_val0 => open, trace_val1 => open,
+        trace_valid => trace_valid_s(2*h+1 downto 2*h),
+        trace_wide => trace_wide_s(2*h+1 downto 2*h),
+        trace_pc0 => trace_pc0_s(h), trace_pc1 => trace_pc1_s(h),
+        trace_rd0 => trace_rd0_s(h), trace_rd1 => trace_rd1_s(h),
+        trace_val0 => trace_val0_s(h),
+        trace_val1 => trace_val1_s(h),
         trace_mispredict => open, trace_mispredict_pc => open,
         trace_rob_full => open,
         store_commit_valid => store_commit_valid(h),
@@ -270,7 +307,30 @@ begin
       flush_valid(h) <= '0';
       flush_addr(h) <= (others => '0');
       flush_data(h) <= (others => '0');
+      trace_valid_s(2*h+1 downto 2*h) <= "00";
+      trace_wide_s(2*h+1 downto 2*h) <= "00";
+      trace_pc0_s(h) <= (others => '0');
+      trace_pc1_s(h) <= (others => '0');
+      trace_rd0_s(h) <= (others => '0');
+      trace_rd1_s(h) <= (others => '0');
+      trace_val0_s(h) <= (others => '0');
+      trace_val1_s(h) <= (others => '0');
+      dbg_reg_data_s(h) <= (others => '0');
     end generate;
+    trace_valid_o(2*h+1 downto 2*h)
+      <= trace_valid_s(2*h+1 downto 2*h);
+    trace_wide_o(2*h+1 downto 2*h)
+      <= trace_wide_s(2*h+1 downto 2*h);
+    trace_pc_o(128*h+63 downto 128*h) <= trace_pc0_s(h);
+    trace_pc_o(128*h+127 downto 128*h+64) <= trace_pc1_s(h);
+    trace_rd_o(16*h+7 downto 16*h) <= trace_rd0_s(h);
+    trace_rd_o(16*h+15 downto 16*h+8) <= trace_rd1_s(h);
+    trace_val_o(256*h+127 downto 256*h) <= trace_val0_s(h);
+    trace_val_o(256*h+255 downto 256*h+128) <= trace_val1_s(h);
+    store_commit_valid_o(h) <= store_commit_valid(h);
+    store_commit_addr_o(64*h+63 downto 64*h)
+      <= store_commit_addr(h);
+    dbg_reg_data_o(64*h+63 downto 64*h) <= dbg_reg_data_s(h);
     imem_addr_o(64*h+63 downto 64*h)   <= imem_addr(h);
     dmem_addr_o(64*h+63 downto 64*h)   <= dmem_addr(h);
     dmem_wdata_o(64*h+63 downto 64*h)  <= dmem_wdata(h);

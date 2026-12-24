@@ -63,7 +63,11 @@ Consequences:
 - vs RTL: diff *outcomes* against the TSO allowed set and
   final RAM/result slots. Exact global trace, and even exact
   per-hart trace (shared-read values differ under TSO), are
-  invalid comparisons.
+  invalid comparisons *under a fixed golden schedule*.
+  Exact RTL diffing is done by replay instead: drive this
+  scheduler in the RTL's own commit order and match every
+  commit/final state (tools/multihart_diff.py,
+  docs/MULTIHART-DIFF.md, 50/50 exact 23 Dec 2026).
 - vs a future multi-hart emulator: exact trace diff is valid
   only for the same schedule on another SC-interleaved model.
 - Time is serialised: shared `mtime` ticks once per retired

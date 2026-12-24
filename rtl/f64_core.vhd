@@ -2720,6 +2720,7 @@ begin
     variable coh_install_ack_v : boolean := false;
     variable coh_req_spec_v : boolean := false;
     variable coh_token_spec_v : boolean := false;
+    variable coh_req_sc_v : boolean := false;
     variable mmio_req_v : boolean := false;
 
     ----------------------------------------------------------------
@@ -3009,7 +3010,8 @@ begin
     procedure coh_acquire(addr : u64; write : boolean;
                           ready : out boolean;
                           state : out natural;
-                          spec : boolean := false) is
+                          spec : boolean := false;
+                          sc : boolean := false) is
     begin
       ready := true; state := 1;
       if write then state := 3; end if;
@@ -3025,11 +3027,29 @@ begin
       end if;
       ready := false;
       if not coh_req_valid_v then
+        if coh_token_valid_v then
+          -- Orphaned token: a grant was captured but the
+          -- requesting operation completed via another path
+          -- (e.g. the line arrived by a different fill) or is
+          -- still waiting behind this new request.  Release
+          -- the fabric install hold now; the original
+          -- operation re-acquires on its retry and rechecks
+          -- cache state, so acking before install is safe
+          -- (directory may list us as sharer/owner of a line
+          -- we do not hold: extra snoops ack with no copy).
+          -- Without this the fabric waits for an install ack
+          -- that never comes and all harts deadlock
+          -- (found by tools/multihart_diff.py random seed 1:
+          -- four harts stuck at first AMOADD).
+          coh_token_valid_v := false;
+          coh_install_ack_v := true;
+        end if;
         coh_req_valid_v := true;
         coh_req_write_v := write;
         coh_req_addr_v := shift_left(shift_right(addr, 5), 5);
         coh_req_id_v := not coh_req_id_v;
         coh_req_spec_v := spec;
+        coh_req_sc_v := sc;
       end if;
     end procedure;
 
@@ -3110,16 +3130,32 @@ begin
          and shift_right(coh_token_addr_v, 5)
              = shift_right(snoop_pending_addr_v, 5) then
         coh_token_valid_v := false;
+        -- Release any fabric install hold on the cancelled
+        -- token/fill, or the fabric waits forever.
+        coh_install_ack_v := true;
       end if;
       if (cstate_v = C_DFILL or cstate_v = C_IFILL)
          and shift_right(fsm_addr_v, 5)
              = shift_right(snoop_pending_addr_v, 5) then
         cstate_v := C_IDLE; beat_v := 0;
+        coh_install_ack_v := true;
       end if;
       if not snoop_pending_share_v and res_valid_v
          and shift_right(res_line_v, 5)
              = shift_right(snoop_pending_addr_v, 5) then
         res_valid_v := false;
+        if coh_req_valid_v and coh_req_sc_v then
+          -- This SC will fail; withdraw its BusUpgr request
+          -- before the fabric selects it, so a failing SC
+          -- never invalidates peers / drops their
+          -- reservations (DECISIONS #21 no spurious failure;
+          -- golden SC-fail writes nothing).  The peer
+          -- transaction that dropped our reservation must
+          -- complete before the fabric can select our
+          -- request, so cancelling here closes the race.
+          coh_req_valid_v := false;
+          coh_install_ack_v := true;
+        end if;
       end if;
       for way_i in 0 to 1 loop
         if not snoop_pending_share_v
@@ -3941,14 +3977,43 @@ begin
                 cache_lookup(1, tpa, hit, way, victim, set);
                 coh_ready := true;
                 if hit and op /= 16#48# and COHERENT
-                   and dc_mesi_v(set, way) = 1 then
-                  coh_acquire(tpa, true, coh_ready, coh_state);
+                   and dc_mesi_v(set, way) = 1
+                   and not (op = 16#49#
+                            and not (res_valid_v
+                                     and shift_right(tpa, 5)
+                                         = shift_right(
+                                             res_line_v, 5))) then
+                  coh_acquire(tpa, true, coh_ready, coh_state,
+                              false, op = 16#49#);
                 end if;
-                if not hit then
+                if op = 16#49#
+                   and not (res_valid_v
+                            and shift_right(tpa, 5)
+                                = shift_right(res_line_v, 5)) then
+                  -- SC with reservation already lost: fail
+                  -- without BusUpgr/fill.  Acquiring ownership
+                  -- first would snoop-invalidate peers and
+                  -- drop their reservations for an SC that
+                  -- stores nothing -- spurious SC failure on
+                  -- other harts, and a replay divergence vs
+                  -- the golden model (multihart_diff random
+                  -- seeds).  Fault checks above already ran.
+                  dc_read_cancel(1, to_unsigned(e.seq, 64));
+                  res_valid_v := false;
+                  coh_installed;
+                  rob_v(rob_head_v).result :=
+                    resize(to_unsigned(1, 64), 128);
+                  rob_v(rob_head_v).result_ready := true;
+                  resume_commit;
+                elsif not hit then
                   dc_read_cancel(1, to_unsigned(e.seq, 64));
                   if cstate_v = C_IDLE then
+                    -- Read-intent fill even for SC/AMO: peer
+                    -- invalidation must land at commit (when
+                    -- the write does), not at fill time, or
+                    -- peer reservations drop early vs golden.
                     start_dfill(tpa, set, victim, dfill_started,
-                                op /= 16#48#);
+                                false);
                     if dfill_started and not e.mem_missed then
                       dc_misses_v := dc_misses_v + 1;
                       rob_v(rob_head_v).mem_missed := true;
@@ -4016,6 +4081,12 @@ begin
                       store_commit_addr_v := tpa;
                     else
                       a_res := to_unsigned(1, 64);
+                      -- SC fail after BusUpgr: release the
+                      -- grant token/install hold, else the
+                      -- fabric waits forever (same deadlock
+                      -- class as the orphaned-token fix in
+                      -- coh_acquire).
+                      coh_installed;
                     end if;
                   else                                   -- AMO
                     case to_integer(unsigned(e.instr(4 downto 0))) is
@@ -5562,8 +5633,12 @@ begin
                 committed_v := committed_v + 1;
               elsif cstate_v = C_IDLE then
                 dc_read_cancel(3, to_unsigned(e_v.seq, 64));
+                -- Read-intent fill: BusUpgr invalidation of
+                -- peers lands at store commit (hit-S path
+                -- above), matching golden reservation timing;
+                -- write-intent fill invalidated early.
                 start_dfill(e_v.addr, set_v, victim_v,
-                            dfill_started_v, true);
+                            dfill_started_v, false);
                 if dfill_started_v then
                   dc_misses_v := dc_misses_v + 1;
                   rob_v(rob_head_v).mem_missed := true;

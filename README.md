@@ -12,6 +12,8 @@ so LenaOS can one day run on silicon of its own.
 
 **Try it in your browser:** [F00 DOS on F64](https://hipparchus2000.github.io/f00-dos/) — F00 DOS and all 32 of its programs, ported to F64, running on the F64 emulator in WebAssembly. Boot to `A>` in tens of milliseconds; type `DIR`, `RUN DIRECT`, `RUN SNAKE`.
 
+**▶ [Boot LenaOS 1.1 on F64 in your browser](https://hipparchus2000.github.io/f64-lenaos/)** — work in progress: boots to the first-boot setup wizard on the serial console in ~30 s (measured ~35 s / ~570M instructions, ~17 MIPS); the graphical screen may stay black / may not draw. Serial setup works. Single hart, interpreter (no JIT).
+
 **LR/SC/AMO atomics + Stage 6c PS/2 keyboard/mouse + 6b SD-over-SPI
 on the Stage 6a SoC + Stage 5 paging/TLB + Stage 4b SIMD + Stage 3
 single-core out-of-order core, implemented and verified in

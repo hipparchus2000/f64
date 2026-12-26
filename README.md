@@ -1,9 +1,5 @@
 # f64 — 64-bit successor to the f00 CPU
 
-**[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
-
-**Support LenaOS Team:** [Ko-fi — one-off £1](https://ko-fi.com/lenaosteam) · [Patreon — £5, £15 or £100 a month](https://www.patreon.com/c/LenaOSTeam)
-
 Bespoke 64-bit out-of-order speculative processor, successor to Jeff
 Davies' f00 16-bit CPU (1999): https://github.com/hipparchus2000/f00
 
@@ -13,6 +9,8 @@ its own browser, desktop and local inference engine → f64, designed
 so LenaOS can one day run on silicon of its own.
 
 ## Status — honest
+
+**Try it in your browser:** [F00 DOS on F64](https://hipparchus2000.github.io/f00-dos/) — F00 DOS and all 32 of its programs, ported to F64, running on the F64 emulator in WebAssembly. Boot to `A>` in tens of milliseconds; type `DIR`, `RUN DIRECT`, `RUN SNAKE`.
 
 **LR/SC/AMO atomics + Stage 6c PS/2 keyboard/mouse + 6b SD-over-SPI
 on the Stage 6a SoC + Stage 5 paging/TLB + Stage 4b SIMD + Stage 3
@@ -67,15 +65,7 @@ Stage 6h (DECISIONS #28): standalone audio I2S/PCM controller at
 start, 48 kHz S16 stereo default (S16/U8 mono/stereo), silence +
 underrun counter on empty, low-watermark/done/underrun/error IRQ,
 PLIC source 8; not HDMI audio (FPGA-stage TMDS, Jeff's call).
-Stage 6 remainder is complete in simulation.
-Stage 8a/8b (DECISIONS #34/#35): inference accelerator (int8
-matmul, `0x1000C000`, PLIC 9) and blitter (XRGB8888
-fill/copy/alpha, `0x1000D000`, PLIC 10) SoC-integrated —
-direct registers + 64-byte command-ring descriptors with
-completion writeback, shared round-robin DMA word port to
-physical RAM, whole-job validation, golden/emulator parity,
-BSP drivers; 1 MAC / 1 pixel per cycle, widening and LenaOS
-dispatch next. Sv39-style paging: `ptbr` mode/ASID/root,
+Stage 6 remainder is complete in simulation. Sv39-style paging: `ptbr` mode/ASID/root,
 39-bit canonical VA, 3-level page tables (4 KiB / 2 MiB /
 1 GiB pages), split 16-entry I/D TLBs (round-robin, ASID/G
 tagged, `SFENCE.VMA` flush-all, no install on a faulting
@@ -176,12 +166,6 @@ docs/DECISIONS.md, flagged for Jeff's review.
 7. Rust via Cranelift backend first, LLVM later; LenaOS port.
    Atomics (LR/SC/AMO) done 19 Dec 2026 (DECISIONS #21),
    ahead of `alloc` in Jeff's sequence.
-8a. Inference accelerator (int8 matmul) — standalone engine
-    done 19 Dec 2026 (DECISIONS #34), SoC-integrated with
-    command ring (DECISIONS #35); 32-MAC widening next.
-8b. Blitter (fill/copy/alpha) — standalone done 19 Dec 2026
-    (DECISIONS #34), SoC-integrated (DECISIONS #35).
-    Quad core replication + coherence after LenaOS dispatch.
 
 FPGA first (Arty A7-100T class). ASIC — in Jeff's usage,
 metallisation-only/gate-array — and custom silicon costed in the
@@ -193,7 +177,7 @@ proposal; speed ladder FPGA < ASIC < custom silicon.
 - `docs/F64-ISA.md` — ISA definition draft
 - `docs/ARCHITECTURE.md` — architecture diagram (Stage 5)
 - `golden/` — Python golden model + assembler, self-tested
-- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot ROM/SD-over-SPI/PS/2/DDR/display/Ethernet/audio/inference/blitter) + generated boot-ROM package + GHDL testbench with behavioural SD card (see rtl/README.md)
+- `rtl/` — VHDL core (out-of-order + caches + FP + SIMD + paging) + SoC slice (`f64_soc.vhd`: timer/GPIO/PLIC/boot ROM/SD-over-SPI/PS/2/DDR/display/Ethernet/audio) + generated boot-ROM package + GHDL testbench with behavioural SD card (see rtl/README.md)
 - `boot/` — boot-ROM assembly source (generated image in golden/ + rtl/)
 - `programs/` — hello/fib/hangman assembly + .hex images
 - `tools/` — GHDL harness (directed + randomised vs golden model) + boot-ROM image generator

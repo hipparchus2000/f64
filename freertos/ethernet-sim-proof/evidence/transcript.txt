@@ -1,0 +1,551 @@
+[harness] F64 Ethernet/IP simulation proof: two emulated F64 devices,
+[harness] FreeRTOS+lwIP each end, virtual wire paced to single-frame RX,
+[harness] master 192.168.64.1/02:00:00:64:00:02 listener 192.168.64.2/02:00:00:64:00:01
+[master] 
+[master] F64 Ethernet sim proof: master (emulator only)
+[listener] 
+[listener] F64 Ethernet sim proof: listener (emulator only)
+[master] master: FreeRTOS V11.1.0+ tick 1000 Hz heap 506784
+[listener] listener: FreeRTOS V11.1.0+ tick 1000 Hz heap 506784
+[wire] #1 t=37000us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.1 (00:00:00:00:00:00) len=64
+[wire] #2 t=37000us listener->master: ARP request 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[master] master: eth0 192.168.64.1 MAC 02:00:00:64:00:2 link up 100 Mb/s
+[listener] listener: eth0 192.168.64.2 MAC 02:00:00:64:00:1 link up 100 Mb/s
+[master] READY master
+[listener] listener: UDP echo :7 and TCP echo :8 on 192.168.64.2
+[listener] READY listener
+[check] row 0 PASS both devices boot to READY -- master=true listener=true rounds=203
+[master] STATS role=master tx=1 rx=1 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=1 drv_rx=1 udp_echo=0/0 tcp_echo=0/0 heap=492992 heapmin=492992 missed=0 extirq=2 tick=105 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[master] DONE S PASS
+[listener] STATS role=listener tx=1 rx=1 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=1 drv_rx=1 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458848 missed=0 extirq=2 tick=106 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[harness] baseline master stats: {"drv_rx": "1", "drv_tx": "1", "extirq": "2", "filt": "0", "heap": "492992", "heapmin": "492992", "ip_drop": "0", "ip_r": "0", "ip_x": "0", "memerr": "0", "missed": "0", "ovf": "0", "pbuf_max": "1", "pbuf_used": "0", "role": "master", "rx": "1", "rxerr": "0", "tcp_echo": "0/0", "tcp_r": "0", "tcp_x": "0", "tick": "105", "tx": "1", "txerr": "0", "udp_echo": "0/0", "udp_r": "0", "udp_x": "0"}
+[harness] baseline listener stats: {"drv_rx": "1", "drv_tx": "1", "extirq": "2", "filt": "0", "heap": "458912", "heapmin": "458848", "ip_drop": "0", "ip_r": "0", "ip_x": "0", "memerr": "0", "missed": "0", "ovf": "0", "pbuf_max": "1", "pbuf_used": "0", "role": "listener", "rx": "1", "rxerr": "0", "tcp_echo": "0/0", "tcp_r": "0", "tcp_x": "0", "tick": "106", "tx": "1", "txerr": "0", "udp_echo": "0/0", "udp_r": "0", "udp_x": "0"}
+[harness] -> master command '1'
+[wire] #3 t=143889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #4 t=144289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[master] master: ARP cache resolve 192.168.64.2 -> 2:0:0:64:0:1 as expected
+[master] DONE 1 PASS
+[check] row 1 PASS MAC/driver RX: ARP request reaches listener via PLIC IRQ, unicast reply accepted by master -- listener rx 1->2, PLIC src7 claims 1->2, rxerr/filt/ovf deltas 0/0/0; master rx 1->2, filt delta 0
+[check] row 2 PASS ARP resolve listener, cache holds 02:00:00:64:00:01 -- master phase result Some(true)
+[wire] #5 t=353889us harness->master wrong-MAC ARP reply: ARP reply 192.168.64.2 (02:00:00:64:00:99) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[harness] -> master command 'A'
+[master] master: ARP cache check 192.168.64.2 -> 2:0:0:64:0:99 UNEXPECTED
+[master] DONE A FAIL
+[check] row 2 FAIL wrong-MAC ARP reply rejected (cache unchanged) -- master cache check after poison attempt: Some(false) (lwIP RFC826 updates existing entries; observed, not required)
+[harness] -> master command '1'
+[wire] #6 t=454889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #7 t=455289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[master] master: ARP cache resolve 192.168.64.2 -> 2:0:0:64:0:1 as expected
+[master] DONE 1 PASS
+[harness] -> master command 'A'
+[master] master: ARP cache check 192.168.64.2 -> 2:0:0:64:0:1 as expected
+[master] DONE A PASS
+[check] row 2 PASS ARP re-resolution restores correct MAC -- re-resolve=Some(true) cache=Some(true)
+[harness] -> master command '3'
+[wire] #8 t=566489us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=1 len=78
+[wire] #9 t=567289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=1 len=78
+[master] master: ICMP echo seq=1 ok (reply 60 bytes)
+[wire] #10 t=569889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=2 len=78
+[wire] #11 t=570289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=2 len=78
+[master] master: ICMP echo seq=2 ok (reply 60 bytes)
+[wire] #12 t=572889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=3 len=78
+[wire] #13 t=573289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=3 len=78
+[master] master: ICMP echo seq=3 ok (reply 60 bytes)
+[master] DONE 3 PASS
+[check] row 3 PASS ICMP echo x3 across wire, payload intact -- master phase result Some(true)
+[harness] -> master command '4'
+[wire] #14 t=674489us master->listener: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1 len=64
+[wire] #15 t=675489us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50714 payload=1 len=64
+[master] master: UDP echo size=1 seq=208 ok (got 1, fnv=f20c3f36)
+[wire] #16 t=676889us master->listener: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=64 len=110
+[wire] #17 t=677689us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50714 payload=64 len=110
+[master] master: UDP echo size=64 seq=209 ok (got 64, fnv=ce7fe095)
+[wire] #18 t=679889us master->listener: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=512 len=558
+[wire] #19 t=681889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50714 payload=512 len=558
+[master] master: UDP echo size=512 seq=210 ok (got 512, fnv=b68e8145)
+[wire] #20 t=687089us master->listener: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #21 t=692489us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50714 payload=1472 len=1518
+[master] master: UDP echo size=1472 seq=211 ok (got 1472, fnv=526c6a15)
+[master] DONE 4 PASS
+[listener] STATS role=listener tx=10 rx=10 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=10 drv_rx=10 udp_echo=4/2049 tcp_echo=0/0 heap=458912 heapmin=458848 missed=0 extirq=12 tick=762 ip_x=7 ip_r=7 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=4 udp_r=4 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[check] row 4 PASS UDP echo 1/64/512/1472 bytes, zero loss paced -- master=Some(true) listener udp_echo=4/2049
+[wire] #22 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #23 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #24 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #25 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #26 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #27 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #28 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[wire] #29 t=898889us harness->listener burst replay: UDP 192.168.64.1:50714 -> 192.168.64.2:7 payload=1472 len=1518
+[check] row 4 PASS UDP burst: overflow drops counted truthfully -- rx 10->11, ovf 0->7 (8 injected unpaced)
+[wire] #30 t=903489us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50714 payload=1472 len=1518
+[wire] #31 t=905489us master->listener: ICMP echo-reply 192.168.64.1 -> 192.168.64.2 id=0 seq=0 len=74
+[harness] -> master command 'u'
+[wire] #32 t=1004889us master->listener: UDP 192.168.64.1:50715 -> 192.168.64.2:7 payload=64 len=110
+[wire] #33 t=1005689us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50715 payload=64 len=110
+[master] master: UDP echo size=64 seq=217 ok (got 64, fnv=cdc79735)
+[master] DONE u PASS
+[check] row 4 PASS UDP still works after burst -- post-burst echo Some(true)
+[harness] -> master command '5'
+[wire] #34 t=1106489us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [SYN] seq=6509 ack=0 payload=0 len=64
+[wire] #35 t=1107889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [SYN ACK] seq=6510 ack=6510 payload=0 len=64
+[wire] #36 t=1108489us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK] seq=6510 ack=6511 payload=0 len=64
+[master] master: TCP connected, echoing 4096 bytes
+[wire] #37 t=1115489us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK] seq=6510 ack=6511 payload=1460 len=1518
+[wire] #38 t=1117489us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK] seq=7970 ack=6511 payload=1460 len=1518
+[wire] #39 t=1120089us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [ACK] seq=6511 ack=9430 payload=0 len=64
+[wire] #40 t=1122689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [ACK PSH] seq=6511 ack=9430 payload=1460 len=1518
+[wire] #41 t=1123089us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK PSH] seq=9430 ack=6511 payload=1176 len=1234
+[wire] #42 t=1126689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [ACK PSH] seq=7971 ack=9430 payload=1460 len=1518
+[wire] #43 t=1128689us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK] seq=10606 ack=9431 payload=0 len=64
+[wire] #44 t=1131889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [ACK PSH] seq=9431 ack=10606 payload=1176 len=1234
+[master] master: TCP echo 4096/4096 bytes ok fnv=9e3ad5c5, closing
+[wire] #45 t=1142489us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK FIN] seq=10606 ack=10607 payload=0 len=64
+[wire] #46 t=1143489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [ACK] seq=10607 ack=10607 payload=0 len=64
+[wire] #47 t=1144089us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54591 [ACK FIN] seq=10607 ack=10607 payload=0 len=64
+[wire] #48 t=1144689us master->listener: TCP 192.168.64.1:54591 -> 192.168.64.2:8 [ACK] seq=10607 ack=10608 payload=0 len=64
+[master] DONE 5 PASS
+[check] row 5 PASS TCP connect + 4 KiB echo + orderly close -- master=Some(true) SYN=1 SYN-ACK=1 FIN m/l=1/1
+[harness] -> master command '6'
+[wire] #49 t=1443489us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [SYN] seq=6509 ack=0 payload=0 len=64
+[wire] #50 t=1444889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [SYN ACK] seq=6510 ack=6510 payload=0 len=64
+[wire] #51 t=1445489us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=6510 ack=6511 payload=0 len=64
+[master] master: TCP connected, echoing 65536 bytes
+[wire] #52 t=1452489us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=6510 ack=6511 payload=1460 len=1518
+[wire] #53 t=1454489us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=7970 ack=6511 payload=1460 len=1518
+[wire] #54 t=1457089us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=6511 ack=9430 payload=0 len=64
+[wire] #55 t=1459689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=6511 ack=9430 payload=1460 len=1518
+[wire] #56 t=1460089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=9430 ack=6511 payload=1176 len=1234
+[wire] #57 t=1463689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=7971 ack=9430 payload=1460 len=1518
+[wire] #58 t=1465689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=10606 ack=9431 payload=0 len=64
+[wire] #59 t=1468889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=9431 ack=10606 payload=1176 len=1234
+[wire] #60 t=1485889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=10606 ack=10607 payload=1460 len=1518
+[wire] #61 t=1487889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=12066 ack=10607 payload=1460 len=1518
+[wire] #62 t=1490289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=10607 ack=13526 payload=0 len=64
+[wire] #63 t=1492689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=10607 ack=13526 payload=1460 len=1518
+[wire] #64 t=1493089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=13526 ack=10607 payload=1176 len=1234
+[wire] #65 t=1496889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=12067 ack=13526 payload=1460 len=1518
+[wire] #66 t=1498689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=14702 ack=13527 payload=0 len=64
+[wire] #67 t=1501889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=13527 ack=14702 payload=1176 len=1234
+[wire] #68 t=1518889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=14702 ack=14703 payload=1460 len=1518
+[wire] #69 t=1520889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=16162 ack=14703 payload=1460 len=1518
+[wire] #70 t=1523289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=14703 ack=17622 payload=0 len=64
+[wire] #71 t=1525689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=14703 ack=17622 payload=1460 len=1518
+[wire] #72 t=1526089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=17622 ack=14703 payload=1176 len=1234
+[wire] #73 t=1529889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=16163 ack=17622 payload=1460 len=1518
+[wire] #74 t=1531689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=18798 ack=17623 payload=0 len=64
+[wire] #75 t=1534889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=17623 ack=18798 payload=1176 len=1234
+[wire] #76 t=1551889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=18798 ack=18799 payload=1460 len=1518
+[wire] #77 t=1553889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=20258 ack=18799 payload=1460 len=1518
+[wire] #78 t=1556289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=18799 ack=21718 payload=0 len=64
+[wire] #79 t=1558689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=18799 ack=21718 payload=1460 len=1518
+[wire] #80 t=1559089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=21718 ack=18799 payload=1176 len=1234
+[wire] #81 t=1562889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=20259 ack=21718 payload=1460 len=1518
+[wire] #82 t=1564689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=22894 ack=21719 payload=0 len=64
+[wire] #83 t=1567889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=21719 ack=22894 payload=1176 len=1234
+[wire] #84 t=1584889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=22894 ack=22895 payload=1460 len=1518
+[wire] #85 t=1586889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=24354 ack=22895 payload=1460 len=1518
+[wire] #86 t=1589289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=22895 ack=25814 payload=0 len=64
+[wire] #87 t=1591689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=22895 ack=25814 payload=1460 len=1518
+[wire] #88 t=1592089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=25814 ack=22895 payload=1176 len=1234
+[wire] #89 t=1595889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=24355 ack=25814 payload=1460 len=1518
+[wire] #90 t=1597689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=26990 ack=25815 payload=0 len=64
+[wire] #91 t=1600889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=25815 ack=26990 payload=1176 len=1234
+[wire] #92 t=1617889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=26990 ack=26991 payload=1460 len=1518
+[wire] #93 t=1619889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=28450 ack=26991 payload=1460 len=1518
+[wire] #94 t=1622289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=26991 ack=29910 payload=0 len=64
+[wire] #95 t=1624689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=26991 ack=29910 payload=1460 len=1518
+[wire] #96 t=1625089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=29910 ack=26991 payload=1176 len=1234
+[wire] #97 t=1628889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=28451 ack=29910 payload=1460 len=1518
+[wire] #98 t=1630689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=31086 ack=29911 payload=0 len=64
+[wire] #99 t=1633889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=29911 ack=31086 payload=1176 len=1234
+[wire] #100 t=1650889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=31086 ack=31087 payload=1460 len=1518
+[wire] #101 t=1652889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=32546 ack=31087 payload=1460 len=1518
+[wire] #102 t=1655289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=31087 ack=34006 payload=0 len=64
+[wire] #103 t=1657689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=31087 ack=34006 payload=1460 len=1518
+[wire] #104 t=1658089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=34006 ack=31087 payload=1176 len=1234
+[wire] #105 t=1661889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=32547 ack=34006 payload=1460 len=1518
+[wire] #106 t=1663689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=35182 ack=34007 payload=0 len=64
+[wire] #107 t=1666889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=34007 ack=35182 payload=1176 len=1234
+[wire] #108 t=1683889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=35182 ack=35183 payload=1460 len=1518
+[wire] #109 t=1685889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=36642 ack=35183 payload=1460 len=1518
+[wire] #110 t=1688289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=35183 ack=38102 payload=0 len=64
+[wire] #111 t=1690689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=35183 ack=38102 payload=1460 len=1518
+[wire] #112 t=1691089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=38102 ack=35183 payload=1176 len=1234
+[wire] #113 t=1694889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=36643 ack=38102 payload=1460 len=1518
+[wire] #114 t=1696689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=39278 ack=38103 payload=0 len=64
+[wire] #115 t=1699889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=38103 ack=39278 payload=1176 len=1234
+[wire] #116 t=1716889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=39278 ack=39279 payload=1460 len=1518
+[wire] #117 t=1718889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=40738 ack=39279 payload=1460 len=1518
+[wire] #118 t=1721289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=39279 ack=42198 payload=0 len=64
+[wire] #119 t=1723689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=39279 ack=42198 payload=1460 len=1518
+[wire] #120 t=1724089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=42198 ack=39279 payload=1176 len=1234
+[wire] #121 t=1727889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=40739 ack=42198 payload=1460 len=1518
+[wire] #122 t=1729689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=43374 ack=42199 payload=0 len=64
+[wire] #123 t=1732889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=42199 ack=43374 payload=1176 len=1234
+[wire] #124 t=1749889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=43374 ack=43375 payload=1460 len=1518
+[wire] #125 t=1751889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=44834 ack=43375 payload=1460 len=1518
+[wire] #126 t=1754289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=43375 ack=46294 payload=0 len=64
+[wire] #127 t=1756689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=43375 ack=46294 payload=1460 len=1518
+[wire] #128 t=1757089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=46294 ack=43375 payload=1176 len=1234
+[wire] #129 t=1760889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=44835 ack=46294 payload=1460 len=1518
+[wire] #130 t=1762689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=47470 ack=46295 payload=0 len=64
+[wire] #131 t=1765889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=46295 ack=47470 payload=1176 len=1234
+[wire] #132 t=1782889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=47470 ack=47471 payload=1460 len=1518
+[wire] #133 t=1784889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=48930 ack=47471 payload=1460 len=1518
+[wire] #134 t=1787289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=47471 ack=50390 payload=0 len=64
+[wire] #135 t=1789689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=47471 ack=50390 payload=1460 len=1518
+[wire] #136 t=1790089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=50390 ack=47471 payload=1176 len=1234
+[wire] #137 t=1793889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=48931 ack=50390 payload=1460 len=1518
+[wire] #138 t=1795689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=51566 ack=50391 payload=0 len=64
+[wire] #139 t=1798889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=50391 ack=51566 payload=1176 len=1234
+[wire] #140 t=1815889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=51566 ack=51567 payload=1460 len=1518
+[wire] #141 t=1817889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=53026 ack=51567 payload=1460 len=1518
+[wire] #142 t=1820289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=51567 ack=54486 payload=0 len=64
+[wire] #143 t=1822689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=51567 ack=54486 payload=1460 len=1518
+[wire] #144 t=1823089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=54486 ack=51567 payload=1176 len=1234
+[wire] #145 t=1826889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=53027 ack=54486 payload=1460 len=1518
+[wire] #146 t=1828689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=55662 ack=54487 payload=0 len=64
+[wire] #147 t=1831889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=54487 ack=55662 payload=1176 len=1234
+[wire] #148 t=1848889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=55662 ack=55663 payload=1460 len=1518
+[wire] #149 t=1850889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=57122 ack=55663 payload=1460 len=1518
+[wire] #150 t=1853289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=55663 ack=58582 payload=0 len=64
+[wire] #151 t=1855689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=55663 ack=58582 payload=1460 len=1518
+[wire] #152 t=1856089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=58582 ack=55663 payload=1176 len=1234
+[wire] #153 t=1859889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=57123 ack=58582 payload=1460 len=1518
+[wire] #154 t=1861689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=59758 ack=58583 payload=0 len=64
+[wire] #155 t=1864889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=58583 ack=59758 payload=1176 len=1234
+[wire] #156 t=1881889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=59758 ack=59759 payload=1460 len=1518
+[wire] #157 t=1883889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=61218 ack=59759 payload=1460 len=1518
+[wire] #158 t=1886289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=59759 ack=62678 payload=0 len=64
+[wire] #159 t=1888689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=59759 ack=62678 payload=1460 len=1518
+[wire] #160 t=1889089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=62678 ack=59759 payload=1176 len=1234
+[wire] #161 t=1892889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=61219 ack=62678 payload=1460 len=1518
+[wire] #162 t=1894689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=63854 ack=62679 payload=0 len=64
+[wire] #163 t=1897889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=62679 ack=63854 payload=1176 len=1234
+[wire] #164 t=1914889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=63854 ack=63855 payload=1460 len=1518
+[wire] #165 t=1916889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=65314 ack=63855 payload=1460 len=1518
+[wire] #166 t=1919289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=63855 ack=66774 payload=0 len=64
+[wire] #167 t=1921689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=63855 ack=66774 payload=1460 len=1518
+[wire] #168 t=1922089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=66774 ack=63855 payload=1176 len=1234
+[wire] #169 t=1925889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=65315 ack=66774 payload=1460 len=1518
+[wire] #170 t=1927689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=67950 ack=66775 payload=0 len=64
+[wire] #171 t=1930889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=66775 ack=67950 payload=1176 len=1234
+[wire] #172 t=1947889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=67950 ack=67951 payload=1460 len=1518
+[wire] #173 t=1949889us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=69410 ack=67951 payload=1460 len=1518
+[wire] #174 t=1952289us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=67951 ack=70870 payload=0 len=64
+[wire] #175 t=1954689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=67951 ack=70870 payload=1460 len=1518
+[wire] #176 t=1955089us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK PSH] seq=70870 ack=67951 payload=1176 len=1234
+[wire] #177 t=1958889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=69411 ack=70870 payload=1460 len=1518
+[wire] #178 t=1960689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=72046 ack=70871 payload=0 len=64
+[wire] #179 t=1963889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK PSH] seq=70871 ack=72046 payload=1176 len=1234
+[master] master: TCP echo 65536/65536 bytes ok fnv=63001dc5, closing
+[wire] #180 t=1974489us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK FIN] seq=72046 ack=72047 payload=0 len=64
+[wire] #181 t=1975489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK] seq=72047 ack=72047 payload=0 len=64
+[wire] #182 t=1976089us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54592 [ACK FIN] seq=72047 ack=72047 payload=0 len=64
+[wire] #183 t=1976689us master->listener: TCP 192.168.64.1:54592 -> 192.168.64.2:8 [ACK] seq=72047 ack=72048 payload=0 len=64
+[master] DONE 6 PASS
+[check] row 5 PASS TCP 64 KiB echo pattern-verified -- master=Some(true)
+[harness] armed: drop next master->listener TCP data frame
+[harness] -> master command 'R'
+[wire] #184 t=2375489us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [SYN] seq=6510 ack=0 payload=0 len=64
+[wire] #185 t=2376889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [SYN ACK] seq=6511 ack=6511 payload=0 len=64
+[wire] #186 t=2377489us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK] seq=6511 ack=6512 payload=0 len=64
+[master] master: TCP connected, echoing 4096 bytes
+[wire] #187 t=2384489us master->listener DROPPED-BY-WIRE: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK] seq=6511 ack=6512 payload=1460 len=1518
+[wire] #188 t=2386489us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK] seq=7971 ack=6512 payload=1460 len=1518
+[wire] #189 t=2388489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [ACK] seq=6512 ack=6511 payload=0 len=64
+[wire] #190 t=4538089us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK] seq=6511 ack=6512 payload=1460 len=1518
+[wire] #191 t=4544689us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [ACK] seq=6512 ack=9431 payload=1460 len=1518
+[wire] #192 t=4547889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [ACK PSH] seq=7972 ack=9431 payload=1460 len=1518
+[wire] #193 t=4549289us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK PSH] seq=9431 ack=7972 payload=1176 len=1234
+[wire] #194 t=4552089us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK] seq=10607 ack=9432 payload=0 len=64
+[wire] #195 t=4554489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [ACK PSH] seq=9432 ack=10607 payload=1176 len=1234
+[master] master: TCP echo 4096/4096 bytes ok fnv=9e3ad5c5, closing
+[wire] #196 t=4565489us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK FIN] seq=10607 ack=10608 payload=0 len=64
+[wire] #197 t=4566489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [ACK] seq=10608 ack=10608 payload=0 len=64
+[wire] #198 t=4567089us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54593 [ACK FIN] seq=10608 ack=10608 payload=0 len=64
+[wire] #199 t=4567689us master->listener: TCP 192.168.64.1:54593 -> 192.168.64.2:8 [ACK] seq=10608 ack=10609 payload=0 len=64
+[master] DONE R PASS
+[check] row 5 PASS TCP retransmission recovers from dropped data frame -- master=Some(true) dropped=1 duplicate-data-segments=1
+[listener] STATS role=listener tx=93 rx=97 txerr=0 rxerr=0 filt=0 ovf=7 drv_tx=93 drv_rx=97 udp_echo=6/3585 tcp_echo=3/73728 heap=458912 heapmin=458400 missed=0 extirq=100 tick=4930 ip_x=90 ip_r=94 ip_drop=0 tcp_x=81 tcp_r=84 udp_x=6 udp_r=6 memerr=0 pbuf_used=0 pbuf_max=2
+[listener] DONE S PASS
+[wire] #200 t=4966889us harness->listener bad FCS: UDP 192.168.64.1:50715 -> 192.168.64.2:7 payload=64 len=110
+[check] row 6 PASS bad FCS: rx_errors++, not delivered -- rxerr 0->1, rx 97->97
+[wire] #201 t=4966889us harness->listener runt 40B: IPv4 proto=17 192.168.64.1 -> 192.168.64.2 len=40
+[check] row 6 PASS runt frame: rx_errors++, not delivered -- rxerr 1->2, rx 97->97
+[wire] #202 t=4966889us harness->listener oversize 1600B: IPv4 proto=0 0.0.0.0 -> 0.0.0.0 len=1600
+[check] row 6 PASS oversize frame: rx_errors++, not delivered -- rxerr 2->3, rx 97->97
+[wire] #203 t=4966889us harness->listener other-unicast: UDP 192.168.64.1:50715 -> 192.168.64.2:7 payload=64 len=110
+[check] row 6 PASS other-unicast: rx_filtered++, not delivered -- filt 0->1, rx 97->97
+[wire] #204 t=4966889us harness->listener broadcast ARP replay: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #205 t=4967289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[check] row 6 PASS broadcast accepted and answered -- rx 97->98, listener tx 93->94 after settle
+[wire] #206 t=5165889us harness->listener IP-checksum corrupt ICMP: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=3 len=78
+[listener] STATS role=listener tx=94 rx=99 txerr=0 rxerr=3 filt=1 ovf=7 drv_tx=94 drv_rx=99 udp_echo=6/3585 tcp_echo=3/73728 heap=458912 heapmin=458400 missed=0 extirq=103 tick=5229 ip_x=90 ip_r=95 ip_drop=1 tcp_x=81 tcp_r=84 udp_x=6 udp_r=6 memerr=0 pbuf_used=0 pbuf_max=2
+[listener] DONE S PASS
+[check] row 6 PASS IP checksum corruption dropped by lwIP, no reply -- listener rx 98->99, tx 94->94, ip_drop 0->1
+[harness] -> master command '3'
+[wire] #207 t=5266489us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=1 len=78
+[wire] #208 t=5267289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=1 len=78
+[master] master: ICMP echo seq=1 ok (reply 60 bytes)
+[wire] #209 t=5269889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=2 len=78
+[wire] #210 t=5270289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=2 len=78
+[master] master: ICMP echo seq=2 ok (reply 60 bytes)
+[wire] #211 t=5272889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=3 len=78
+[wire] #212 t=5273289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=3 len=78
+[master] master: ICMP echo seq=3 ok (reply 60 bytes)
+[master] DONE 3 PASS
+[check] row 6 PASS stack unaffected after fault injections -- ICMP echo again Some(true)
+[harness] listener link DOWN
+[harness] -> listener command 'T'
+[listener] listener: tx-probe sendto=12 mac_tx=97 mac_txerr=1
+[listener] DONE T PASS
+[check] row 6 PASS link-down: TX error counted, no frame on wire -- tx-probe done=Some(true) txerr 0->1, tx 97->97, pcap 212->212
+[harness] listener link UP
+[harness] -> listener command 'T'
+[wire] #213 t=5475489us listener->master: UDP 192.168.64.2:54074 -> 192.168.64.1:9 payload=12 len=64
+[listener] listener: tx-probe sendto=12 mac_tx=98 mac_txerr=1
+[listener] DONE T PASS
+[wire] #214 t=5476289us master->listener: ICMP echo-reply 192.168.64.1 -> 192.168.64.2 id=0 seq=0 len=74
+[check] row 6 PASS link restored: TX works again -- tx-probe done=Some(true) tx 97->98
+[master] STATS role=master tx=101 rx=99 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=101 drv_rx=99 udp_echo=0/0 tcp_echo=0/0 heap=492992 heapmin=492480 missed=0 extirq=91 tick=5539 ip_x=98 ip_r=94 ip_drop=0 tcp_x=85 tcp_r=81 udp_x=5 udp_r=7 memerr=0 pbuf_used=0 pbuf_max=1
+[master] DONE S PASS
+[listener] STATS role=listener tx=98 rx=103 txerr=1 rxerr=3 filt=1 ovf=7 drv_tx=99 drv_rx=103 udp_echo=6/3585 tcp_echo=3/73728 heap=458912 heapmin=458400 missed=0 extirq=110 tick=5540 ip_x=95 ip_r=99 ip_drop=1 tcp_x=81 tcp_r=84 udp_x=8 udp_r=6 memerr=0 pbuf_used=0 pbuf_max=2
+[listener] DONE S PASS
+[harness] -> master command '7'
+[wire] #215 t=5577689us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [SYN] seq=6518 ack=0 payload=0 len=64
+[wire] #216 t=5578889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [SYN ACK] seq=6516 ack=6519 payload=0 len=64
+[wire] #217 t=5579489us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK] seq=6519 ack=6517 payload=0 len=64
+[wire] #218 t=5581889us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #219 t=5583889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=240 ok (got 512, fnv=fc2de945)
+[wire] #220 t=5588289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=6519 ack=6517 payload=1024 len=1082
+[wire] #221 t=5592489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=6517 ack=7543 payload=1024 len=1082
+[wire] #222 t=5597489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #223 t=5599889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=241 ok (got 512, fnv=2e1a51c5)
+[wire] #224 t=5604289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=7543 ack=7541 payload=1024 len=1082
+[wire] #225 t=5608889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=7541 ack=8567 payload=1024 len=1082
+[wire] #226 t=5613489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #227 t=5615889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=242 ok (got 512, fnv=1e44d045)
+[wire] #228 t=5620289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=8567 ack=8565 payload=1024 len=1082
+[wire] #229 t=5624889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=8565 ack=9591 payload=1024 len=1082
+[wire] #230 t=5629489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #231 t=5631889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=243 ok (got 512, fnv=dd18e6c5)
+[wire] #232 t=5636289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=9591 ack=9589 payload=1024 len=1082
+[wire] #233 t=5640889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=9589 ack=10615 payload=1024 len=1082
+[wire] #234 t=5645489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #235 t=5647889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=244 ok (got 512, fnv=6e7d0045)
+[wire] #236 t=5652289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=10615 ack=10613 payload=1024 len=1082
+[wire] #237 t=5656889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=10613 ack=11639 payload=1024 len=1082
+[wire] #238 t=5661489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #239 t=5663889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=245 ok (got 512, fnv=82bd0e45)
+[wire] #240 t=5668289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=11639 ack=11637 payload=1024 len=1082
+[wire] #241 t=5672889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=11637 ack=12663 payload=1024 len=1082
+[wire] #242 t=5677489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #243 t=5679889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=246 ok (got 512, fnv=1bc8d8c5)
+[wire] #244 t=5684289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=12663 ack=12661 payload=1024 len=1082
+[wire] #245 t=5688889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=12661 ack=13687 payload=1024 len=1082
+[wire] #246 t=5693489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #247 t=5695889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=247 ok (got 512, fnv=6b6e21c5)
+[wire] #248 t=5700289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=13687 ack=13685 payload=1024 len=1082
+[wire] #249 t=5704889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=13685 ack=14711 payload=1024 len=1082
+[wire] #250 t=5709489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #251 t=5711889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=248 ok (got 512, fnv=dd6a9f45)
+[wire] #252 t=5716289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=14711 ack=14709 payload=1024 len=1082
+[wire] #253 t=5720889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=14709 ack=15735 payload=1024 len=1082
+[wire] #254 t=5725489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #255 t=5727889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=249 ok (got 512, fnv=3bcf56c5)
+[wire] #256 t=5732289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=15735 ack=15733 payload=1024 len=1082
+[wire] #257 t=5736889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=15733 ack=16759 payload=1024 len=1082
+[wire] #258 t=5740889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=10 len=78
+[wire] #259 t=5741289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=10 len=78
+[master] master: ICMP echo seq=10 ok (reply 60 bytes)
+[wire] #260 t=5744089us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #261 t=5746889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=250 ok (got 512, fnv=7ef42845)
+[wire] #262 t=5751289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=16759 ack=16757 payload=1024 len=1082
+[wire] #263 t=5755889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=16757 ack=17783 payload=1024 len=1082
+[wire] #264 t=5760489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #265 t=5762889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=251 ok (got 512, fnv=7c1e53c5)
+[wire] #266 t=5767289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=17783 ack=17781 payload=1024 len=1082
+[wire] #267 t=5771889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=17781 ack=18807 payload=1024 len=1082
+[wire] #268 t=5776489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #269 t=5778889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=252 ok (got 512, fnv=5395d6c5)
+[wire] #270 t=5783289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=18807 ack=18805 payload=1024 len=1082
+[wire] #271 t=5787889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=18805 ack=19831 payload=1024 len=1082
+[wire] #272 t=5792889us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #273 t=5794889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=253 ok (got 512, fnv=fb71fb45)
+[wire] #274 t=5799289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=19831 ack=19829 payload=1024 len=1082
+[wire] #275 t=5803889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=19829 ack=20855 payload=1024 len=1082
+[wire] #276 t=5808489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #277 t=5810889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=254 ok (got 512, fnv=d1836d45)
+[wire] #278 t=5815289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=20855 ack=20853 payload=1024 len=1082
+[wire] #279 t=5819889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=20853 ack=21879 payload=1024 len=1082
+[wire] #280 t=5824489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #281 t=5826889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=255 ok (got 512, fnv=784eddc5)
+[wire] #282 t=5831289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=21879 ack=21877 payload=1024 len=1082
+[wire] #283 t=5835889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=21877 ack=22903 payload=1024 len=1082
+[wire] #284 t=5840489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #285 t=5842889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=256 ok (got 512, fnv=88eb4bc5)
+[wire] #286 t=5847289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=22903 ack=22901 payload=1024 len=1082
+[wire] #287 t=5851889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=22901 ack=23927 payload=1024 len=1082
+[wire] #288 t=5856489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #289 t=5858889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=257 ok (got 512, fnv=fb15bc5)
+[wire] #290 t=5863289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=23927 ack=23925 payload=1024 len=1082
+[wire] #291 t=5867889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=23925 ack=24951 payload=1024 len=1082
+[wire] #292 t=5872489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #293 t=5874889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=258 ok (got 512, fnv=9233bbc5)
+[wire] #294 t=5879289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=24951 ack=24949 payload=1024 len=1082
+[wire] #295 t=5883889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=24949 ack=25975 payload=1024 len=1082
+[wire] #296 t=5888489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #297 t=5890889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=259 ok (got 512, fnv=3076f545)
+[wire] #298 t=5895289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=25975 ack=25973 payload=1024 len=1082
+[wire] #299 t=5899889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=25973 ack=26999 payload=1024 len=1082
+[wire] #300 t=5903889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=11 len=78
+[wire] #301 t=5904289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=11 len=78
+[master] master: ICMP echo seq=11 ok (reply 60 bytes)
+[wire] #302 t=5907089us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #303 t=5909889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=260 ok (got 512, fnv=4cd013c5)
+[wire] #304 t=5914289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=26999 ack=26997 payload=1024 len=1082
+[wire] #305 t=5918889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=26997 ack=28023 payload=1024 len=1082
+[wire] #306 t=5923489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #307 t=5925889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=261 ok (got 512, fnv=4ad490c5)
+[wire] #308 t=5930289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=28023 ack=28021 payload=1024 len=1082
+[wire] #309 t=5934889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=28021 ack=29047 payload=1024 len=1082
+[wire] #310 t=5939489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #311 t=5941889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=262 ok (got 512, fnv=70f973c5)
+[wire] #312 t=5946289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=29047 ack=29045 payload=1024 len=1082
+[wire] #313 t=5950889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=29045 ack=30071 payload=1024 len=1082
+[wire] #314 t=5955489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #315 t=5957889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=263 ok (got 512, fnv=6e1eb245)
+[wire] #316 t=5962289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=30071 ack=30069 payload=1024 len=1082
+[wire] #317 t=5966889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=30069 ack=31095 payload=1024 len=1082
+[wire] #318 t=5971489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #319 t=5973889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=264 ok (got 512, fnv=67c08945)
+[wire] #320 t=5978289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=31095 ack=31093 payload=1024 len=1082
+[wire] #321 t=5982889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=31093 ack=32119 payload=1024 len=1082
+[wire] #322 t=5987489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #323 t=5989889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=265 ok (got 512, fnv=60bc50c5)
+[wire] #324 t=5994289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=32119 ack=32117 payload=1024 len=1082
+[wire] #325 t=5998889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=32117 ack=33143 payload=1024 len=1082
+[wire] #326 t=6003489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #327 t=6005889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=266 ok (got 512, fnv=399170c5)
+[wire] #328 t=6010289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=33143 ack=33141 payload=1024 len=1082
+[wire] #329 t=6014889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=33141 ack=34167 payload=1024 len=1082
+[wire] #330 t=6019489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #331 t=6021889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=267 ok (got 512, fnv=1887c245)
+[wire] #332 t=6026289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=34167 ack=34165 payload=1024 len=1082
+[wire] #333 t=6030889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=34165 ack=35191 payload=1024 len=1082
+[wire] #334 t=6035489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #335 t=6038089us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[wire] #336 t=6038289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK] seq=35191 ack=35189 payload=0 len=64
+[master] master: UDP echo size=512 seq=268 ok (got 512, fnv=7ae20c5)
+[wire] #337 t=6042689us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=35191 ack=35189 payload=1024 len=1082
+[wire] #338 t=6046489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=35189 ack=36215 payload=1024 len=1082
+[wire] #339 t=6051489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #340 t=6053889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=269 ok (got 512, fnv=ee4a75c5)
+[wire] #341 t=6058289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=36215 ack=36213 payload=1024 len=1082
+[wire] #342 t=6062889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=36213 ack=37239 payload=1024 len=1082
+[wire] #343 t=6066889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=12 len=78
+[wire] #344 t=6067289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=12 len=78
+[master] master: ICMP echo seq=12 ok (reply 60 bytes)
+[wire] #345 t=6070089us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #346 t=6072889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=270 ok (got 512, fnv=cd4a3145)
+[wire] #347 t=6077289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=37239 ack=37237 payload=1024 len=1082
+[wire] #348 t=6081889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=37237 ack=38263 payload=1024 len=1082
+[wire] #349 t=6086489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #350 t=6088889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=271 ok (got 512, fnv=b7a6645)
+[wire] #351 t=6093289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=38263 ack=38261 payload=1024 len=1082
+[wire] #352 t=6097889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=38261 ack=39287 payload=1024 len=1082
+[wire] #353 t=6102489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #354 t=6104889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=272 ok (got 512, fnv=6d533145)
+[wire] #355 t=6109289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=39287 ack=39285 payload=1024 len=1082
+[wire] #356 t=6113889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=39285 ack=40311 payload=1024 len=1082
+[wire] #357 t=6118489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #358 t=6120889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=273 ok (got 512, fnv=65274845)
+[wire] #359 t=6125289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=40311 ack=40309 payload=1024 len=1082
+[wire] #360 t=6129889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=40309 ack=41335 payload=1024 len=1082
+[wire] #361 t=6134489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #362 t=6136889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=274 ok (got 512, fnv=3f12ab45)
+[wire] #363 t=6141289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=41335 ack=41333 payload=1024 len=1082
+[wire] #364 t=6145889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=41333 ack=42359 payload=1024 len=1082
+[wire] #365 t=6150489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #366 t=6152889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=275 ok (got 512, fnv=a321e345)
+[wire] #367 t=6157289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=42359 ack=42357 payload=1024 len=1082
+[wire] #368 t=6161889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=42357 ack=43383 payload=1024 len=1082
+[wire] #369 t=6166489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #370 t=6168889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=276 ok (got 512, fnv=303bc345)
+[wire] #371 t=6173289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=43383 ack=43381 payload=1024 len=1082
+[wire] #372 t=6177889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=43381 ack=44407 payload=1024 len=1082
+[wire] #373 t=6182489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #374 t=6184889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=277 ok (got 512, fnv=b1716a45)
+[wire] #375 t=6189289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=44407 ack=44405 payload=1024 len=1082
+[wire] #376 t=6193889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=44405 ack=45431 payload=1024 len=1082
+[wire] #377 t=6198489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #378 t=6200889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=278 ok (got 512, fnv=4f660b45)
+[wire] #379 t=6205289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=45431 ack=45429 payload=1024 len=1082
+[wire] #380 t=6209889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=45429 ack=46455 payload=1024 len=1082
+[wire] #381 t=6214489us master->listener: UDP 192.168.64.1:50716 -> 192.168.64.2:7 payload=512 len=558
+[wire] #382 t=6216889us listener->master: UDP 192.168.64.2:7 -> 192.168.64.1:50716 payload=512 len=558
+[master] master: UDP echo size=512 seq=279 ok (got 512, fnv=909bb445)
+[wire] #383 t=6221289us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK PSH] seq=46455 ack=46453 payload=1024 len=1082
+[wire] #384 t=6225889us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK PSH] seq=46453 ack=47479 payload=1024 len=1082
+[wire] #385 t=6229889us master->listener: ICMP echo-req 192.168.64.1 -> 192.168.64.2 id=63040 seq=13 len=78
+[wire] #386 t=6230289us listener->master: ICMP echo-reply 192.168.64.2 -> 192.168.64.1 id=63040 seq=13 len=78
+[master] master: ICMP echo seq=13 ok (reply 60 bytes)
+[wire] #387 t=6231889us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK FIN] seq=47479 ack=47477 payload=0 len=64
+[wire] #388 t=6232489us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK] seq=47477 ack=47480 payload=0 len=64
+[wire] #389 t=6233089us listener->master: TCP 192.168.64.2:8 -> 192.168.64.1:54594 [ACK FIN] seq=47477 ack=47480 payload=0 len=64
+[wire] #390 t=6233689us master->listener: TCP 192.168.64.1:54594 -> 192.168.64.2:8 [ACK] seq=47480 ack=47478 payload=0 len=64
+[master] master: soak 40x(UDP512+TCP1024)+4xICMP failures=0 heap_before=492032 heap_after=492992 missed=0
+[master] DONE 7 PASS
+[master] STATS role=master tx=190 rx=186 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=190 drv_rx=186 udp_echo=0/0 tcp_echo=0/0 heap=492992 heapmin=491584 missed=0 extirq=179 tick=6496 ip_x=187 ip_r=181 ip_drop=0 tcp_x=130 tcp_r=124 udp_x=45 udp_r=47 memerr=0 pbuf_used=0 pbuf_max=1
+[master] DONE S PASS
+[listener] STATS role=listener tx=185 rx=192 txerr=1 rxerr=3 filt=1 ovf=7 drv_tx=186 drv_rx=192 udp_echo=46/24065 tcp_echo=4/114688 heap=458912 heapmin=458400 missed=0 extirq=200 tick=6497 ip_x=182 ip_r=188 ip_drop=1 tcp_x=124 tcp_r=129 udp_x=48 udp_r=46 memerr=0 pbuf_used=0 pbuf_max=2
+[listener] DONE S PASS
+[check] row 7 PASS soak mixed UDP+TCP+ICMP completes -- master=Some(true)
+[check] row 7 PASS zero missed RTOS ticks both ends -- master missed=0 listener missed=0
+[check] row 7 PASS heap accounting stable across soak (no leak) -- heap delta master=0 listener=0 bytes; memerr m 0->0 l 0->0; pbuf_used m=0 (max 1) l=0 (max 2)
+[check] row 7 PASS pcap reconciles: frames = device TX + harness-injected -- pcap=390 master_tx=190 listener_tx=185 harness_injected=15
+[check] row 7 PASS every delivered frame classified exactly once by MAC counters -- delivered=389 (pcap 390 - dropped 1) master rx/rxerr/filt/ovf=186/0/0/0 listener=192/3/1/7
+[check] row 3 PASS all device-originated IP/ICMP/UDP/TCP checksums valid in pcap -- checked=368 invalid=0
+[harness] done: rounds=11860 sim_time=6633889us master instret=10448166 listener instret=7038340 master mtime=66338892 listener mtime=66338902

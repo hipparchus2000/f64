@@ -1,0 +1,6 @@
+build/
+harness/target/
+evidence/rerun/
+# pcaps committed base64-encoded (wire.pcap.b64); run.sh regenerates wire.pcap
+evidence/wire.pcap
+evidence/repro-mac-hi-bug/wire.pcap

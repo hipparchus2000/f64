@@ -1,0 +1,13 @@
+[package]
+name = "f64-ethernet-sim-proof"
+version = "0.1.0"
+edition = "2021"
+description = "Two-emulated-F64-device Ethernet/IP simulation proof harness (virtual wire, paced, pcap)"
+license = "MIT"
+
+[dependencies]
+f64-emu = { path = "../../../emulator" }
+
+[profile.release]
+opt-level = 3
+debug = false

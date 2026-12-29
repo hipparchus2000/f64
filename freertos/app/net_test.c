@@ -143,7 +143,12 @@ static err_t prvEthNetifInit( struct netif * pxNetif )
     pxNetif->linkoutput = prvEthLinkOutput;
 
     ETH_MAC_LO = 0x64000002U;    /* 02:00:00:64 little-endian */
-    ETH_MAC_HI = 0x0001U;        /* 00:01 */
+    ETH_MAC_HI = 0x0100U;        /* 00:01, byte 4 = LSB (DECISIONS #27).
+                                  * Was 0x0001, which programmed the RX
+                                  * filter for 02:00:00:64:01:00 and
+                                  * filtered all unicast RX; found by
+                                  * the two-device sim proof
+                                  * (f64-ethernet-sim-proof, 29 Dec 2026). */
     ETH_CTRL = ETH_CTRL_ENABLE;
     ETH_IRQ_ENABLE = ETH_IRQ_RX;
     return ERR_OK;

@@ -1,0 +1,10 @@
+# F64 Ethernet/IP simulation proof evidence hashes (sha256)
+# Rerun in evidence/rerun/ is byte-identical (checked by run.sh).
+9e79b138269c0a0085402b7e211f937234c7cf89a4d83c1e5085a21df60b1283  build/master-f64.bin
+2d8fac90081ed66ff82d175da63c6ba9314b717714ecfe59065416574f900d59  build/listener-f64.bin
+49f4053e759a25a8de891cf6fadf3f08a9bf2e63b33297327ed4482f90803393  evidence/wire.pcap
+ffe2f7989a4e8ef30dd341c0d9fa0394a78a98cca8f14971508e1489306f3d10  evidence/transcript.txt
+6511e49b24fb74d9417bb95ade69e62a12e771484b73c22266df57b4bb85cc39  evidence/results.txt
+791026ac1c53a50f03ae6d50b09771e0fa2a9b4e33838e7f6ada79c99fb9491e  evidence/repro-mac-hi-bug/wire.pcap
+b995393a39e214087d337329402c57f8805682e1a904124fce5dca6d1d2e9b7c  evidence/repro-mac-hi-bug/transcript.txt
+7b4507d2513ce6781db8fd1f8e12d40c8045e91e0a876ff6ebb0fdc502a3359f  evidence/repro-mac-hi-bug/results.txt

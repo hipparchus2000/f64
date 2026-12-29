@@ -112,12 +112,15 @@ loopback interface, and a real netif driver for the F64 Ethernet
 MAC (DECISIONS #27, `0x10009000`, PLIC source 7) at 192.168.64.2/24.
 Verified: ARP request transmitted through the PIO TX window (MAC
 counters tx=2, errors 0), UDP echo, TCP echo of 4 KiB, and ICMP
-echo, all over BSD sockets to 127.0.0.1. **RX is not verified**:
-the emulator CLI has no peer to inject frames (`eth_inject` exists
-in the emulator library for a future harness); the RX path
-(PLIC → mask source → semaphore → driver task → `tcpip_input`) is
-compiled and follows the BSP's level-source pattern, but no frame
-has ever arrived. No DHCP/DNS (compiled out), IPv4 only, `errno` is
+echo, all over BSD sockets to 127.0.0.1. RX was verified on
+29 Dec 2026 in simulation only, by the two-device proof in
+`ethernet-sim-proof/`: two emulated F64 devices running
+FreeRTOS + lwIP exchanged ARP, ICMP, UDP and TCP over a paced
+virtual wire through the real MAC driver and PLIC interrupt path,
+pcap recorded, fault injection included. That proof found and
+fixed a real RX bug: `ETH_MAC_HI` was byte-swapped, so the MAC
+filter rejected all unicast RX (broadcast still arrived). Not
+hardware: no FPGA, PHY or line-rate claim. No DHCP/DNS (compiled out), IPv4 only, `errno` is
 one global, no TLS.
 
 ## DOS on top

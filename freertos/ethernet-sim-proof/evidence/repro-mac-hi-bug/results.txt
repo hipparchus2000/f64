@@ -1,0 +1,35 @@
+F64 Ethernet/IP simulation proof -- results
+Claim ceiling: proved in simulation between two emulated F64 devices
+(FreeRTOS+lwIP each end, virtual wire). Not hardware.
+
+row 0 PASS both devices boot to READY -- master=true listener=true rounds=203
+row 1 PASS MAC/driver RX: ARP request reaches listener via PLIC IRQ -- listener counters tx=2 rx=2 txerr=0 rxerr=0 filt=0 ovf=0, PLIC src7 claims=2
+row 2 FAIL ARP resolve listener, cache holds 02:00:00:64:00:01 -- master phase result Some(false)
+row 2 FAIL wrong-MAC ARP reply rejected (cache unchanged) -- master cache check after poison attempt: Some(false) (lwIP RFC826 updates existing entries; observed, not required) [informational]
+row 2 FAIL ARP re-resolution restores correct MAC -- re-resolve=Some(false) cache=Some(false)
+row 3 FAIL ICMP echo x3 across wire, payload intact -- master phase result None
+row 4 FAIL UDP echo 1/64/512/1472 bytes, zero loss paced -- master=None listener udp_echo=0/0
+row 4 FAIL UDP burst: overflow drops counted truthfully -- rx 8->8, ovf 0->0 (8 injected unpaced)
+row 4 FAIL UDP still works after burst -- post-burst echo None
+row 5 FAIL TCP connect + 4 KiB echo + orderly close -- master=None SYN=0 SYN-ACK=0 FIN m/l=0/0
+row 5 FAIL TCP 64 KiB echo pattern-verified -- master=None
+row 5 FAIL TCP retransmission recovers from dropped data frame -- master=None dropped=0 duplicate-data-segments=0
+row 6 PASS bad FCS: rx_errors++, not delivered -- rxerr 8->9, rx 8->8
+row 6 PASS runt frame: rx_errors++, not delivered -- rxerr 9->10, rx 8->8
+row 6 PASS oversize frame: rx_errors++, not delivered -- rxerr 10->11, rx 8->8
+row 6 PASS other-unicast: rx_filtered++, not delivered -- filt 0->1, rx 8->8
+row 6 PASS broadcast accepted and answered -- rx 8->9, listener tx 8->9 after settle
+row 6 FAIL IP checksum corruption dropped by lwIP, no reply -- listener rx 9->9, tx 9->9, ip_drop 0->0
+row 6 FAIL stack unaffected after fault injections -- ICMP echo again None
+row 6 PASS link-down: TX error counted, no frame on wire -- tx-probe done=Some(true) txerr 0->1, tx 9->9, pcap 32->32
+row 6 PASS link restored: TX works again -- tx-probe done=Some(true) tx 9->10
+row 7 FAIL soak mixed UDP+TCP+ICMP completes -- master=None
+row 7 FAIL zero missed RTOS ticks both ends -- master missed=-1 listener missed=0
+row 7 PASS heap accounting stable across soak (no leak) -- heap delta master=0 listener=0 bytes; memerr m -1->-1 l 0->0; pbuf_used m=-1 (max -1) l=0 (max 1)
+row 7 PASS pcap reconciles: frames = device TX + harness-injected -- pcap=33 master_tx=8 listener_tx=10 harness_injected=15
+row 7 PASS every delivered frame classified exactly once by MAC counters -- delivered=33 (pcap 33 - dropped 0) master rx/rxerr/filt/ovf=1/0/10/0 listener=9/11/2/0
+row 3 PASS all device-originated IP/ICMP/UDP/TCP checksums valid in pcap -- checked=1 invalid=0
+
+frames in pcap: 33 (device TX 18, harness-injected 15, wire-dropped 0)
+rounds: 1208546  simulated time: 1208333889 us  master instret 245882006  listener instret 245451014
+required checks failed: 13

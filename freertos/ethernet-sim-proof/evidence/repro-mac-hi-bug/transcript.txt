@@ -1,0 +1,120 @@
+[harness] F64 Ethernet/IP simulation proof: two emulated F64 devices,
+[harness] FreeRTOS+lwIP each end, virtual wire paced to single-frame RX,
+[harness] master 192.168.64.1/02:00:00:64:00:02 listener 192.168.64.2/02:00:00:64:00:01
+[master] 
+[master] F64 Ethernet sim proof: master (emulator only)
+[listener] 
+[listener] F64 Ethernet sim proof: listener (emulator only)
+[master] master: FreeRTOS V11.1.0+ tick 1000 Hz heap 506784
+[listener] listener: FreeRTOS V11.1.0+ tick 1000 Hz heap 506784
+[wire] #1 t=37000us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.1 (00:00:00:00:00:00) len=64
+[wire] #2 t=37000us listener->master: ARP request 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[master] master: eth0 192.168.64.1 MAC 02:00:00:64:00:2 link up 100 Mb/s
+[listener] listener: eth0 192.168.64.2 MAC 02:00:00:64:00:1 link up 100 Mb/s
+[master] READY master
+[listener] listener: UDP echo :7 and TCP echo :8 on 192.168.64.2
+[listener] READY listener
+[check] row 0 PASS both devices boot to READY -- master=true listener=true rounds=203
+[master] STATS role=master tx=1 rx=1 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=1 drv_rx=1 udp_echo=0/0 tcp_echo=0/0 heap=492992 heapmin=492992 missed=0 extirq=2 tick=105 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[master] DONE S PASS
+[listener] STATS role=listener tx=1 rx=1 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=1 drv_rx=1 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458848 missed=0 extirq=2 tick=106 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[harness] baseline master stats: {"drv_rx": "1", "drv_tx": "1", "extirq": "2", "filt": "0", "heap": "492992", "heapmin": "492992", "ip_drop": "0", "ip_r": "0", "ip_x": "0", "memerr": "0", "missed": "0", "ovf": "0", "pbuf_max": "1", "pbuf_used": "0", "role": "master", "rx": "1", "rxerr": "0", "tcp_echo": "0/0", "tcp_r": "0", "tcp_x": "0", "tick": "105", "tx": "1", "txerr": "0", "udp_echo": "0/0", "udp_r": "0", "udp_x": "0"}
+[harness] baseline listener stats: {"drv_rx": "1", "drv_tx": "1", "extirq": "2", "filt": "0", "heap": "458912", "heapmin": "458848", "ip_drop": "0", "ip_r": "0", "ip_x": "0", "memerr": "0", "missed": "0", "ovf": "0", "pbuf_max": "1", "pbuf_used": "0", "role": "listener", "rx": "1", "rxerr": "0", "tcp_echo": "0/0", "tcp_r": "0", "tcp_x": "0", "tick": "106", "tx": "1", "txerr": "0", "udp_echo": "0/0", "udp_r": "0", "udp_x": "0"}
+[harness] -> master command '1'
+[wire] #3 t=143889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #4 t=144289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[master] master: ARP resolve timed out
+[master] DONE 1 FAIL
+[check] row 1 PASS MAC/driver RX: ARP request reaches listener via PLIC IRQ -- listener counters tx=2 rx=2 txerr=0 rxerr=0 filt=0 ovf=0, PLIC src7 claims=2
+[check] row 2 FAIL ARP resolve listener, cache holds 02:00:00:64:00:01 -- master phase result Some(false)
+[wire] #5 t=3343889us harness->master wrong-MAC ARP reply: ARP reply 192.168.64.2 (02:00:00:64:00:99) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[harness] -> master command 'A'
+[master] master: ARP cache check no entry for 192.168.64.2
+[master] DONE A FAIL
+[check] row 2 FAIL wrong-MAC ARP reply rejected (cache unchanged) -- master cache check after poison attempt: Some(false) (lwIP RFC826 updates existing entries; observed, not required)
+[harness] -> master command '1'
+[wire] #6 t=3444289us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #7 t=3445289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[master] master: ARP resolve timed out
+[master] DONE 1 FAIL
+[harness] -> master command 'A'
+[master] master: ARP cache check no entry for 192.168.64.2
+[master] DONE A FAIL
+[check] row 2 FAIL ARP re-resolution restores correct MAC -- re-resolve=Some(false) cache=Some(false)
+[harness] -> master command '3'
+[wire] #8 t=6545689us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #9 t=6546289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[wire] #10 t=7036889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #11 t=7037289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[wire] #12 t=8036889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #13 t=8037289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[wire] #14 t=9036889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #15 t=9037289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[wire] #16 t=10036889us master->listener: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #17 t=10037289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[check] row 3 FAIL ICMP echo x3 across wire, payload intact -- master phase result None
+[harness] -> master command '4'
+[listener] STATS role=listener tx=8 rx=8 txerr=0 rxerr=0 filt=0 ovf=0 drv_tx=8 drv_rx=8 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458848 missed=0 extirq=10 tick=106691 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[check] row 4 FAIL UDP echo 1/64/512/1472 bytes, zero loss paced -- master=None listener udp_echo=0/0
+[wire] #18 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #19 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #20 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #21 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #22 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #23 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #24 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[wire] #25 t=106827889us harness->listener burst replay: ethertype=0x0000 00:00:00:00:00:00 -> 00:00:00:00:00:00 len=64
+[check] row 4 FAIL UDP burst: overflow drops counted truthfully -- rx 8->8, ovf 0->0 (8 injected unpaced)
+[harness] -> master command 'u'
+[check] row 4 FAIL UDP still works after burst -- post-burst echo None
+[harness] -> master command '5'
+[check] row 5 FAIL TCP connect + 4 KiB echo + orderly close -- master=None SYN=0 SYN-ACK=0 FIN m/l=0/0
+[harness] -> master command '6'
+[check] row 5 FAIL TCP 64 KiB echo pattern-verified -- master=None
+[harness] armed: drop next master->listener TCP data frame
+[harness] -> master command 'R'
+[check] row 5 FAIL TCP retransmission recovers from dropped data frame -- master=None dropped=0 duplicate-data-segments=0
+[listener] STATS role=listener tx=8 rx=8 txerr=0 rxerr=8 filt=0 ovf=0 drv_tx=8 drv_rx=8 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458848 missed=0 extirq=11 tick=757492 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[wire] #26 t=757528889us harness->listener bad FCS: IPv4 proto=0 0.0.0.0 -> 0.0.0.0 len=64
+[check] row 6 PASS bad FCS: rx_errors++, not delivered -- rxerr 8->9, rx 8->8
+[wire] #27 t=757528889us harness->listener runt 40B: IPv4 proto=0 0.0.0.0 -> 0.0.0.0 len=40
+[check] row 6 PASS runt frame: rx_errors++, not delivered -- rxerr 9->10, rx 8->8
+[wire] #28 t=757528889us harness->listener oversize 1600B: IPv4 proto=0 0.0.0.0 -> 0.0.0.0 len=1600
+[check] row 6 PASS oversize frame: rx_errors++, not delivered -- rxerr 10->11, rx 8->8
+[wire] #29 t=757528889us harness->listener other-unicast: IPv4 proto=0 0.0.0.0 -> 0.0.0.0 len=64
+[check] row 6 PASS other-unicast: rx_filtered++, not delivered -- filt 0->1, rx 8->8
+[wire] #30 t=757528889us harness->listener broadcast ARP replay: ARP request 192.168.64.1 (02:00:00:64:00:02) -> 192.168.64.2 (00:00:00:00:00:00) len=64
+[wire] #31 t=757529289us listener->master: ARP reply 192.168.64.2 (02:00:00:64:00:01) -> 192.168.64.1 (02:00:00:64:00:02) len=64
+[check] row 6 PASS broadcast accepted and answered -- rx 8->9, listener tx 8->9 after settle
+[wire] #32 t=757728889us harness->listener IP-checksum corrupt ICMP: IPv4 proto=0 0.0.0.0 -> 0.0.0.0 len=64
+[listener] STATS role=listener tx=9 rx=9 txerr=0 rxerr=11 filt=2 ovf=0 drv_tx=9 drv_rx=9 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458848 missed=0 extirq=13 tick=757793 ip_x=0 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=0 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[check] row 6 FAIL IP checksum corruption dropped by lwIP, no reply -- listener rx 9->9, tx 9->9, ip_drop 0->0
+[harness] -> master command '3'
+[check] row 6 FAIL stack unaffected after fault injections -- ICMP echo again None
+[harness] listener link DOWN
+[harness] -> listener command 'T'
+[listener] listener: tx-probe sendto=12 mac_tx=9 mac_txerr=1
+[listener] DONE T PASS
+[check] row 6 PASS link-down: TX error counted, no frame on wire -- tx-probe done=Some(true) txerr 0->1, tx 9->9, pcap 32->32
+[harness] listener link UP
+[harness] -> listener command 'T'
+[wire] #33 t=808031489us listener->master: UDP 192.168.64.2:54074 -> 192.168.64.1:9 payload=12 len=64
+[listener] listener: tx-probe sendto=12 mac_tx=10 mac_txerr=1
+[listener] DONE T PASS
+[check] row 6 PASS link restored: TX works again -- tx-probe done=Some(true) tx 9->10
+[listener] STATS role=listener tx=10 rx=9 txerr=1 rxerr=11 filt=2 ovf=0 drv_tx=11 drv_rx=9 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458464 missed=0 extirq=16 tick=858096 ip_x=2 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=2 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[harness] -> master command '7'
+[listener] STATS role=listener tx=10 rx=9 txerr=1 rxerr=11 filt=2 ovf=0 drv_tx=11 drv_rx=9 udp_echo=0/0 tcp_echo=0/0 heap=458912 heapmin=458464 missed=0 extirq=17 tick=1208197 ip_x=2 ip_r=0 ip_drop=0 tcp_x=0 tcp_r=0 udp_x=2 udp_r=0 memerr=0 pbuf_used=0 pbuf_max=1
+[listener] DONE S PASS
+[check] row 7 FAIL soak mixed UDP+TCP+ICMP completes -- master=None
+[check] row 7 FAIL zero missed RTOS ticks both ends -- master missed=-1 listener missed=0
+[check] row 7 PASS heap accounting stable across soak (no leak) -- heap delta master=0 listener=0 bytes; memerr m -1->-1 l 0->0; pbuf_used m=-1 (max -1) l=0 (max 1)
+[check] row 7 PASS pcap reconciles: frames = device TX + harness-injected -- pcap=33 master_tx=8 listener_tx=10 harness_injected=15
+[check] row 7 PASS every delivered frame classified exactly once by MAC counters -- delivered=33 (pcap 33 - dropped 0) master rx/rxerr/filt/ovf=1/0/10/0 listener=9/11/2/0
+[check] row 3 PASS all device-originated IP/ICMP/UDP/TCP checksums valid in pcap -- checked=1 invalid=0
+[harness] done: rounds=1208546 sim_time=1208333889us master instret=245882006 listener instret=245451014 master mtime=12083338892 listener mtime=12083338902

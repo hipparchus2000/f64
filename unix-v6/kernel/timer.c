@@ -28,7 +28,7 @@ void timer_irq(void)
     while (cmp <= MTIME)
         cmp += period_units;
     MTIMECMP0 = cmp;
-    ticks++;
+    ticks++;wakeup_chan((void*)0x10000000UL);for(int i=0;i<NPROC;i++)wakeup_chan(&proc[i]); /* lost-wakeup guard */
     if (ticks % TICKS_PER_SEC == 0)
         clock_tick();
 }

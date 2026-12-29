@@ -63,6 +63,7 @@ void uart_rx_irq(void)
             rxhead = next;
         }
     }
+    wakeup_chan((void*)0x10000000UL);
 }
 
 int uart_ring_getc(void)

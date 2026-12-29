@@ -38,62 +38,8 @@ void trap_init(void)
      * pmpcfg0/pmpaddr0 numbers, as F64 keeps supervisor CSR
      * numbering.  This is the whole of stage-B memory protection. */
     __asm volatile("csrw 0x3b0, %0" ::
-                   "r"((BOTUSR >> 2) | ((USRSIZ >> 3) - 1)));
+                   "r"((BOTUSR >> 2) | (((USRSIZ*8) >> 3) - 1)));
     __asm volatile("csrw 0x3a0, %0" :: "r"(0x1FUL));
-}
-
-static int bad_user_ptr(ulong p, ulong n)
-{
-    /* Flat stage B: user slot + kernel image are both reachable
-     * from U mode, so this is a sanity check, not protection.
-     * Stage C (paging) replaces it with page-table checks and
-     * copyin/copyout.  PMP already denies U access outside the
-     * slot; this stops a user pointer naming kernel memory and
-     * having the kernel read it on the user's behalf. */
-    if (p < BOTUSR || p + n < p || p + n > TOPUSR)
-        return 1;
-    return 0;
-}
-
-void syscall(struct trapframe *tf)
-{
-    long num = tf->a[7];
-    int i;
-    syscall_count++;
-    u.u_ar0 = tf;
-    for (i = 0; i < 5; i++)
-        u.u_arg[i] = tf->a[i];
-    u.u_error = 0;
-
-    switch (num) {
-    case 1:     /* exit(status): no return to user */
-        user_exit_status = tf->a[0];
-        user_exited = 1;
-        proc[cpid].p_stat = SZOMB;
-        retu(&kernel_label);        /* resume unixmain self-test */
-        break;
-    case 4: {   /* write(fd, buf, count) -- fd 1/2 = UART for now */
-        ulong n = (ulong)tf->a[2], j;
-        const char *p = (const char *)tf->a[1];
-        if (tf->a[0] != 1 && tf->a[0] != 2) { u.u_error = EBADF; break; }
-        if (bad_user_ptr((ulong)p, n)) { u.u_error = EFAULT; break; }
-        for (j = 0; j < n; j++)
-            uart_putc(p[j]);
-        tf->a[0] = (long)n;
-        return;
-    }
-    case 13:    /* time() */
-        tf->a[0] = time_sec;
-        return;
-    case 20:    /* getpid() */
-        tf->a[0] = cpid;
-        return;
-    default:    /* sysent[] slot exists, handler not yet ported */
-        u.u_error = ENOSYS_V6;
-        break;
-    }
-    if (u.u_error)
-        tf->a[0] = -1;
 }
 
 void trap_handler(struct trapframe *tf)

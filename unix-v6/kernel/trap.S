@@ -69,7 +69,8 @@ trap_entry:
     csrw    sepc, t0
     ld      t0, 8(sp)
     csrw    sstatus, t0
-    la      t0, __trap_stack_top
+    la      t0, cur_kstack_top
+    ld      t0, 0(t0)
     csrw    sscratch, t0
     ld      ra, 16(sp)
     ld      gp, 24(sp)
@@ -182,3 +183,49 @@ __trap_stack_bottom:
     .space 8192
     .globl __trap_stack_top
 __trap_stack_top:
+
+    .section .text.trap, "ax"
+/* resume_user(tf, usp): restore full frame, sp=usp, ERET to U. */
+    .globl resume_user
+    .align 2
+resume_user:
+    mv      sp, a0
+    mv      t3, a1
+    ld      t0, 0(sp)
+    csrw    sepc, t0
+    ld      t0, 8(sp)
+    csrw    sstatus, t0
+    la      t0, cur_kstack_top
+    ld      t0, 0(t0)
+    csrw    sscratch, t0
+    ld      ra, 16(sp)
+    ld      gp, 24(sp)
+    ld      tp, 32(sp)
+    ld      t1, 48(sp)
+    ld      t2, 56(sp)
+    ld      s0, 64(sp)
+    ld      s1, 72(sp)
+    ld      a0, 80(sp)
+    ld      a1, 88(sp)
+    ld      a2, 96(sp)
+    ld      a3, 104(sp)
+    ld      a4, 112(sp)
+    ld      a5, 120(sp)
+    ld      a6, 128(sp)
+    ld      a7, 136(sp)
+    ld      s2, 144(sp)
+    ld      s3, 152(sp)
+    ld      s4, 160(sp)
+    ld      s5, 168(sp)
+    ld      s6, 176(sp)
+    ld      s7, 184(sp)
+    ld      s8, 192(sp)
+    ld      s9, 200(sp)
+    ld      s10, 208(sp)
+    ld      s11, 216(sp)
+    ld      t4, 232(sp)
+    ld      t5, 240(sp)
+    ld      t6, 248(sp)
+    ld      t0, 40(sp)
+    mv      sp, t3
+    sret

@@ -49,11 +49,11 @@ typedef unsigned char  uchar;
 #define RAMDISK_BASE 0x00400000UL /* reserved load addr, stage C+;
                                      stage B backing store is in .bss */
 #define BOTUSR    0x00800000UL  /* first user slot (flat) */
-#define USRSIZ    0x00800000UL  /* 8 MiB per user slot */
+#define USRSIZ    0x00100000UL  /* 1 MiB per slot, 8 slots in PMP region */
 #define TOPUSR    (BOTUSR + USRSIZ)
 #define NPROC     8             /* bkunix had 3; slots are cheap flat */
 #define BSIZE     512           /* V6 block size, retained */
-#define NRAMBLK   128           /* 64 KiB RAMdisk, stage B */
+#define NRAMBLK   256           /* 128 KiB RAMdisk root, stage C */
 
 /* ---- proc / user: V6 names, LP64-fixed types.  The upstream
  * int p_wchan and int u_arg[5] truncate pointers on LP64; both are
@@ -62,23 +62,6 @@ struct label {                  /* savu/retu context (callee-saved) */
     long ra, sp;
     long s[12];                 /* s0..s11 */
 };
-struct proc {
-    char p_stat;                /* SSLEEP/SRUN/SIDL/SZOMB, as V6 */
-    char p_sig;
-    long p_wchan;               /* was int: wait channel is a pointer */
-    int  p_clktim;
-    long p_size;                /* bytes (V6: words) */
-    struct label p_label;       /* kernel context when switched out */
-    char *p_kstack;             /* top of kernel stack */
-    char *p_ustack;             /* top of user stack (flat slot) */
-};
-#define SSLEEP 1
-#define SRUN   3
-#define SIDL   4
-#define SZOMB  5
-extern struct proc proc[NPROC];
-extern int cpid;                /* current pid, as bkunix */
-
 struct trapframe {              /* layout shared with trap.S */
     long sepc;                  /* [0] */
     long sstatus;               /* [1] */
@@ -89,6 +72,28 @@ struct trapframe {              /* layout shared with trap.S */
     long s[10];                 /* [18..27] s2..s11 */
     long t[4];                  /* [28..31] t3..t6 */
 };                              /* 256 bytes; sp = frame + 256 */
+struct proc {
+    char p_stat;                /* SSLEEP/SRUN/SIDL/SZOMB, as V6 */
+    char p_sig;
+    long p_wchan;               /* was int: wait channel is a pointer */
+    int  p_clktim;
+    long p_size;                /* bytes (V6: words) */
+    struct label p_label;       /* kernel context when switched out */
+    char *p_kstack;
+    char *p_ustack;
+    int p_pid, p_ppid, p_xstat;
+    ulong p_slot;               /* flat slot base */
+    ulong p_usp;                /* saved user sp */
+    struct trapframe p_tf;      /* saved user regs (fork/exec) */
+    struct { int ino; uint off; int used; } p_ofile[8];
+};
+#define SSLEEP 1
+#define SRUN   3
+#define SIDL   4
+#define SZOMB  5
+extern struct proc proc[NPROC];
+extern int cpid;                /* current pid, as bkunix */
+
 
 struct user {
     struct proc *u_procp;
@@ -163,6 +168,14 @@ int  spl7(void);                /* returns old sstatus */
 void splx(int s);
 void spl0(void);
 void enter_user(ulong pc, ulong sp, ulong arg) __attribute__((noreturn));
+void resume_user(struct trapframe *tf, ulong usp) __attribute__((noreturn));
+extern ulong cur_kstack_top;
+/* fs.c */ int fs_mount(void); int namei(const char*path); int fs_isdir(int ino);
+long fs_size(int ino); long fs_read(int ino,uint off,char*dst,ulong n);
+/* proc.c */ void proc_init(void); void sleep_chan(void*chan); void wakeup_chan(void*chan);
+void swtch(void); long do_fork(struct trapframe*tf); long do_exec(struct trapframe*tf,const char*path,char**argv);
+void do_exit(int status) __attribute__((noreturn)); long do_wait(int*status);
+int bad_user_ptr(ulong p,ulong n); int start_init(void);
 void user_stub(void);           /* copied to user slot, runs in U mode */
 extern char user_msg[], user_end[];
 

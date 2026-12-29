@@ -19,16 +19,13 @@
 #include "v6f64.h"
 
 static uchar ramdisk[NRAMBLK][BSIZE];
+extern const uchar root_image[]; extern const uchar root_image_end[];
 
 void ramdisk_init(void)
 {
-    const char *magic = "V6F64RD";
-    int i;
-    /* Block 1 = superblock (V6 convention).  Stub fields only. */
-    for (i = 0; magic[i]; i++)
-        ramdisk[1][i] = magic[i];
-    ramdisk[1][8] = NRAMBLK & 0xff;         /* s_fsize, u16 LE stub */
-    ramdisk[1][9] = (NRAMBLK >> 8) & 0xff;
+    ulong n=(ulong)(root_image_end-root_image);
+    if(n>sizeof ramdisk)n=sizeof ramdisk;
+    memcpy(ramdisk,root_image,n);
 }
 
 void fdstrategy(struct buf *bp)

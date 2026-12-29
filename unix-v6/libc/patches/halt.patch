@@ -1,0 +1,20 @@
+--- a/bin/halt.c
++++ b/bin/halt.c
+@@ -14,13 +14,9 @@
+ 	sync();
+ 	sleep(2);
+ 
+-	/* Store "rts pc" instruction to prevent kernel restart. */
+-	*(int*) 0120000 = 0207;
+-
+-	/* Stop floppy motor. */
+-	*(int*) 0177130 = 0;
+-
+-	/* Jump to BIOS. */
+-	asm("jmp 0100000");
++	/* PDP-11 BIOS jump/MMIO pokes removed.  Stage B: a
++	 * SYS_halt syscall; until then trap to the monitor. */
++	asm volatile ("ebreak");
++	for (;;) { }
+ 	return 0;
+ }

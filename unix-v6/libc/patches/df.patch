@@ -1,0 +1,46 @@
+--- a/bin/df.c
++++ b/bin/df.c
+@@ -17,7 +17,7 @@
+ int timesthrough;
+ struct filesys sblock;
+ struct stat root;
+-int buf[256];
++short buf[256]; /* was int[256]: 512B block, 16-bit words */
+ 
+ void
+ bread(fd, bno, data)
+@@ -39,11 +39,12 @@
+ int
+ niused(fd)
+ {
+-	int n, *p, iused;
++	int n, iused;
++	short *p; /* inode mode word; stride FS_INODE_SIZE/2 shorts */
+ 
+ 	iused = 0;
+ 	for (n=0; n<sblock.isize; ++n) {
+-		bread(fd, n + 2, buf);
++		bread(fd, n + 2, (char*)buf);
+ 		for (p=buf; p<buf+256; p+=FS_INODE_SIZE/2) {
+ 			if (*p & S_ALLOC)
+ 				++iused;
+@@ -73,7 +74,7 @@
+ 		return 0;
+ 	}
+ 	if (sblock.nfree <= 0) {
+-		bread(fd, b, buf);
++		bread(fd, b, (char*)buf);
+ 		sblock.nfree = buf[0];
+ 		for (i=0; i<100; i++)
+ 			sblock.free[i] = buf[i+1];
+@@ -123,8 +124,8 @@
+ 		return;
+ 	}
+ 	sync();
+-	bread(fd, 1, buf);
+-	memcpy (&sblock, buf, sizeof(sblock));
++	bread(fd, 1, (char*)buf);
++	memcpy ((char*)&sblock, (char*)buf, sizeof(sblock));
+ 	if (sblock.fsize < 6 || sblock.isize < 1 ||
+ 	    sblock.isize > 4096 || sblock.isize > sblock.fsize / 4 ||
+ 	    sblock.nfree > sblock.fsize) {

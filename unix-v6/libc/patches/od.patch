@@ -1,0 +1,10 @@
+--- a/bin/od.c
++++ b/bin/od.c
+@@ -352,6 +352,7 @@
+ 
+ void
+ line(a, w, n)
++	int *a; /* was untyped (int): address pair pointer truncated */
+ 	int *w;
+ {
+ 	int i, f, c;
